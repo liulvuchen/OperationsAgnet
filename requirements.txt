@@ -1,0 +1,13 @@
+sentence-transformers==5.5.0
+faiss-cpu==1.13.2
+rank-bm25==0.2.2
+jieba==0.42.1
+lancedb==0.32.0
+pandas==2.3.3
+openpyxl==3.1.5
+pyyaml==6.0.3
+openai==2.37.0
+numpy==2.4.6
+pytest==7.2.1
+qwen-agent>=0.0.10
+json5>=0.9.25

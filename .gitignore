@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# 向量索引与建库产物（本地 build 生成，体积过大）
+data/rag/lancedb_data/
+data/rag/faiss_index/
+data/sql/lancedb_data/
+data/sql/_test_lancedb/
+
+# 建库日志
+data/rag/*.log
+
+# 业务原始数据（本地放置，不入库）
+美团/
+美团.zip
+
+# 本地 IDE / 系统
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+Desktop.ini
+
+# 环境变量与密钥
+.env
+.env.*

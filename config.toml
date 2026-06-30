@@ -1,0 +1,105 @@
+# 项目全局配置（TOML 管配置，YAML 管长文本 prompt）
+
+# 允许参与训练与查询的业务表（fetch_table_ddls 仅拉取这些表的 DDL）
+business_tables = [
+    "order_product_item",
+    "order_after_sales",
+    "order_problem",
+    "data_import_log",
+]
+
+# 历史 SQL 样例，用于向量库训练与 few-shot 召回
+[[sample_sql_pairs]]
+question = "按订单号查询商品、售后和问题订单信息"
+sql = """
+SELECT
+  p.order_no,
+  p.product_name,
+  p.product_actual_sales,
+  a.refund_reason,
+  a.refund_success_amount,
+  pr.merchant_service_issue
+FROM order_product_item p
+LEFT JOIN order_after_sales a ON p.order_no = a.display_order_no
+LEFT JOIN order_problem pr ON p.order_no = pr.order_no
+WHERE p.order_no = '1902125673135767127'
+LIMIT 10
+"""
+
+[[sample_sql_pairs]]
+question = "统计每个城市的订单商品记录数"
+sql = """
+SELECT store_city, COUNT(*) AS item_count
+FROM order_product_item
+GROUP BY store_city
+ORDER BY item_count DESC
+"""
+
+# 命令行 demo 默认示例问题
+[demo]
+example_question = "查询订单号 1902125673135767127 的商品名称、实付销售额、退款原因和问题描述"
+
+# rag_qa 模块（data/rag/rag_qa.py）
+[rag_qa]
+default_store_id = "29800447"
+embedding_model = "D:/dev/models/BAAI/bge-m3"
+embedding_dim = 1024
+normalize_embeddings = true
+# 建库 Embedding 批大小；64 约 4GB 内存，128 约 6~8GB，OOM 时可改回 64
+batch_size = 128
+rerank_model = "D:/dev/models/BAAI/bge-reranker-base"
+rerank_batch_size = 16
+use_faiss_gpu = true
+hybrid_alpha = 0.5
+retrieve_k = 20
+top_k = 5
+lancedb_path = "data/rag/lancedb_data"
+faiss_index_path = "data/rag/faiss_index"
+scan_root = "美团"
+scan_exclude = ["美团/订单数据"]
+build_stages = [
+    "美团/交易数据",
+    "美团/商品数据/商品分类销售",
+    "美团/商品数据/商品销售",
+    "美团/服务数据",
+    "美团/流量数据",
+    "美团/商品列表.xlsx",
+]
+score_threshold = 0.0
+max_context_tokens = 6000
+parent_recall_enabled = true
+# LLM（AGICTO 接口）；凭证从环境变量读取，与 at/DEV_AGI进行LLM请求.py 一致
+# DEV_AGI_API_KEY、DEV_AGI_URL
+llm_model = "qwen3.6-plus"
+xlsx_header_row = 1
+xlsx_data_start_row = 3
+
+[rag_qa.store]
+store_name = "鲸条甄选超市（大居店）"
+store_id = "29800447"
+store_city = "上海"
+
+# Agentic Search 编排器（agent/agentic_search.py）
+[agentic_search]
+max_rag_attempts = 3
+max_sql_attempts = 2
+max_planner_calls = 2
+rerank_threshold = 0.35
+top_k = 5
+retrieve_k = 20
+top_k_boost = 8
+retrieve_k_boost = 30
+parallel_mixed = true
+use_llm_classify = true
+
+# vanna_sql 模块（data/sql/sql_vanna.py）
+[vanna_sql]
+db_user = "root"
+db_password = ""
+db_host = "127.0.0.1:3306"
+db_name = "operationsdb"
+embedding_model = "D:/dev/models/BAAI/bge-m3"
+vanna_debug = false
+allow_llm_see_data = false
+# AGICTO 接口；凭证从环境变量读取，与 at/DEV_AGI进行LLM请求.py 一致
+# DEV_AGI_API_KEY、DEV_AGI_URL

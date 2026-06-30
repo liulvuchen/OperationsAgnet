@@ -1,0 +1,80 @@
+# 界面文案与语言相关配置
+
+# Vanna Web 界面文案
+web_ui:
+  title: OperationsDB 智能查询
+  subtitle: 基于 Vanna + LanceDB 的自然语言 SQL 助手
+  # 前端按钮与界面英文 -> 中文（按原文精确匹配替换，长字符串优先）
+  labels:
+    'message:"Yes, train as Question-SQL pair"': 'message:"是，作为问答-SQL 样例训练"'
+    'message:"No, the results were not correct."': 'message:"否，结果不正确"'
+    'message:"Yes, the results were correct."': 'message:"是，结果正确"'
+    'message:"Are you sure you want to delete this?"': 'message:"确定要删除此项吗？"'
+    'message:"Change the chart based on these instructions"': 'message:"根据以下说明修改图表"'
+    'message:"Put your SQL here"': 'message:"在此输入 SQL"'
+    'message:"Yes, create function"': 'message:"是，创建函数"'
+    'message:"Edit Question"': 'message:"编辑问题"'
+    'message:"New Question"': 'message:"新问题"'
+    'message:"Manually Fix"': 'message:"手动修复"'
+    'message:"Re-Run SQL"': 'message:"重新执行 SQL"'
+    'message:"Redraw Chart"': 'message:"重绘图表"'
+    'message:"Auto Fix"': 'message:"自动修复"'
+    'message:"Run SQL"': 'message:"执行 SQL"'
+    'message:"Play"': 'message:"播放"'
+    'message:"No"': 'message:"否"'
+    'te("Were the results correct?")': 'te("查询结果是否正确？")'
+    'te("I interpreted your question as: ")': 'te("我理解您的问题是：")'
+    'te("No functions found")': 'te("未找到函数")'
+    'te("Unknown page")': 'te("未知页面")'
+    'te("Thinking...")': 'te("思考中...")'
+    'te("Welcome to ")': 'te("欢迎使用 ")'
+    'te("Function: ")': 'te("函数：")'
+    'te("Your ")': 'te("您的 ")'
+    'te("Action")': 'te("操作")'
+    'textContent="Add Training Data"': 'textContent="添加训练数据"'
+    'textContent="Training Data Type"': 'textContent="训练数据类型"'
+    'textContent="Function Description"': 'textContent="函数描述"'
+    'textContent="Argument Description"': 'textContent="参数描述"'
+    'textContent="Argument Name"': 'textContent="参数名称"'
+    'textContent="Argument Type"': 'textContent="参数类型"'
+    'textContent="Function Name"': 'textContent="函数名称"'
+    'textContent="SQL Template"': 'textContent="SQL 模板"'
+    'textContent="Open Debugger"': 'textContent="打开调试器"'
+    'textContent="Are you sure?"': 'textContent="确定吗？"'
+    'textContent="Showing:"': 'textContent="显示："'
+    'textContent="View all"': 'textContent="查看全部"'
+    'textContent="Functions"': 'textContent="函数"'
+    'textContent="Vanna.AI"': 'textContent="OperationsDB"'
+    'textContent="Numeric"': 'textContent="数值"'
+    'textContent="Boolean"': 'textContent="布尔"'
+    'textContent="String"': 'textContent="字符串"'
+    'textContent="Cancel"': 'textContent="取消"'
+    'textContent="Delete"': 'textContent="删除"'
+    'textContent="Error"': 'textContent="错误"'
+    'textContent="Close"': 'textContent="关闭"'
+    'textContent="Save"': 'textContent="保存"'
+    'textContent="Edit"': 'textContent="编辑"'
+    'title:"Welcome to Vanna.AI"': 'title:"欢迎使用 OperationsDB"'
+    'subtitle:"Loading..."': 'subtitle:"加载中..."'
+    "Re-run the SQL": "重新执行 SQL"
+    "Update the chart with these instructions: ": "根据以下说明更新图表："
+    "Sign out": "退出登录"
+    "Back to examples": "返回示例"
+    "Add training data": "添加训练数据"
+    "New question": "新问题"
+    "Training Data": "训练数据"
+    "Functions": "函数"
+    "Download": "下载"
+    "Prev": "上一页"
+    "Next": "下一页"
+    "All Rights Reserved. 2022.": "保留所有权利"
+    "Toggle navigation": "切换导航"
+    "Sidebar": "侧边栏"
+  # API 返回的 header 字段中文化
+  api_headers:
+    "Here are some questions you can ask:": "您可以尝试以下问题："
+    "Here are some questions you can ask": "您可以尝试以下问题"
+    "Go ahead and ask a question": "请输入您的问题"
+    "Here are some potential followup questions:": "以下是可能的后续问题："
+    "Followup Questions can be enabled if you set allow_llm_to_see_data=True": "设置 allow_llm_to_see_data=True 后可启用后续问题"
+    "Summarization can be enabled if you set allow_llm_to_see_data=True": "设置 allow_llm_to_see_data=True 后可启用结果摘要"

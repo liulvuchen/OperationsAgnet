@@ -1,0 +1,2275 @@
+# -*- coding: utf-8 -*-
+"""美团运营知识库 RAG 问答：扫描、切片、混合检索、Rerank、CLI 问答"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import logging
+import os
+import pickle
+import re
+import sys
+import time
+import tomllib
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+import faiss
+import jieba
+import lancedb
+import numpy as np
+import pandas as pd
+import yaml
+from openai import OpenAI
+from rank_bm25 import BM25Okapi
+from sentence_transformers import CrossEncoder, SentenceTransformer
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+CONFIG_TOML_PATH = PROJECT_ROOT / "config.toml"
+PROMPT_YAML_PATH = PROJECT_ROOT / "prompt.yaml"
+
+SCAN_EXTENSIONS = {".csv", ".xlsx", ".md"}
+MAX_EMBED_CHARS = 12000
+HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
+DATE_RANGE_RE = re.compile(
+    r"(\d{8})[-_](\d{8})"
+)
+
+_config_cache: dict[str, Any] | None = None
+_config_mtime: float = 0.0
+_prompts_cache: dict[str, Any] | None = None
+_prompts_mtime: float = 0.0
+_persistence_cache: dict[str, Any] | None = None
+
+logger = logging.getLogger("rag_qa")
+
+
+@dataclass
+class ChunkRecord:
+    """切片记录"""
+
+    chunk_id: str
+    source_file: str
+    file_type: str
+    row_number: int | None
+    heading_path: str | None
+    data_category: str
+    date_range: str
+    text: str
+    file_mtime: float
+    char_offset: int | None = None
+    heading_level: int | None = None
+    parent_chunk_id: str | None = None
+    store_name: str = ""
+    store_id: str = ""
+    store_city: str = ""
+    truncated: bool = False
+
+
+@dataclass
+class RetrievalResult:
+    """检索结果"""
+
+    score: float
+    vector_score: float
+    bm25_score: float
+    hybrid_score: float
+    is_parent_context: bool
+    text: str
+    source_file: str
+    row_number: int | None
+    heading_path: str | None
+    parent_chunk_id: str | None
+    store_name: str
+    store_id: str
+    store_city: str
+    date_range: str
+    chunk_id: str = ""
+
+
+@dataclass
+class RetrievalTrace:
+    """检索过程追踪，用于控制台展示过程日志"""
+
+    query: str
+    store_id: str | None
+    retrieve_k: int
+    top_k: int
+    use_bm25: bool
+    use_rerank: bool
+    alpha: float
+    vec_results: list[tuple[str, float]]
+    bm25_results: list[tuple[str, float]]
+    merged: list[tuple[str, float, float, float]]
+    reranked: list[tuple[str, float]]
+    parent_ids: list[str]
+    step_ms: dict[str, float]
+    metadata: dict[str, dict[str, Any]]
+
+
+# ---------------------------------------------------------------------------
+# 10.1 配置加载域
+# ---------------------------------------------------------------------------
+
+
+def load_config() -> dict[str, Any]:
+    """读取 config.toml，按 mtime 缓存"""
+    global _config_cache, _config_mtime
+    mtime = CONFIG_TOML_PATH.stat().st_mtime
+    if _config_cache is None or mtime != _config_mtime:
+        with CONFIG_TOML_PATH.open("rb") as f:
+            _config_cache = tomllib.load(f) or {}
+        _config_mtime = mtime
+    return _config_cache
+
+
+def load_prompts() -> dict[str, Any]:
+    """读取 prompt.yaml 中 rag_qa 节点"""
+    global _prompts_cache, _prompts_mtime
+    mtime = PROMPT_YAML_PATH.stat().st_mtime
+    if _prompts_cache is None or mtime != _prompts_mtime:
+        with PROMPT_YAML_PATH.open(encoding="utf-8") as f:
+            _prompts_cache = yaml.safe_load(f) or {}
+        _prompts_mtime = mtime
+    return _prompts_cache
+
+
+def get_rag_qa_config() -> dict[str, Any]:
+    """返回 config.toml -> rag_qa"""
+    return load_config().get("rag_qa", {})
+
+
+def get_store_config() -> dict[str, str]:
+    """返回当前门店 store_name / store_id / store_city"""
+    store = get_rag_qa_config().get("store", {})
+    return {
+        "store_name": str(store.get("store_name", "")),
+        "store_id": str(store.get("store_id", "")),
+        "store_city": str(store.get("store_city", "")),
+    }
+
+
+def get_agicto_credentials() -> tuple[str | None, str | None]:
+    """从环境变量或 config.toml -> rag_qa 获取 LLM API 凭证（与 DEV_AGI进行LLM请求.py 一致）"""
+    cfg = get_rag_qa_config()
+    api_key = os.getenv("DEV_AGI_API_KEY") or cfg.get("dev_agi_api_key") or None
+    base_url = os.getenv("DEV_AGI_URL") or cfg.get("dev_agi_url") or None
+    return api_key, base_url
+
+
+def _format_prompt_datetime(template: str) -> str:
+    """将 prompt 模板中的 {current_date}、{current_year} 替换为运行日"""
+    if not template or "{" not in template:
+        return template
+    today = datetime.now().date()
+    return template.format(
+        current_date=today.isoformat(),
+        current_year=today.year,
+    )
+
+
+def build_rag_system_prompt() -> str:
+    """组装 system prompt（角色 + 反幻觉约束 + 日期时间规则 + 输出格式）"""
+    prompts = load_prompts().get("rag_qa", {})
+    parts = [
+        prompts.get("system_prompt", "").strip(),
+        prompts.get("anti_hallucination_rules", "").strip(),
+        _format_prompt_datetime(prompts.get("date_time_rules", "").strip()),
+        prompts.get("response_guidelines", "").strip(),
+    ]
+    return "\n\n".join(p for p in parts if p)
+
+
+def _parse_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).lower() in ("1", "true", "yes")
+
+
+def _resolve_path(path_value: str) -> Path:
+    p = Path(path_value)
+    return p if p.is_absolute() else PROJECT_ROOT / p
+
+
+def _normalize_rel_path(path: Path | str) -> str:
+    """统一为 POSIX 相对路径"""
+    p = Path(path)
+    try:
+        rel = p.resolve().relative_to(PROJECT_ROOT.resolve())
+    except ValueError:
+        rel = p
+    return rel.as_posix()
+
+
+def _setup_logging() -> None:
+    if logger.handlers:
+        return
+    logger.setLevel(logging.INFO)
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    logger.addHandler(handler)
+    log_path = PROJECT_ROOT / "data" / "rag" / "build.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    file_handler = logging.FileHandler(log_path, encoding="utf-8")
+    file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    logger.addHandler(file_handler)
+
+
+def _make_chunk_id(source_file: str, key: str) -> str:
+    raw = f"{source_file}|{key}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _store_prefix(store: dict[str, str]) -> str:
+    return (
+        f"[门店] {store['store_name']} | 店铺ID: {store['store_id']} | "
+        f"城市: {store['store_city']}"
+    )
+
+
+def _truncate_text(text: str) -> tuple[str, bool]:
+    if len(text) <= MAX_EMBED_CHARS:
+        return text, False
+    lines = text.split("\n")
+    kept: list[str] = []
+    total = 0
+    for line in lines:
+        if total + len(line) + 1 > MAX_EMBED_CHARS - 20:
+            break
+        kept.append(line)
+        total += len(line) + 1
+    truncated = "\n".join(kept) + "\n...(已截断)"
+    return truncated, True
+
+
+# ---------------------------------------------------------------------------
+# 10.2 文件扫描与切片域
+# ---------------------------------------------------------------------------
+
+
+def scan_files(
+    root: str | None = None,
+    exclude: list[str] | None = None,
+    extensions: set[str] | None = None,
+) -> list[Path]:
+    """递归扫描，返回文件路径列表"""
+    cfg = get_rag_qa_config()
+    root_path = _resolve_path(root or cfg.get("scan_root", "美团"))
+    exclude_list = exclude if exclude is not None else cfg.get("scan_exclude", ["美团/订单数据"])
+    exclude_norm = [_normalize_rel_path(e) for e in exclude_list]
+    ext_set = extensions or SCAN_EXTENSIONS
+
+    if not root_path.exists():
+        logger.warning("扫描根目录不存在: %s", root_path)
+        return []
+
+    files: list[Path] = []
+    for fp in root_path.rglob("*"):
+        if not fp.is_file():
+            continue
+        if fp.suffix.lower() not in ext_set:
+            continue
+        rel = _normalize_rel_path(fp)
+        if any(rel.startswith(ex) or rel == ex for ex in exclude_norm):
+            continue
+        files.append(fp)
+    return sorted(files)
+
+
+def parse_date_range(filename: str) -> str:
+    """从文件名解析日期区间"""
+    m = DATE_RANGE_RE.search(filename)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}"
+    return ""
+
+
+def infer_data_category(filepath: str) -> str:
+    """从相对路径推断数据类别"""
+    rel = _normalize_rel_path(filepath)
+    if rel.startswith("美团/商品数据/") or rel == "美团/商品列表.xlsx":
+        return "商品"
+    if rel.startswith("美团/服务数据/"):
+        return "服务"
+    if rel.startswith("美团/交易数据/"):
+        return "交易"
+    if rel.startswith("美团/流量数据/"):
+        return "流量"
+    return "未知"
+
+
+def inject_store_metadata(chunk: ChunkRecord, store: dict[str, str]) -> ChunkRecord:
+    """为 chunk 写入 store 字段与文本前缀"""
+    chunk.store_name = store["store_name"]
+    chunk.store_id = store["store_id"]
+    chunk.store_city = store["store_city"]
+    prefix = _store_prefix(store)
+    if not chunk.text.startswith("[门店]"):
+        chunk.text = f"{prefix}\n{chunk.text}"
+    return chunk
+
+
+def _read_csv_with_encoding(filepath: Path) -> pd.DataFrame:
+    for enc in ("utf-8-sig", "utf-8", "gbk"):
+        try:
+            return pd.read_csv(filepath, encoding=enc, dtype=str, keep_default_na=False)
+        except UnicodeDecodeError:
+            continue
+    raise UnicodeDecodeError("csv", b"", 0, 1, "无法识别 CSV 编码")
+
+
+def _row_to_text(
+    source_file: str,
+    row_number: int,
+    headers: list[str],
+    values: list[str],
+    store: dict[str, str],
+) -> str:
+    parts = []
+    for h, v in zip(headers, values):
+        val = str(v).replace("\n", " ").replace("\r", " ").strip()
+        parts.append(f"{h}: {val}")
+    body = " | ".join(parts)
+    return (
+        f"{_store_prefix(store)}\n"
+        f"[来源] {source_file} | 行号: {row_number}\n"
+        f"{body}"
+    )
+
+
+def chunk_csv(filepath: Path) -> list[ChunkRecord]:
+    """CSV 按行切片；导入前删除全列完全相同的重复行（保留首条）"""
+    rel = _normalize_rel_path(filepath)
+    store = get_store_config()
+    date_range = parse_date_range(filepath.name)
+    data_category = infer_data_category(rel)
+    file_mtime = filepath.stat().st_mtime
+
+    df = _read_csv_with_encoding(filepath)
+    before_rows = len(df)
+    df = df.drop_duplicates(keep="first")
+    dup_removed = before_rows - len(df)
+    if dup_removed:
+        logger.info("CSV 去重 %s: 删除 %d 行全列重复", rel, dup_removed)
+
+    headers = [str(c) for c in df.columns]
+    chunks: list[ChunkRecord] = []
+
+    for idx, row in df.iterrows():
+        row_number = int(idx) + 2
+        values = [str(row[c]) for c in df.columns]
+        if all(not v.strip() for v in values):
+            continue
+        text = _row_to_text(rel, row_number, headers, values, store)
+        text, truncated = _truncate_text(text)
+        chunk_id = _make_chunk_id(rel, str(row_number))
+        chunks.append(
+            ChunkRecord(
+                chunk_id=chunk_id,
+                source_file=rel,
+                file_type="csv",
+                row_number=row_number,
+                heading_path=None,
+                data_category=data_category,
+                date_range=date_range,
+                text=text,
+                file_mtime=file_mtime,
+                store_name=store["store_name"],
+                store_id=store["store_id"],
+                store_city=store["store_city"],
+                truncated=truncated,
+            )
+        )
+    return chunks
+
+
+def chunk_xlsx(
+    filepath: Path,
+    header_row: int | None = None,
+    data_start_row: int | None = None,
+) -> list[ChunkRecord]:
+    """XLSX 按行切片"""
+    cfg = get_rag_qa_config()
+    header_row = header_row or int(cfg.get("xlsx_header_row", 1))
+    data_start_row = data_start_row or int(cfg.get("xlsx_data_start_row", 3))
+
+    rel = _normalize_rel_path(filepath)
+    store = get_store_config()
+    date_range = parse_date_range(filepath.name)
+    data_category = infer_data_category(rel)
+    file_mtime = filepath.stat().st_mtime
+
+    df = pd.read_excel(
+        filepath,
+        sheet_name=0,
+        header=header_row - 1,
+        dtype=str,
+    )
+    df = df.fillna("")
+    headers = [str(c) for c in df.columns]
+    chunks: list[ChunkRecord] = []
+
+    for i in range(data_start_row - header_row - 1, len(df)):
+        row = df.iloc[i]
+        row_number = i + header_row + 1
+        values = [str(row[c]) for c in df.columns]
+        if all(not v.strip() for v in values):
+            continue
+        text = _row_to_text(rel, row_number, headers, values, store)
+        text, truncated = _truncate_text(text)
+        chunk_id = _make_chunk_id(rel, str(row_number))
+        chunks.append(
+            ChunkRecord(
+                chunk_id=chunk_id,
+                source_file=rel,
+                file_type="xlsx",
+                row_number=row_number,
+                heading_path=None,
+                data_category=data_category,
+                date_range=date_range,
+                text=text,
+                file_mtime=file_mtime,
+                store_name=store["store_name"],
+                store_id=store["store_id"],
+                store_city=store["store_city"],
+                truncated=truncated,
+            )
+        )
+    return chunks
+
+
+def _heading_path_part(title_line: str) -> str:
+    m = re.match(r"^#{1,6}\s+(.+)$", title_line.strip())
+    if not m:
+        return title_line.strip()
+    raw = m.group(1).strip()
+    for sep in ("：", ":"):
+        if sep in raw:
+            left, right = raw.split(sep, 1)
+            return f"{left.strip()}:{right.strip()}"
+    return raw
+
+
+def chunk_md(filepath: Path) -> list[ChunkRecord]:
+    """MD 按全部标题层级切片，写入 parent_chunk_id"""
+    rel = _normalize_rel_path(filepath)
+    store = get_store_config()
+    date_range = parse_date_range(filepath.name)
+    data_category = infer_data_category(rel)
+    file_mtime = filepath.stat().st_mtime
+    content = filepath.read_text(encoding="utf-8")
+    lines = content.splitlines()
+
+    global_prefix_lines: list[str] = []
+    first_heading_idx: int | None = None
+    for i, line in enumerate(lines):
+        if HEADING_RE.match(line):
+            first_heading_idx = i
+            break
+        if line.startswith(">"):
+            global_prefix_lines.append(line)
+    global_prefix = "\n".join(global_prefix_lines)
+    if global_prefix:
+        global_prefix += "\n\n"
+
+    headings: list[dict[str, Any]] = []
+    for i, line in enumerate(lines):
+        m = HEADING_RE.match(line)
+        if m:
+            headings.append(
+                {
+                    "level": len(m.group(1)),
+                    "line_idx": i,
+                    "raw_line": line,
+                    "char_offset": sum(len(l) + 1 for l in lines[:i]),
+                }
+            )
+
+    chunks: list[ChunkRecord] = []
+    line_to_chunk_id: dict[int, str] = {}
+
+    if not headings:
+        text = f"{_store_prefix(store)}\n{content.strip()}"
+        text, truncated = _truncate_text(text)
+        chunk_id = _make_chunk_id(rel, "full")
+        chunks.append(
+            ChunkRecord(
+                chunk_id=chunk_id,
+                source_file=rel,
+                file_type="md",
+                row_number=None,
+                heading_path=None,
+                data_category=data_category,
+                date_range=date_range,
+                text=text,
+                file_mtime=file_mtime,
+                char_offset=0,
+                heading_level=None,
+                parent_chunk_id=None,
+                store_name=store["store_name"],
+                store_id=store["store_id"],
+                store_city=store["store_city"],
+                truncated=truncated,
+            )
+        )
+        return chunks
+
+    stack: list[tuple[int, str, str]] = []
+
+    for idx, h in enumerate(headings):
+        level = h["level"]
+        while stack and stack[-1][0] >= level:
+            stack.pop()
+
+        parent_chunk_id = stack[-1][2] if stack else None
+        # 优先在第一个子标题处截断，避免父块重复嵌入子块正文（spec §3.4）
+        end_line = len(lines)
+        for j in range(idx + 1, len(headings)):
+            if headings[j]["level"] > level:
+                end_line = headings[j]["line_idx"]
+                break
+            if headings[j]["level"] <= level:
+                end_line = headings[j]["line_idx"]
+                break
+
+        section_lines = lines[h["line_idx"] : end_line]
+        body = "\n".join(section_lines).strip()
+        if not body:
+            continue
+
+        ancestor_lines = [item[1] for item in stack]
+        path_parts = [_heading_path_part(x) for x in ancestor_lines]
+        path_parts.append(_heading_path_part(h["raw_line"]))
+        heading_path = " > ".join(path_parts)
+
+        text_parts = [_store_prefix(store)]
+        if global_prefix:
+            text_parts.append(global_prefix.rstrip())
+        text_parts.extend(ancestor_lines)
+        text_parts.append(body)
+        text = "\n".join(text_parts)
+        text, truncated = _truncate_text(text)
+
+        chunk_id = _make_chunk_id(rel, heading_path)
+        line_to_chunk_id[h["line_idx"]] = chunk_id
+        chunk = ChunkRecord(
+            chunk_id=chunk_id,
+            source_file=rel,
+            file_type="md",
+            row_number=None,
+            heading_path=heading_path,
+            data_category=data_category,
+            date_range=date_range,
+            text=text,
+            file_mtime=file_mtime,
+            char_offset=h["char_offset"],
+            heading_level=level,
+            parent_chunk_id=parent_chunk_id,
+            store_name=store["store_name"],
+            store_id=store["store_id"],
+            store_city=store["store_city"],
+            truncated=truncated,
+        )
+        chunks.append(chunk)
+        stack.append((level, h["raw_line"], chunk_id))
+
+    return chunks
+
+
+def chunk_file(filepath: Path) -> list[ChunkRecord]:
+    """按扩展名分发切片方法"""
+    suffix = filepath.suffix.lower()
+    if suffix == ".csv":
+        return chunk_csv(filepath)
+    if suffix == ".xlsx":
+        return chunk_xlsx(filepath)
+    if suffix == ".md":
+        return chunk_md(filepath)
+    return []
+
+
+def build_stores_summary(chunks: list[ChunkRecord]) -> list[dict[str, Any]]:
+    """汇总门店列表，生成 stores.pkl 内容"""
+    counter: dict[str, dict[str, Any]] = {}
+    for c in chunks:
+        sid = c.store_id
+        if sid not in counter:
+            counter[sid] = {
+                "store_id": c.store_id,
+                "store_name": c.store_name,
+                "store_city": c.store_city,
+                "chunk_count": 0,
+            }
+        counter[sid]["chunk_count"] += 1
+    return list(counter.values())
+
+
+def resolve_parent_chunks(
+    chunk_ids: list[str],
+    metadata: dict[str, dict[str, Any]],
+    include_ancestors: bool = True,
+) -> list[str]:
+    """MD 父块召回，返回需追加的父块 chunk_id 列表（父在前）"""
+    parent_ids: list[str] = []
+    seen: set[str] = set(chunk_ids)
+
+    for cid in chunk_ids:
+        meta = metadata.get(cid, {})
+        current = meta.get("parent_chunk_id")
+        chain: list[str] = []
+        while current and current not in seen:
+            chain.append(current)
+            seen.add(current)
+            if not include_ancestors:
+                break
+            current = metadata.get(current, {}).get("parent_chunk_id")
+        parent_ids.extend(reversed(chain))
+
+    ordered: list[str] = []
+    added: set[str] = set()
+    for pid in parent_ids:
+        if pid not in added and pid not in chunk_ids:
+            ordered.append(pid)
+            added.add(pid)
+    return ordered
+
+
+# ---------------------------------------------------------------------------
+# 10.3 Embedding 与 Rerank 域
+# ---------------------------------------------------------------------------
+
+
+@lru_cache(maxsize=1)
+def get_embedding_model() -> SentenceTransformer:
+    """懒加载 SentenceTransformer 单例"""
+    cfg = get_rag_qa_config()
+    model_path = cfg.get("embedding_model", r"D:/dev/models/BAAI/bge-m3")
+    logger.info("加载 Embedding 模型: %s", model_path)
+    return SentenceTransformer(model_path)
+
+
+def generate_embedding(text: str) -> np.ndarray:
+    """单条文本 -> float32[1024]"""
+    cfg = get_rag_qa_config()
+    normalize = _parse_bool(cfg.get("normalize_embeddings", True))
+    model = get_embedding_model()
+    vec = model.encode(text, normalize_embeddings=normalize)
+    return np.asarray(vec, dtype=np.float32)
+
+
+def generate_embeddings_batch(
+    texts: list[str],
+    batch_size: int | None = None,
+) -> np.ndarray:
+    """批量编码"""
+    if not texts:
+        dim = int(get_rag_qa_config().get("embedding_dim", 1024))
+        return np.zeros((0, dim), dtype=np.float32)
+    cfg = get_rag_qa_config()
+    batch_size = batch_size or int(cfg.get("batch_size", 32))
+    normalize = _parse_bool(cfg.get("normalize_embeddings", True))
+    model = get_embedding_model()
+    vectors = model.encode(
+        texts,
+        batch_size=batch_size,
+        normalize_embeddings=normalize,
+        show_progress_bar=len(texts) > 100,
+    )
+    return np.asarray(vectors, dtype=np.float32)
+
+
+@lru_cache(maxsize=1)
+def get_rerank_model() -> CrossEncoder:
+    """懒加载 CrossEncoder 单例"""
+    cfg = get_rag_qa_config()
+    model_path = cfg.get("rerank_model", r"D:/dev/models/BAAI/bge-reranker-v2-m3")
+    logger.info("加载 Rerank 模型: %s", model_path)
+    return CrossEncoder(model_path)
+
+
+def rerank(
+    query: str,
+    candidates: list[tuple[str, dict[str, Any]]],
+    top_k: int,
+) -> list[tuple[str, float, dict[str, Any]]]:
+    """bge-reranker 对候选重排"""
+    if not candidates:
+        return []
+    cfg = get_rag_qa_config()
+    batch_size = int(cfg.get("rerank_batch_size", 16))
+    model = get_rerank_model()
+    pairs = [(query, meta["text"]) for _, meta in candidates]
+    scores: list[float] = []
+    for i in range(0, len(pairs), batch_size):
+        batch = pairs[i : i + batch_size]
+        batch_scores = model.predict(batch)
+        scores.extend(float(s) for s in batch_scores)
+    ranked = sorted(
+        zip(candidates, scores),
+        key=lambda x: x[1],
+        reverse=True,
+    )
+    return [(cid, score, meta) for (cid, meta), score in ranked[:top_k]]
+
+
+def warmup_models(include_rerank: bool = True) -> None:
+    """预加载 Embedding / Rerank 模型，避免首次检索冷启动"""
+    get_embedding_model()
+    if include_rerank:
+        get_rerank_model()
+
+
+def get_faiss_use_gpu() -> bool:
+    """是否启用 Faiss GPU（读 config）"""
+    return _parse_bool(get_rag_qa_config().get("use_faiss_gpu", False))
+
+
+@lru_cache(maxsize=1)
+def _get_faiss_gpu_resources() -> Any:
+    """Faiss GPU 资源单例"""
+    return faiss.StandardGpuResources()
+
+
+def _faiss_index_to_gpu(cpu_index: faiss.Index) -> tuple[faiss.Index, bool]:
+    """检索时将 CPU 索引迁到 GPU；失败则返回 CPU 索引"""
+    if not get_faiss_use_gpu():
+        return cpu_index, False
+    try:
+        gpu_index = faiss.index_cpu_to_gpu(_get_faiss_gpu_resources(), 0, cpu_index)
+        return gpu_index, True
+    except Exception as exc:
+        logger.warning("Faiss 检索 GPU 降级 CPU: %s", exc)
+        return cpu_index, False
+
+
+def _faiss_add_vectors_with_gpu(cpu_index: faiss.Index, vectors: np.ndarray) -> faiss.Index:
+    """建库时在 GPU 上 add 向量，完成后落盘为 CPU 格式"""
+    try:
+        gpu_index = faiss.index_cpu_to_gpu(_get_faiss_gpu_resources(), 0, cpu_index)
+        gpu_index.add(vectors)
+        logger.info("Faiss 索引已在 GPU 上构建并落盘为 CPU 格式")
+        return faiss.index_gpu_to_cpu(gpu_index)
+    except Exception as exc:
+        logger.warning("Faiss GPU 不可用，降级 CPU: %s", exc)
+        cpu_index.add(vectors)
+        return cpu_index
+
+
+def _get_build_options() -> tuple[bool, int]:
+    """建库常用配置：use_gpu, batch_size"""
+    cfg = get_rag_qa_config()
+    return get_faiss_use_gpu(), int(cfg.get("batch_size", 32))
+
+
+def _index_size_mb(paths: dict[str, Path]) -> float:
+    if paths["index"].exists():
+        return paths["index"].stat().st_size / (1024 * 1024)
+    return 0.0
+
+
+@contextmanager
+def _measure_step(step_ms: dict[str, float], name: str):
+    """计时单个检索阶段"""
+    t0 = time.time()
+    yield
+    step_ms[name] = (time.time() - t0) * 1000
+
+
+# ---------------------------------------------------------------------------
+# 10.4 向量存储域
+# ---------------------------------------------------------------------------
+
+
+def _faiss_paths() -> dict[str, Path]:
+    cfg = get_rag_qa_config()
+    base = _resolve_path(cfg.get("faiss_index_path", "data/rag/faiss_index"))
+    base.mkdir(parents=True, exist_ok=True)
+    return {
+        "base": base,
+        "index": base / "index.faiss",
+        "metadata": base / "metadata.pkl",
+        "page_info": base / "page_info.pkl",
+        "bm25": base / "bm25_index.pkl",
+        "stores": base / "stores.pkl",
+        "build_meta": base / "build_meta.json",
+    }
+
+
+def _lancedb_path() -> Path:
+    cfg = get_rag_qa_config()
+    path = _resolve_path(cfg.get("lancedb_path", "data/rag/lancedb_data"))
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def init_lancedb(path: Path | None = None) -> Any:
+    """连接 LanceDB"""
+    db_path = path or _lancedb_path()
+    return lancedb.connect(str(db_path))
+
+
+def _chunk_to_lance_row(chunk: ChunkRecord, vector: np.ndarray) -> dict[str, Any]:
+    return {
+        "id": chunk.chunk_id,
+        "text": chunk.text,
+        "vector": vector.tolist(),
+        "source_file": chunk.source_file,
+        "file_type": chunk.file_type,
+        "data_category": chunk.data_category,
+        "date_range": chunk.date_range,
+        "row_number": chunk.row_number if chunk.row_number is not None else -1,
+        "heading_path": chunk.heading_path or "",
+        "parent_chunk_id": chunk.parent_chunk_id or "",
+        "store_name": chunk.store_name,
+        "store_id": chunk.store_id,
+        "store_city": chunk.store_city,
+        "file_mtime": float(chunk.file_mtime),
+    }
+
+
+def write_chunks_to_lancedb(
+    chunks: list[ChunkRecord],
+    vectors: np.ndarray,
+    full_replace: bool = True,
+) -> None:
+    """全量或 upsert 写入 knowledge 表"""
+    db = init_lancedb()
+    rows = [_chunk_to_lance_row(c, vectors[i]) for i, c in enumerate(chunks)]
+    if not rows:
+        return
+    if full_replace:
+        try:
+            db.drop_table("knowledge")
+        except Exception:
+            pass
+        db.create_table("knowledge", rows, mode="overwrite")
+        return
+    try:
+        db.create_table("knowledge", rows, mode="append")
+    except Exception:
+        db.create_table("knowledge", rows, mode="overwrite")
+
+
+def delete_chunks_by_source_file(source_file: str) -> None:
+    """按源文件删除 LanceDB 记录"""
+    db = init_lancedb()
+    try:
+        table = db.open_table("knowledge")
+    except Exception:
+        return
+    escaped = source_file.replace("'", "''")
+    table.delete(f"source_file = '{escaped}'")
+
+
+def _tokenize_for_bm25(text: str) -> list[str]:
+    tokens = jieba.lcut(text)
+    return [t for t in tokens if t.strip() and len(t.strip()) > 1]
+
+
+def build_bm25_index(chunks: list[ChunkRecord]) -> dict[str, Any]:
+    """构建 BM25Okapi 语料"""
+    tokenized = [_tokenize_for_bm25(c.text) for c in chunks]
+    chunk_ids = [c.chunk_id for c in chunks]
+    bm25 = BM25Okapi(tokenized)
+    return {"bm25": bm25, "tokenized_corpus": tokenized, "chunk_ids": chunk_ids}
+
+
+def build_faiss_index(vectors: np.ndarray, use_gpu: bool = False) -> faiss.Index:
+    """构建 IndexFlatIP，可选 GPU"""
+    dim = vectors.shape[1]
+    cpu_index = faiss.IndexFlatIP(dim)
+    if vectors.shape[0] == 0:
+        return cpu_index
+
+    if use_gpu:
+        return _faiss_add_vectors_with_gpu(cpu_index, vectors)
+
+    cpu_index.add(vectors)
+    return cpu_index
+
+
+def _chunk_to_metadata_dict(
+    c: ChunkRecord,
+    chunk_index: int,
+    store: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    store = store or {}
+    return {
+        "chunk_id": c.chunk_id,
+        "source_file": c.source_file,
+        "file_type": c.file_type,
+        "chunk_index": chunk_index,
+        "row_number": c.row_number,
+        "heading_path": c.heading_path,
+        "parent_chunk_id": c.parent_chunk_id,
+        "store_name": c.store_name or store.get("store_name", ""),
+        "store_id": c.store_id or store.get("store_id", ""),
+        "store_city": c.store_city or store.get("store_city", ""),
+        "data_category": c.data_category,
+        "date_range": c.date_range,
+        "text": c.text,
+        "file_mtime": c.file_mtime,
+        "truncated": c.truncated,
+    }
+
+
+def _chunk_to_page_info_entry(
+    c: ChunkRecord,
+    faiss_id: int,
+    store: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    store = store or {}
+    return {
+        "faiss_id": faiss_id,
+        "chunk_id": c.chunk_id,
+        "source_file": c.source_file,
+        "row_number": c.row_number,
+        "heading_path": c.heading_path,
+        "char_offset": c.char_offset,
+        "store_id": c.store_id or store.get("store_id", ""),
+    }
+
+
+def _build_metadata_and_page_info(
+    chunks: list[ChunkRecord],
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    metadata: dict[str, dict[str, Any]] = {}
+    page_info: list[dict[str, Any]] = []
+    for i, c in enumerate(chunks):
+        meta = _chunk_to_metadata_dict(c, i)
+        metadata[c.chunk_id] = meta
+        page_info.append(_chunk_to_page_info_entry(c, i))
+    return metadata, page_info
+
+
+def _read_persistence_files(paths: dict[str, Path]) -> dict[str, Any]:
+    """从磁盘读取索引与元数据（不含进程缓存、不含 GPU）"""
+    index = faiss.read_index(str(paths["index"]))
+    with paths["metadata"].open("rb") as f:
+        metadata = pickle.load(f)
+    with paths["page_info"].open("rb") as f:
+        page_info = pickle.load(f)
+    with paths["bm25"].open("rb") as f:
+        bm25_data = pickle.load(f)
+    stores: list[dict[str, Any]] = []
+    if paths["stores"].exists():
+        with paths["stores"].open("rb") as f:
+            stores = pickle.load(f)
+    return {
+        "index": index,
+        "metadata": metadata,
+        "page_info": page_info,
+        "bm25_data": bm25_data,
+        "stores": stores,
+    }
+
+
+def save_persistence(
+    faiss_index: faiss.Index,
+    metadata: dict[str, dict[str, Any]],
+    page_info: list[dict[str, Any]],
+    bm25_data: dict[str, Any],
+    stores: list[dict[str, Any]],
+    paths: dict[str, Path] | None = None,
+) -> None:
+    """保存全套索引文件"""
+    paths = paths or _faiss_paths()
+    faiss.write_index(faiss_index, str(paths["index"]))
+    with paths["metadata"].open("wb") as f:
+        pickle.dump(metadata, f)
+    with paths["page_info"].open("wb") as f:
+        pickle.dump(page_info, f)
+    with paths["bm25"].open("wb") as f:
+        pickle.dump(bm25_data, f)
+    with paths["stores"].open("wb") as f:
+        pickle.dump(stores, f)
+    build_meta = _load_build_meta(paths)
+    build_meta["build_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    build_meta["total_chunks"] = len(page_info)
+    _save_build_meta(build_meta, paths)
+    global _persistence_cache
+    _persistence_cache = None
+
+
+def load_persistence(paths: dict[str, Path] | None = None) -> dict[str, Any]:
+    """加载索引到内存（进程内缓存）"""
+    global _persistence_cache
+    if _persistence_cache is not None:
+        return _persistence_cache
+
+    paths = paths or _faiss_paths()
+    if not paths["index"].exists():
+        raise FileNotFoundError(f"索引不存在，请先执行 build: {paths['index']}")
+
+    data = _read_persistence_files(paths)
+    index, gpu_enabled = _faiss_index_to_gpu(data["index"])
+    data["index"] = index
+    data["paths"] = paths
+    data["gpu_enabled"] = gpu_enabled
+    _persistence_cache = data
+    return _persistence_cache
+
+
+def filter_by_store_id(
+    chunk_ids: list[str],
+    metadata: dict[str, dict[str, Any]],
+    store_id: str | None,
+) -> list[str]:
+    """按 store_id 过滤检索候选"""
+    if not store_id:
+        return chunk_ids
+    return [cid for cid in chunk_ids if metadata.get(cid, {}).get("store_id") == store_id]
+
+
+def _filter_search_results(
+    results: list[tuple[str, float]],
+    metadata: dict[str, dict[str, Any]],
+    store_id: str | None,
+) -> list[tuple[str, float]]:
+    """过滤检索得分列表中的门店候选"""
+    if not store_id:
+        return results
+    allowed = set(filter_by_store_id([cid for cid, _ in results], metadata, store_id))
+    return [(cid, score) for cid, score in results if cid in allowed]
+
+
+def search_faiss(
+    query_vector: np.ndarray,
+    retrieve_k: int,
+    persistence: dict[str, Any] | None = None,
+) -> list[tuple[str, float]]:
+    """Faiss 向量检索"""
+    data = persistence or load_persistence()
+    index = data["index"]
+    page_info = data["page_info"]
+    if index.ntotal == 0:
+        return []
+
+    q = query_vector.reshape(1, -1).astype(np.float32)
+    k = min(retrieve_k, index.ntotal)
+    scores, indices = index.search(q, k)
+    results: list[tuple[str, float]] = []
+    for score, idx in zip(scores[0], indices[0]):
+        if idx < 0:
+            continue
+        info = page_info[idx]
+        cid = info["chunk_id"]
+        results.append((cid, float(score)))
+    return results
+
+
+def search_bm25(
+    query: str,
+    retrieve_k: int,
+    persistence: dict[str, Any] | None = None,
+) -> list[tuple[str, float]]:
+    """BM25 关键词检索"""
+    data = persistence or load_persistence()
+    bm25_data = data["bm25_data"]
+    bm25: BM25Okapi = bm25_data["bm25"]
+    chunk_ids: list[str] = bm25_data["chunk_ids"]
+    if not chunk_ids:
+        return []
+
+    tokens = _tokenize_for_bm25(query)
+    if not tokens:
+        return []
+    scores = bm25.get_scores(tokens)
+    ranked = sorted(enumerate(scores), key=lambda x: x[1], reverse=True)
+    results: list[tuple[str, float]] = []
+    for idx, score in ranked[:retrieve_k]:
+        if score <= 0:
+            continue
+        results.append((chunk_ids[idx], float(score)))
+    return results
+
+
+def hybrid_merge(
+    vec_results: list[tuple[str, float]],
+    bm25_results: list[tuple[str, float]],
+    alpha: float,
+) -> list[tuple[str, float, float, float]]:
+    """融合两路候选并去重，返回 (chunk_id, hybrid, vec, bm25)"""
+    vec_map = {cid: s for cid, s in vec_results}
+    bm25_map = {cid: s for cid, s in bm25_results}
+    all_ids = list(dict.fromkeys(list(vec_map.keys()) + list(bm25_map.keys())))
+
+    def _norm(scores: list[float]) -> dict[float, float]:
+        if not scores:
+            return {}
+        mn, mx = min(scores), max(scores)
+        if mx == mn:
+            return {s: 1.0 for s in scores}
+        return {s: (s - mn) / (mx - mn) for s in scores}
+
+    vec_vals = list(vec_map.values())
+    bm25_vals = list(bm25_map.values())
+    vec_norm_map = _norm(vec_vals)
+    bm25_norm_map = _norm(bm25_vals)
+
+    merged: list[tuple[str, float, float, float]] = []
+    for cid in all_ids:
+        v = vec_map.get(cid, 0.0)
+        b = bm25_map.get(cid, 0.0)
+        v_n = vec_norm_map.get(v, 0.0) if cid in vec_map else 0.0
+        b_n = bm25_norm_map.get(b, 0.0) if cid in bm25_map else 0.0
+        hybrid = alpha * v_n + (1 - alpha) * b_n
+        merged.append((cid, hybrid, v, b))
+    merged.sort(key=lambda x: x[1], reverse=True)
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# 10.5 问答域
+# ---------------------------------------------------------------------------
+
+
+def _collect_all_chunks(incremental: bool) -> list[ChunkRecord]:
+    """扫描并切片，支持增量合并"""
+    store = get_store_config()
+    files = scan_files()
+    all_chunks: list[ChunkRecord] = []
+    existing_meta: dict[str, dict[str, Any]] = {}
+    paths = _faiss_paths()
+
+    if incremental and paths["metadata"].exists():
+        with paths["metadata"].open("rb") as f:
+            existing_meta = pickle.load(f)
+
+    file_to_old_ids: dict[str, list[str]] = {}
+    for cid, meta in existing_meta.items():
+        sf = meta.get("source_file", "")
+        file_to_old_ids.setdefault(sf, []).append(cid)
+
+    kept_chunks: list[ChunkRecord] = []
+    if incremental and existing_meta:
+        scanned_files = {_normalize_rel_path(f) for f in files}
+        for sf, ids in file_to_old_ids.items():
+            if sf not in scanned_files:
+                continue
+        for cid, meta in existing_meta.items():
+            sf = meta["source_file"]
+            fp = PROJECT_ROOT / sf.replace("/", "\\") if "\\" not in sf else PROJECT_ROOT / sf
+            if not fp.exists():
+                continue
+            current_mtime = fp.stat().st_mtime
+            if abs(current_mtime - meta.get("file_mtime", 0)) < 0.01:
+                kept_chunks.append(_chunk_record_from_metadata(meta))
+
+    for fp in files:
+        rel = _normalize_rel_path(fp)
+        need_process = True
+        if incremental and kept_chunks:
+            old_mtime = None
+            for c in kept_chunks:
+                if c.source_file == rel:
+                    old_mtime = c.file_mtime
+                    break
+            if old_mtime is not None and abs(fp.stat().st_mtime - old_mtime) < 0.01:
+                need_process = False
+        if not need_process:
+            continue
+        try:
+            chunks = chunk_file(fp)
+            for c in chunks:
+                inject_store_metadata(c, store)
+            all_chunks.extend(chunks)
+            logger.info("切片 %s -> %d chunks", rel, len(chunks))
+        except Exception as exc:
+            logger.error("文件切片失败 %s: %s", rel, exc)
+
+    if incremental:
+        changed_files = {c.source_file for c in all_chunks}
+        merged = [c for c in kept_chunks if c.source_file not in changed_files]
+        merged.extend(all_chunks)
+        return merged
+
+    for c in all_chunks:
+        inject_store_metadata(c, store)
+    return all_chunks
+
+
+def _load_build_meta(paths: dict[str, Path] | None = None) -> dict[str, Any]:
+    """读取建库阶段进度"""
+    paths = paths or _faiss_paths()
+    if paths["build_meta"].exists():
+        data = json.loads(paths["build_meta"].read_text(encoding="utf-8"))
+        data.setdefault("completed_stages", [])
+        data.setdefault("stage_chunk_counts", {})
+        data.setdefault("total_chunks", 0)
+        data.setdefault("build_time", "")
+        return data
+    return {
+        "build_time": "",
+        "completed_stages": [],
+        "total_chunks": 0,
+        "stage_chunk_counts": {},
+    }
+
+
+def _save_build_meta(meta: dict[str, Any], paths: dict[str, Path] | None = None) -> None:
+    """保存建库阶段进度"""
+    paths = paths or _faiss_paths()
+    meta["build_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    paths["build_meta"].write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+
+def _source_matches_stage(source_file: str, stage_prefix: str) -> bool:
+    """判断源文件是否属于某建库阶段"""
+    rel = _normalize_rel_path(source_file)
+    prefix = _normalize_rel_path(stage_prefix)
+    if rel == prefix:
+        return True
+    return rel.startswith(prefix + "/")
+
+
+def get_build_stages() -> list[str]:
+    """从配置读取分阶段建库顺序"""
+    cfg = get_rag_qa_config()
+    stages = cfg.get("build_stages")
+    if stages:
+        return [_normalize_rel_path(str(s)) for s in stages]
+    return [
+        "美团/交易数据",
+        "美团/商品数据",
+        "美团/服务数据",
+        "美团/流量数据",
+    ]
+
+
+def _scan_stage_files(stage_prefix: str) -> list[Path]:
+    """扫描单阶段文件"""
+    stage_prefix = _normalize_rel_path(stage_prefix)
+    return [
+        fp
+        for fp in scan_files()
+        if _source_matches_stage(_normalize_rel_path(fp), stage_prefix)
+    ]
+
+
+def _chunk_files(
+    files: list[Path],
+    store: dict[str, str] | None = None,
+    file_filter: str | None = None,
+) -> list[ChunkRecord]:
+    """批量切片并注入门店元数据"""
+    store = store or get_store_config()
+    chunks: list[ChunkRecord] = []
+    for fp in files:
+        rel = _normalize_rel_path(fp)
+        if file_filter and file_filter not in rel:
+            continue
+        try:
+            file_chunks = chunk_file(fp)
+            for c in file_chunks:
+                inject_store_metadata(c, store)
+            chunks.extend(file_chunks)
+            logger.info("切片 %s -> %d chunks", rel, len(file_chunks))
+        except Exception as exc:
+            logger.error("文件切片失败 %s: %s", rel, exc)
+    return chunks
+
+
+def _collect_stage_chunks(stage_prefix: str) -> list[ChunkRecord]:
+    """扫描并切片单阶段文件"""
+    return _chunk_files(_scan_stage_files(stage_prefix))
+
+
+def _chunk_record_from_metadata(meta: dict[str, Any]) -> ChunkRecord:
+    """从 metadata 还原 ChunkRecord"""
+    return ChunkRecord(
+        chunk_id=meta["chunk_id"],
+        source_file=meta["source_file"],
+        file_type=meta["file_type"],
+        row_number=meta.get("row_number"),
+        heading_path=meta.get("heading_path"),
+        data_category=meta.get("data_category", ""),
+        date_range=meta.get("date_range", ""),
+        text=meta["text"],
+        file_mtime=meta["file_mtime"],
+        parent_chunk_id=meta.get("parent_chunk_id"),
+        store_name=meta.get("store_name", ""),
+        store_id=meta.get("store_id", ""),
+        store_city=meta.get("store_city", ""),
+        truncated=meta.get("truncated", False),
+    )
+
+
+def _load_persistence_for_build(paths: dict[str, Path] | None = None) -> dict[str, Any] | None:
+    """加载 CPU 版索引供建库合并（不走 GPU 缓存）"""
+    paths = paths or _faiss_paths()
+    if not paths["index"].exists():
+        return None
+    data = _read_persistence_files(paths)
+    data["paths"] = paths
+    return data
+
+
+def _embed_valid_chunks(valid_chunks: list[ChunkRecord], batch_size: int) -> np.ndarray:
+    """批量 Embedding，返回 float32 向量矩阵"""
+    if not valid_chunks:
+        dim = int(get_rag_qa_config().get("embedding_dim", 1024))
+        return np.zeros((0, dim), dtype=np.float32)
+    texts = [c.text for c in valid_chunks]
+    vectors_list: list[np.ndarray] = []
+    total_batches = (len(texts) + batch_size - 1) // batch_size
+    for i in range(0, len(texts), batch_size):
+        batch_no = i // batch_size + 1
+        batch_texts = texts[i : i + batch_size]
+        logger.info("Embedding 进度: %d/%d", batch_no, total_batches)
+        try:
+            batch_vecs = generate_embeddings_batch(batch_texts, batch_size)
+        except Exception as exc:
+            logger.error("Embedding 批次失败，重试一次: %s", exc)
+            batch_vecs = generate_embeddings_batch(batch_texts, batch_size)
+        vectors_list.append(batch_vecs)
+    return np.vstack(vectors_list).astype(np.float32)
+
+
+def _chunks_in_page_order(
+    page_info: list[dict[str, Any]],
+    metadata: dict[str, dict[str, Any]],
+) -> list[ChunkRecord]:
+    """按 page_info / faiss_id 顺序还原 chunk 列表"""
+    chunks: list[ChunkRecord] = []
+    for info in page_info:
+        meta = metadata.get(info["chunk_id"])
+        if meta:
+            chunks.append(_chunk_record_from_metadata(meta))
+    return chunks
+
+
+def _remove_stage_chunks(
+    persistence: dict[str, Any],
+    stage_prefix: str,
+) -> tuple[list[ChunkRecord], np.ndarray]:
+    """从已有索引中移除指定阶段 chunk，返回保留 chunk 与向量"""
+    metadata = persistence["metadata"]
+    page_info = persistence["page_info"]
+    index = persistence["index"]
+    kept_chunks: list[ChunkRecord] = []
+    kept_vectors: list[np.ndarray] = []
+    for info in page_info:
+        cid = info["chunk_id"]
+        meta = metadata[cid]
+        if _source_matches_stage(meta["source_file"], stage_prefix):
+            continue
+        faiss_id = int(info["faiss_id"])
+        vec = index.reconstruct(faiss_id)
+        kept_chunks.append(_chunk_record_from_metadata(meta))
+        kept_vectors.append(vec)
+    if kept_vectors:
+        return kept_chunks, np.vstack(kept_vectors).astype(np.float32)
+    dim = int(get_rag_qa_config().get("embedding_dim", 1024))
+    return kept_chunks, np.zeros((0, dim), dtype=np.float32)
+
+
+def _persist_full_index(
+    valid_chunks: list[ChunkRecord],
+    vectors: np.ndarray,
+    use_gpu: bool,
+    paths: dict[str, Path],
+    lance_full_replace: bool = True,
+) -> int:
+    """全量写入 Faiss / BM25 / LanceDB / pkl"""
+    metadata, page_info = _build_metadata_and_page_info(valid_chunks)
+    bm25_data = build_bm25_index(valid_chunks)
+    stores = build_stores_summary(valid_chunks)
+    faiss_index = build_faiss_index(vectors, use_gpu=use_gpu)
+    write_chunks_to_lancedb(valid_chunks, vectors, full_replace=lance_full_replace)
+    save_persistence(faiss_index, metadata, page_info, bm25_data, stores, paths)
+    return len(valid_chunks)
+
+
+def _append_to_index(
+    persistence: dict[str, Any],
+    new_chunks: list[ChunkRecord],
+    new_vectors: np.ndarray,
+    use_gpu: bool,
+    paths: dict[str, Path],
+) -> int:
+    """将新阶段 chunk 追加到已有索引"""
+    if new_vectors.shape[0] != len(new_chunks):
+        raise ValueError("向量数与 chunk 数不一致")
+    index = persistence["index"]
+    metadata = dict(persistence["metadata"])
+    page_info = list(persistence["page_info"])
+    base_faiss_id = index.ntotal
+    index.add(new_vectors.astype(np.float32))
+    store = get_store_config()
+    for i, c in enumerate(new_chunks):
+        faiss_id = base_faiss_id + i
+        metadata[c.chunk_id] = _chunk_to_metadata_dict(c, faiss_id, store)
+        page_info.append(_chunk_to_page_info_entry(c, faiss_id, store))
+    all_chunks = _chunks_in_page_order(page_info, metadata)
+    bm25_data = build_bm25_index(all_chunks)
+    stores = build_stores_summary(all_chunks)
+    write_chunks_to_lancedb(new_chunks, new_vectors, full_replace=False)
+    save_persistence(index, metadata, page_info, bm25_data, stores, paths)
+    return len(all_chunks)
+
+
+def _mark_stage_completed(
+    stage_prefix: str,
+    chunk_count: int,
+    paths: dict[str, Path],
+) -> None:
+    """更新阶段完成状态"""
+    stage_prefix = _normalize_rel_path(stage_prefix)
+    build_meta = _load_build_meta(paths)
+    completed = list(build_meta.get("completed_stages", []))
+    if stage_prefix not in completed:
+        completed.append(stage_prefix)
+    build_meta["completed_stages"] = completed
+    counts = dict(build_meta.get("stage_chunk_counts", {}))
+    counts[stage_prefix] = chunk_count
+    build_meta["stage_chunk_counts"] = counts
+    build_meta["total_chunks"] = sum(counts.values())
+    _save_build_meta(build_meta, paths)
+
+
+def build_index_stage(
+    stage_prefix: str,
+    stage_no: int = 1,
+    total_stages: int = 1,
+    force: bool = False,
+    skip_if_done: bool = True,
+) -> bool:
+    """单阶段建库；返回是否实际执行"""
+    _setup_logging()
+    stage_prefix = _normalize_rel_path(stage_prefix)
+    paths = _faiss_paths()
+    build_meta = _load_build_meta(paths)
+
+    if skip_if_done and not force and stage_prefix in build_meta.get("completed_stages", []):
+        msg = f"[阶段 {stage_no}/{total_stages}] {stage_prefix} - 跳过（已完成）"
+        logger.info(msg)
+        print(msg)
+        return False
+
+    t0 = time.time()
+    use_gpu, batch_size = _get_build_options()
+
+    if force:
+        completed = [s for s in build_meta.get("completed_stages", []) if s != stage_prefix]
+        build_meta["completed_stages"] = completed
+        counts = dict(build_meta.get("stage_chunk_counts", {}))
+        counts.pop(stage_prefix, None)
+        build_meta["stage_chunk_counts"] = counts
+        _save_build_meta(build_meta, paths)
+
+    chunks = _collect_stage_chunks(stage_prefix)
+    if not chunks:
+        msg = f"[阶段 {stage_no}/{total_stages}] {stage_prefix} - 无 chunk，跳过"
+        logger.warning(msg)
+        print(msg)
+        return False
+
+    valid_chunks = [c for c in chunks if c.text.strip()]
+    total_batches = (len(valid_chunks) + batch_size - 1) // batch_size if valid_chunks else 0
+    logger.info(
+        "[阶段 %d/%d] %s - 开始 Embedding: chunk %d, 批次 %d, batch_size %d",
+        stage_no,
+        total_stages,
+        stage_prefix,
+        len(valid_chunks),
+        total_batches,
+        batch_size,
+    )
+    print(
+        f"[阶段 {stage_no}/{total_stages}] {stage_prefix} - "
+        f"开始 Embedding: chunk {len(valid_chunks)}, 批次 {total_batches}"
+    )
+
+    vectors = _embed_valid_chunks(valid_chunks, batch_size)
+    logger.info("[阶段 %d/%d] %s - Embedding 完成，写入索引 ...", stage_no, total_stages, stage_prefix)
+
+    existing = _load_persistence_for_build(paths)
+    if force and existing is not None:
+        kept_chunks, kept_vectors = _remove_stage_chunks(existing, stage_prefix)
+        all_chunks = kept_chunks + valid_chunks
+        if kept_vectors.shape[0] and vectors.shape[0]:
+            all_vectors = np.vstack([kept_vectors, vectors])
+        elif vectors.shape[0]:
+            all_vectors = vectors
+        else:
+            all_vectors = kept_vectors
+        total_chunks = _persist_full_index(all_chunks, all_vectors, use_gpu, paths, lance_full_replace=True)
+    elif existing is not None and not force:
+        total_chunks = _append_to_index(existing, valid_chunks, vectors, use_gpu, paths)
+    else:
+        total_chunks = _persist_full_index(valid_chunks, vectors, use_gpu, paths, lance_full_replace=True)
+
+    _mark_stage_completed(stage_prefix, len(valid_chunks), paths)
+
+    elapsed = time.time() - t0
+    index_size = _index_size_mb(paths)
+    msg = (
+        f"[阶段 {stage_no}/{total_stages}] {stage_prefix} - 建库完成: "
+        f"本阶段 chunk {len(valid_chunks)}, 累计 {total_chunks}, "
+        f"耗时 {elapsed:.1f}s, index.faiss {index_size:.1f} MB"
+    )
+    logger.info(msg)
+    print(msg)
+    return True
+
+
+def delete_index_stage(stage_prefix: str) -> int:
+    """从索引中删除指定阶段 chunk，不重新 Embedding 保留阶段；返回删除条数"""
+    _setup_logging()
+    stage_prefix = _normalize_rel_path(stage_prefix)
+    paths = _faiss_paths()
+    use_gpu, _batch_size = _get_build_options()
+
+    existing = _load_persistence_for_build(paths)
+    if existing is None:
+        removed = 0
+    else:
+        metadata = existing["metadata"]
+        removed = sum(
+            1
+            for m in metadata.values()
+            if _source_matches_stage(m.get("source_file", ""), stage_prefix)
+        )
+        if removed > 0:
+            kept_chunks, kept_vectors = _remove_stage_chunks(existing, stage_prefix)
+            _persist_full_index(kept_chunks, kept_vectors, use_gpu, paths, lance_full_replace=True)
+            logger.info("已删除阶段 %s 的 %d 条 chunk", stage_prefix, removed)
+        else:
+            logger.info("阶段 %s 无 chunk 可删", stage_prefix)
+
+    build_meta = _load_build_meta(paths)
+    completed = [s for s in build_meta.get("completed_stages", []) if s != stage_prefix]
+    counts = dict(build_meta.get("stage_chunk_counts", {}))
+    counts.pop(stage_prefix, None)
+    build_meta["completed_stages"] = completed
+    build_meta["stage_chunk_counts"] = counts
+    build_meta["total_chunks"] = sum(counts.values())
+    _save_build_meta(build_meta, paths)
+
+    msg = f"已清理阶段 {stage_prefix}：删除 {removed} 条 chunk，剩余 {build_meta['total_chunks']} 条"
+    print(msg)
+    return removed
+
+
+def build_index_stages(
+    stages: list[str] | None = None,
+    force_stage: bool = False,
+) -> None:
+    """按顺序执行多阶段建库，自动跳过已完成阶段"""
+    _setup_logging()
+    stage_list = [_normalize_rel_path(s) for s in (stages or get_build_stages())]
+    total = len(stage_list)
+    force = force_stage and len(stage_list) == 1
+    for i, stage in enumerate(stage_list, 1):
+        build_index_stage(
+            stage,
+            stage_no=i,
+            total_stages=total,
+            force=force,
+            skip_if_done=not force,
+        )
+
+
+def build_index(
+    full: bool = True,
+    incremental: bool = False,
+    file_filter: str | None = None,
+) -> None:
+    """建库入口；file_filter 非空时仅处理路径含该子串的文件"""
+    _setup_logging()
+    t0 = time.time()
+    use_gpu, batch_size = _get_build_options()
+    cfg = get_rag_qa_config()
+    file_filter = file_filter or cfg.get("build_file_filter") or None
+
+    if incremental and not full:
+        logger.info("增量建库模式")
+        chunks = _collect_all_chunks(incremental=True)
+    else:
+        mode = f"全量建库模式 (filter={file_filter})" if file_filter else "全量建库模式"
+        logger.info(mode)
+        chunks = _chunk_files(scan_files(), file_filter=file_filter)
+
+    if not chunks:
+        logger.warning("未生成任何 chunk，建库终止")
+        return
+
+    valid_chunks = [c for c in chunks if c.text.strip()]
+    total_batches = (len(valid_chunks) + batch_size - 1) // batch_size if valid_chunks else 0
+    logger.info("开始 Embedding: chunk %d, 批次 %d, batch_size %d", len(valid_chunks), total_batches, batch_size)
+
+    vectors = _embed_valid_chunks(valid_chunks, batch_size)
+
+    logger.info("Embedding 完成，构建 BM25 / Faiss / LanceDB ...")
+
+    paths = _faiss_paths()
+    _persist_full_index(valid_chunks, vectors, use_gpu, paths, lance_full_replace=True)
+
+    elapsed = time.time() - t0
+    index_size = _index_size_mb(paths)
+    source_files = len({c.source_file for c in valid_chunks})
+    logger.info(
+        "建库完成: 源文件 %d, chunk %d, 耗时 %.1fs, index.faiss %.1f MB",
+        source_files,
+        len(valid_chunks),
+        elapsed,
+        index_size,
+    )
+    print(
+        f"建库完成: 源文件 {source_files}, chunk {len(valid_chunks)}, "
+        f"耗时 {elapsed:.1f}s, index.faiss {index_size:.1f} MB"
+    )
+
+
+def _chunk_loc_label(meta: dict[str, Any]) -> str:
+    """从 metadata 提取行号或标题路径"""
+    row_number = meta.get("row_number")
+    if row_number is not None and row_number != -1:
+        return f"行号: {row_number}"
+    heading = meta.get("heading_path")
+    if heading:
+        return str(heading)
+    return ""
+
+
+def _retrieval_result_from_meta(
+    meta: dict[str, Any],
+    *,
+    chunk_id: str,
+    score: float = 0.0,
+    vector_score: float = 0.0,
+    bm25_score: float = 0.0,
+    hybrid_score: float = 0.0,
+    is_parent_context: bool = False,
+) -> RetrievalResult:
+    """由 metadata 构造 RetrievalResult"""
+    return RetrievalResult(
+        score=score,
+        vector_score=vector_score,
+        bm25_score=bm25_score,
+        hybrid_score=hybrid_score,
+        is_parent_context=is_parent_context,
+        text=meta["text"],
+        source_file=meta["source_file"],
+        row_number=meta.get("row_number"),
+        heading_path=meta.get("heading_path"),
+        parent_chunk_id=meta.get("parent_chunk_id"),
+        store_name=meta.get("store_name", ""),
+        store_id=meta.get("store_id", ""),
+        store_city=meta.get("store_city", ""),
+        date_range=meta.get("date_range", ""),
+        chunk_id=chunk_id,
+    )
+
+
+def search(
+    question: str,
+    top_k: int | None = None,
+    retrieve_k: int | None = None,
+    store_id: str | None = None,
+    use_rerank: bool = True,
+    use_bm25: bool = True,
+    alpha: float | None = None,
+    return_trace: bool = False,
+) -> list[RetrievalResult] | tuple[list[RetrievalResult], RetrievalTrace]:
+    """混合检索 + Rerank + 父块召回入口"""
+    cfg = get_rag_qa_config()
+    top_k = top_k or int(cfg.get("top_k", 5))
+    retrieve_k = retrieve_k or int(cfg.get("retrieve_k", 20))
+    alpha = alpha if alpha is not None else float(cfg.get("hybrid_alpha", 0.5))
+    store_id = store_id or cfg.get("default_store_id")
+    score_threshold = float(cfg.get("score_threshold", 0.0))
+    parent_enabled = _parse_bool(cfg.get("parent_recall_enabled", True))
+    step_ms: dict[str, float] = {}
+
+    with _measure_step(step_ms, "load_index"):
+        persistence = load_persistence()
+    metadata = persistence["metadata"]
+
+    with _measure_step(step_ms, "embedding"):
+        query_vec = generate_embedding(question)
+    logger.info("Query Embedding 完成, 耗时 %.1fms", step_ms["embedding"])
+
+    with _measure_step(step_ms, "faiss"):
+        vec_results = _filter_search_results(
+            search_faiss(query_vec, retrieve_k, persistence),
+            metadata,
+            store_id,
+        )
+    logger.info(
+        "Faiss 向量检索: 候选 %d 条 (store_id=%s), 耗时 %.1fms",
+        len(vec_results),
+        store_id or "全部",
+        step_ms["faiss"],
+    )
+
+    with _measure_step(step_ms, "bm25"):
+        if use_bm25:
+            bm25_results = _filter_search_results(
+                search_bm25(question, retrieve_k, persistence),
+                metadata,
+                store_id,
+            )
+        else:
+            bm25_results = []
+    if use_bm25:
+        logger.info(
+            "BM25 关键词检索: 候选 %d 条, 耗时 %.1fms",
+            len(bm25_results),
+            step_ms["bm25"],
+        )
+    else:
+        logger.info("BM25 检索已跳过 (--no-bm25)")
+
+    with _measure_step(step_ms, "hybrid_merge"):
+        merged = hybrid_merge(vec_results, bm25_results, alpha)[:retrieve_k]
+    logger.info(
+        "混合融合 (alpha=%.2f): 去重后 %d 条, 耗时 %.1fms",
+        alpha,
+        len(merged),
+        step_ms["hybrid_merge"],
+    )
+
+    candidates: list[tuple[str, dict[str, Any]]] = []
+    score_lookup: dict[str, tuple[float, float, float]] = {}
+    for cid, hybrid, v, b in merged:
+        meta = metadata.get(cid)
+        if not meta:
+            continue
+        candidates.append((cid, meta))
+        score_lookup[cid] = (hybrid, v, b)
+
+    with _measure_step(step_ms, "rerank"):
+        if use_rerank and candidates:
+            reranked = rerank(question, candidates, top_k)
+        else:
+            reranked = [
+                (cid, hybrid, metadata[cid])
+                for cid, hybrid, _, _ in merged[:top_k]
+                if cid in metadata
+            ]
+    rerank_pairs = [(cid, score) for cid, score, _ in reranked]
+    if use_rerank and candidates:
+        logger.info(
+            "Rerank 重排: 输入 %d 条 -> top_k %d 条, 耗时 %.1fms",
+            len(candidates),
+            len(rerank_pairs),
+            step_ms["rerank"],
+        )
+    else:
+        logger.info(
+            "Rerank 已跳过 (--no-rerank), 取 hybrid top %d, 耗时 %.1fms",
+            len(rerank_pairs),
+            step_ms["rerank"],
+        )
+
+    results: list[RetrievalResult] = []
+    hit_ids: list[str] = []
+    for cid, rscore, meta in reranked:
+        if score_threshold > 0 and rscore < score_threshold:
+            continue
+        hybrid, v, b = score_lookup.get(cid, (0.0, 0.0, 0.0))
+        hit_ids.append(cid)
+        results.append(
+            _retrieval_result_from_meta(
+                meta,
+                chunk_id=cid,
+                score=rscore,
+                vector_score=v,
+                bm25_score=b,
+                hybrid_score=hybrid,
+            )
+        )
+
+    parent_ids: list[str] = []
+    with _measure_step(step_ms, "parent_recall"):
+        if parent_enabled:
+            parent_ids = resolve_parent_chunks(hit_ids, metadata)
+            for pid in parent_ids:
+                pmeta = metadata.get(pid)
+                if not pmeta:
+                    continue
+                results.insert(
+                    0,
+                    _retrieval_result_from_meta(
+                        pmeta,
+                        chunk_id=pid,
+                        is_parent_context=True,
+                    ),
+                )
+    if parent_enabled:
+        logger.info(
+            "MD 父块召回: 追加 %d 个父块, 耗时 %.1fms",
+            len(parent_ids),
+            step_ms["parent_recall"],
+        )
+
+    total_ms = sum(step_ms.values())
+    logger.info(
+        "检索完成: 直接命中 %d 条, 父块 %d 条, 总耗时 %.1fms",
+        len(hit_ids),
+        len(parent_ids),
+        total_ms,
+    )
+
+    trace = RetrievalTrace(
+        query=question,
+        store_id=store_id,
+        retrieve_k=retrieve_k,
+        top_k=top_k,
+        use_bm25=use_bm25,
+        use_rerank=use_rerank,
+        alpha=alpha,
+        vec_results=vec_results,
+        bm25_results=bm25_results,
+        merged=merged,
+        reranked=rerank_pairs,
+        parent_ids=parent_ids,
+        step_ms=step_ms,
+        metadata=metadata,
+    )
+
+    if return_trace:
+        return results, trace
+    return results
+
+
+def build_context(retrieval_results: list[RetrievalResult]) -> str:
+    """组装 LLM 上下文"""
+    cfg = get_rag_qa_config()
+    max_tokens = int(cfg.get("max_context_tokens", 6000))
+    max_chars = max_tokens * 2
+
+    direct = [r for r in retrieval_results if not r.is_parent_context]
+    parents = [r for r in retrieval_results if r.is_parent_context]
+    direct.sort(key=lambda x: x.score, reverse=True)
+
+    parts: list[str] = []
+    used_parent_paths: set[str] = set()
+
+    for r in parents:
+        if r.heading_path in used_parent_paths:
+            continue
+        used_parent_paths.add(r.heading_path or r.chunk_id)
+        loc = r.heading_path or ""
+        parts.append(
+            f"===父块上下文（来源: {r.source_file}, 标题: {loc}）===\n{r.text}\n"
+        )
+
+    direct_parts: list[str] = []
+    for idx, r in enumerate(direct, 1):
+        loc = (
+            f"行号: {r.row_number}"
+            if r.row_number is not None
+            else (r.heading_path or "")
+        )
+        direct_parts.append(
+            f"===参考片段 {idx}（门店: {r.store_name}, 来源: {r.source_file}, "
+            f"行号/标题: {loc}, Rerank: {r.score:.3f}）===\n{r.text}\n"
+        )
+
+    while direct_parts and len("\n".join(parts + direct_parts)) > max_chars:
+        direct_parts.pop()
+
+    parts.extend(direct_parts)
+    return "\n".join(parts)
+
+
+def ask_llm(question: str, context: str) -> str:
+    """调用 AGICTO LLM"""
+    api_key, base_url = get_agicto_credentials()
+    if not api_key or not base_url:
+        raise ValueError("缺少 DEV_AGI_API_KEY 或 DEV_AGI_URL 环境变量（参考 at/DEV_AGI进行LLM请求.py）")
+
+    cfg = get_rag_qa_config()
+    model = cfg.get("llm_model", "qwen3.6-plus")
+    prompts = load_prompts().get("rag_qa", {})
+    user_template = prompts.get("user_prompt_template", "{context}\n{question}")
+    user_content = user_template.format(context=context, question=question)
+
+    client = OpenAI(api_key=api_key, base_url=base_url)
+    response = client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": build_rag_system_prompt()},
+            {"role": "user", "content": user_content},
+        ],
+    )
+    return response.choices[0].message.content or ""
+
+
+def format_citations(results: list[RetrievalResult]) -> str:
+    """格式化引用来源"""
+    lines: list[str] = []
+    n = 1
+    for r in results:
+        if r.is_parent_context:
+            loc = r.heading_path or ""
+            lines.append(
+                f"{n}. [父块][{r.store_name}] {r.source_file} | {loc}"
+            )
+        else:
+            loc = (
+                f"行号: {r.row_number}"
+                if r.row_number is not None
+                else (r.heading_path or "")
+            )
+            lines.append(
+                f"{n}. [{r.store_name}] {r.source_file} | {loc} (Rerank: {r.score:.3f})"
+            )
+        n += 1
+    return "\n".join(lines)
+
+
+def _format_trace_candidate(
+    rank: int,
+    cid: str,
+    score: float,
+    metadata: dict[str, dict[str, Any]],
+    score_label: str = "score",
+) -> str:
+    """格式化单条候选摘要行"""
+    meta = metadata.get(cid, {})
+    loc = _chunk_loc_label(meta)
+    source = meta.get("source_file", "")
+    return f"  {rank}. {score_label}={score:.4f} | {source} | {loc} | id={cid[:8]}"
+
+
+def print_retrieval_trace(trace: RetrievalTrace) -> None:
+    """控制台打印检索过程日志"""
+    total_ms = sum(trace.step_ms.values())
+    print("\n【检索过程】")
+    print(f"Query: {trace.query}")
+    print(
+        f"参数: retrieve_k={trace.retrieve_k}, top_k={trace.top_k}, "
+        f"alpha={trace.alpha:.2f}, store_id={trace.store_id or '全部'}, "
+        f"bm25={'开' if trace.use_bm25 else '关'}, rerank={'开' if trace.use_rerank else '关'}"
+    )
+    print(f"  1. 加载索引        {trace.step_ms.get('load_index', 0):.1f} ms")
+    print(f"  2. Query Embedding {trace.step_ms.get('embedding', 0):.1f} ms")
+    print(
+        f"  3. Faiss 向量检索  {trace.step_ms.get('faiss', 0):.1f} ms "
+        f"-> {len(trace.vec_results)} 条候选"
+    )
+    if trace.vec_results:
+        for i, (cid, score) in enumerate(trace.vec_results[:5], 1):
+            print(_format_trace_candidate(i, cid, score, trace.metadata, "vec"))
+        if len(trace.vec_results) > 5:
+            print(f"  ... 另有 {len(trace.vec_results) - 5} 条未展示")
+
+    if trace.use_bm25:
+        print(
+            f"  4. BM25 关键词检索 {trace.step_ms.get('bm25', 0):.1f} ms "
+            f"-> {len(trace.bm25_results)} 条候选"
+        )
+        if trace.bm25_results:
+            for i, (cid, score) in enumerate(trace.bm25_results[:5], 1):
+                print(_format_trace_candidate(i, cid, score, trace.metadata, "bm25"))
+            if len(trace.bm25_results) > 5:
+                print(f"  ... 另有 {len(trace.bm25_results) - 5} 条未展示")
+    else:
+        print("  4. BM25 关键词检索 已跳过")
+
+    print(
+        f"  5. 混合融合        {trace.step_ms.get('hybrid_merge', 0):.1f} ms "
+        f"-> {len(trace.merged)} 条去重候选"
+    )
+    if trace.merged:
+        for i, (cid, hybrid, v, b) in enumerate(trace.merged[:5], 1):
+            meta = trace.metadata.get(cid, {})
+            loc = _chunk_loc_label(meta)
+            source = meta.get("source_file", "")
+            print(
+                f"  {i}. hybrid={hybrid:.4f} (vec={v:.4f}, bm25={b:.4f}) | "
+                f"{source} | {loc}"
+            )
+        if len(trace.merged) > 5:
+            print(f"  ... 另有 {len(trace.merged) - 5} 条未展示")
+
+    if trace.use_rerank:
+        print(
+            f"  6. Rerank 重排     {trace.step_ms.get('rerank', 0):.1f} ms "
+            f"-> {len(trace.reranked)} 条"
+        )
+        if trace.reranked:
+            for i, (cid, score) in enumerate(trace.reranked, 1):
+                print(_format_trace_candidate(i, cid, score, trace.metadata, "rerank"))
+    else:
+        print(
+            f"  6. Rerank 重排     已跳过, hybrid top {len(trace.reranked)} 条"
+        )
+
+    print(
+        f"  7. MD 父块召回     {trace.step_ms.get('parent_recall', 0):.1f} ms "
+        f"-> 追加 {len(trace.parent_ids)} 个父块"
+    )
+    if trace.parent_ids:
+        for i, pid in enumerate(trace.parent_ids, 1):
+            meta = trace.metadata.get(pid, {})
+            loc = _chunk_loc_label(meta)
+            print(f"  {i}. [父块] {meta.get('source_file', '')} | {loc} | id={pid[:8]}")
+    print(f"  总耗时: {total_ms:.1f} ms")
+
+
+def print_retrieval_chunks(results: list[RetrievalResult]) -> None:
+    """控制台打印检索到的切片全文"""
+    print("\n【检索切片】")
+    if not results:
+        print("  (无命中切片)")
+        return
+
+    direct = [r for r in results if not r.is_parent_context]
+    parents = [r for r in results if r.is_parent_context]
+    print(f"共 {len(results)} 条 (直接命中 {len(direct)}, 父块上下文 {len(parents)})")
+
+    idx = 1
+    for r in results:
+        tag = "[父块]" if r.is_parent_context else "[命中]"
+        loc = (
+            f"行号: {r.row_number}"
+            if r.row_number is not None
+            else (r.heading_path or "")
+        )
+        print(f"\n--- 切片 {idx} {tag} ---")
+        print(f"来源:     {r.source_file}")
+        print(f"定位:     {loc}")
+        print(f"门店:     {r.store_name} ({r.store_id}, {r.store_city})")
+        if r.date_range:
+            print(f"日期区间: {r.date_range}")
+        print(f"chunk_id: {r.chunk_id}")
+        if not r.is_parent_context:
+            print(
+                f"分数:     Rerank={r.score:.4f}, hybrid={r.hybrid_score:.4f}, "
+                f"vec={r.vector_score:.4f}, bm25={r.bm25_score:.4f}"
+            )
+        print("内容:")
+        print(r.text)
+        idx += 1
+
+
+def print_retrieval_output(
+    query: str,
+    results: list[RetrievalResult],
+    trace: RetrievalTrace | None = None,
+) -> None:
+    """打印完整检索调试输出：过程日志 + 切片内容"""
+    if trace is None:
+        print(f"\n【检索 Query】\n{query}")
+        print_retrieval_chunks(results)
+        return
+    print_retrieval_trace(trace)
+    print_retrieval_chunks(results)
+
+
+def ask(
+    question: str,
+    top_k: int | None = None,
+    retrieve_k: int | None = None,
+    store_id: str | None = None,
+    use_rerank: bool = True,
+    use_bm25: bool = True,
+    print_retrieval: bool = False,
+) -> tuple[str, list[RetrievalResult], RetrievalTrace | None]:
+    """纯 RAG 链路：检索 + LLM 问答"""
+    results, trace = search(
+        question,
+        top_k=top_k,
+        retrieve_k=retrieve_k,
+        store_id=store_id,
+        use_rerank=use_rerank,
+        use_bm25=use_bm25,
+        return_trace=True,
+    )
+    if print_retrieval:
+        print_retrieval_output(question, results, trace)
+    if not results:
+        return "现有资料中未找到相关信息。", [], trace
+    context = build_context(results)
+    answer = ask_llm(question, context)
+    return answer, results, trace
+
+
+def print_stats() -> None:
+    """打印索引统计"""
+    paths = _faiss_paths()
+    if not paths["metadata"].exists():
+        print("索引尚未构建，请先执行: python data/rag/rag_qa.py build")
+        return
+
+    with paths["metadata"].open("rb") as f:
+        metadata = pickle.load(f)
+    stores: list[dict[str, Any]] = []
+    if paths["stores"].exists():
+        with paths["stores"].open("rb") as f:
+            stores = pickle.load(f)
+
+    store = get_store_config()
+    if stores:
+        s = stores[0]
+        store_line = f"{s['store_name']} (ID: {s['store_id']}, {s['store_city']})"
+    else:
+        store_line = f"{store['store_name']} (ID: {store['store_id']}, {store['store_city']})"
+
+    type_counts = {"csv": 0, "md": 0, "xlsx": 0}
+    source_files: set[str] = set()
+    for meta in metadata.values():
+        ft = meta.get("file_type", "")
+        if ft in type_counts:
+            type_counts[ft] += 1
+        source_files.add(meta.get("source_file", ""))
+
+    index_mb = _index_size_mb(paths)
+    gpu_status = "enabled" if get_faiss_use_gpu() else "disabled"
+    build_time = _load_build_meta(paths).get("build_time", "")
+
+    cfg = get_rag_qa_config()
+    lance_path = _resolve_path(cfg.get("lancedb_path", "data/rag/lancedb_data"))
+    rerank_model = cfg.get("rerank_model", "")
+
+    print("=== RAG 索引统计 ===")
+    print(f"门店:         {store_line}")
+    print(f"源文件数:     {len(source_files)}")
+    print(f"Chunk 总数:   {len(metadata):,}")
+    print(f"  - csv:      {type_counts['csv']:,}")
+    print(f"  - md:       {type_counts['md']:,}")
+    print(f"  - xlsx:     {type_counts['xlsx']:,}")
+    print(f"Faiss 索引:   {paths['index']} ({index_mb:.1f} MB, GPU: {gpu_status})")
+    print(f"BM25 索引:    {paths['bm25']}")
+    print(f"Rerank 模型:  {rerank_model}")
+    print(f"LanceDB:      {lance_path / 'knowledge.lance'}")
+    if build_time:
+        print(f"最后构建时间: {build_time}")
+
+
+def run_cli(argv: list[str] | None = None) -> None:
+    """argparse 入口"""
+    _setup_logging()
+    parser = argparse.ArgumentParser(description="美团运营知识库 RAG 问答")
+    parser.add_argument("--config", default=str(CONFIG_TOML_PATH), help="配置文件路径")
+    sub = parser.add_subparsers(dest="command")
+
+    build_parser = sub.add_parser("build", help="扫描建库")
+    build_parser.add_argument("--incremental", action="store_true", help="增量更新")
+    build_parser.add_argument("--root", default=None)
+    build_parser.add_argument("--exclude", action="append", default=None)
+    build_parser.add_argument("--filter", default=None, help="仅处理路径包含该子串的文件，如 202604")
+    build_parser.add_argument("--stages", action="store_true", help="分阶段建库，按 config build_stages 顺序执行")
+    build_parser.add_argument("--stage", default=None, help="仅执行指定阶段路径前缀，如 美团/交易数据")
+    build_parser.add_argument("--force-stage", action="store_true", help="强制重做 --stage 指定阶段")
+
+    ask_parser = sub.add_parser("ask", help="单次问答")
+    ask_parser.add_argument("question", type=str)
+    ask_parser.add_argument("--top-k", type=int, default=None)
+    ask_parser.add_argument("--retrieve-k", type=int, default=None)
+    ask_parser.add_argument("--store-id", default=None)
+    ask_parser.add_argument("--no-rerank", action="store_true")
+    ask_parser.add_argument("--no-bm25", action="store_true")
+
+    sub.add_parser("chat", help="交互式多轮")
+
+    sub.add_parser("stats", help="索引统计")
+
+    search_parser = sub.add_parser("search", help="仅检索调试")
+    search_parser.add_argument("question", type=str)
+    search_parser.add_argument("--top-k", type=int, default=None)
+    search_parser.add_argument("--retrieve-k", type=int, default=None)
+    search_parser.add_argument("--store-id", default=None)
+    search_parser.add_argument("--no-rerank", action="store_true")
+    search_parser.add_argument("--no-bm25", action="store_true")
+
+    delete_parser = sub.add_parser("delete-stage", help="删除指定阶段索引数据（不重建）")
+    delete_parser.add_argument(
+        "--stage",
+        required=True,
+        help="阶段路径前缀，如 美团/商品数据/商品分类销售",
+    )
+
+    args = parser.parse_args(argv)
+
+    if args.command is None:
+        print("未指定子命令，进入交互问答（chat）。可用: build / ask / chat / stats / search / delete-stage")
+        args.command = "chat"
+
+    if args.command == "build":
+        if args.stages or args.stage:
+            stages = [args.stage] if args.stage else None
+            build_index_stages(stages=stages, force_stage=args.force_stage)
+        else:
+            build_index(
+                full=not args.incremental,
+                incremental=args.incremental,
+                file_filter=args.filter,
+            )
+    elif args.command == "ask":
+        warmup_models(include_rerank=not args.no_rerank)
+        answer, results, trace = ask(
+            args.question,
+            top_k=args.top_k,
+            retrieve_k=args.retrieve_k,
+            store_id=args.store_id,
+            use_rerank=not args.no_rerank,
+            use_bm25=not args.no_bm25,
+            print_retrieval=True,
+        )
+        print("\n【回答】")
+        print(answer)
+        if results:
+            print("\n【引用来源】")
+            print(format_citations(results))
+    elif args.command == "chat":
+        warmup_models(include_rerank=True)
+        welcome = load_prompts().get("rag_qa", {}).get("chat_welcome", "输入 exit 退出")
+        print(welcome.strip())
+        while True:
+            try:
+                q = input("> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\n再见。")
+                break
+            if q.lower() in ("exit", "quit", "q"):
+                print("再见。")
+                break
+            if not q:
+                continue
+            try:
+                answer, results, _trace = ask(q, print_retrieval=True)
+                print("\n【回答】")
+                print(answer)
+                if results:
+                    print("\n【引用来源】")
+                    print(format_citations(results))
+                print()
+            except Exception as exc:
+                print(f"错误: {exc}")
+    elif args.command == "stats":
+        print_stats()
+    elif args.command == "delete-stage":
+        delete_index_stage(args.stage)
+    elif args.command == "search":
+        warmup_models(include_rerank=not args.no_rerank)
+        results, trace = search(
+            args.question,
+            top_k=args.top_k,
+            retrieve_k=args.retrieve_k,
+            store_id=args.store_id,
+            use_rerank=not args.no_rerank,
+            use_bm25=not args.no_bm25,
+            return_trace=True,
+        )
+        print_retrieval_output(args.question, results, trace)
+
+
+if __name__ == "__main__":
+    run_cli()

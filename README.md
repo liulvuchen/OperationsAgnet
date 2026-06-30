@@ -1,2 +1,355 @@
 # OperationsAgnet
-外卖运营助手
+
+外卖运营 AI 助手，面向美团平台导出的运营报表与订单数据，提供自然语言问答能力。
+
+核心能力：
+
+- **知识库 RAG**：对 `美团/` 目录下的 CSV / XLSX / MD 报表进行向量检索与问答
+- **订单库 SQL**：对 MySQL `operationsdb` 进行自然语言转 SQL 查询
+- **Agentic Search**：自动规划、多轮检索、RAG + SQL 跨源编排
+- **统一助手**：基于 qwen-agent 的 CLI / WebUI 入口，整合上述能力
+
+默认业务门店：鲸条甄选超市（大居店）（店铺 ID：29800447，城市：上海）
+
+---
+
+## 环境要求
+
+| 项目 | 说明 |
+|------|------|
+| 操作系统 | Windows / Linux（开发环境为 Windows） |
+| Python | 3.10 及以上（代码使用 `str \| None` 等 3.10+ 类型注解） |
+| MySQL | 5.7+ / 8.0，本地或远程均可，需创建 `operationsdb` 数据库 |
+| 本地模型 | `bge-m3`（Embedding）、`bge-reranker-base`（Rerank），路径在 `config.toml` 中配置 |
+| LLM 接口 | AGICTO OpenAI 兼容接口（模型默认 `qwen3.6-plus`） |
+| 可选 GPU | Faiss GPU 加速（`config.toml` 中 `use_faiss_gpu = true`）；无 GPU 时可改为 `false` 并使用 `faiss-cpu` |
+
+---
+
+## 快速开始
+
+### 1. 克隆与安装依赖
+
+```powershell
+cd OperationsAgnet
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+pip install pymysql vanna -i https://pypi.tuna.tsinghua.edu.cn/simple
+```
+
+> `requirements.txt` 中未列出 `pymysql`、`vanna`，但 `data/sql/sql_vanna.py` 与 `data/import_order_data_to_mysql.py` 依赖它们，需单独安装。
+
+### 2. 配置环境变量
+
+**LLM 接口（必填，所有涉及大模型的模块共用）：**
+
+```powershell
+$env:DEV_AGI_API_KEY = "你的 API Key"
+$env:DEV_AGI_URL = "https://你的 AGICTO 接口地址/v1"
+```
+
+参考示例：`at/DEV_AGI进行LLM请求.py`
+
+**MySQL（订单库导入与 SQL 查询需要）：**
+
+```powershell
+$env:MYSQL_HOST = "127.0.0.1"
+$env:MYSQL_PORT = "3306"
+$env:MYSQL_USER = "root"
+$env:MYSQL_PASSWORD = "你的密码"
+$env:MYSQL_DATABASE = "operationsdb"
+```
+
+未设置时，`import_order_data_to_mysql.py` 默认连接 `127.0.0.1:3306`，用户 `root`，空密码，库名 `operationsdb`。
+
+### 3. 修改配置文件
+
+编辑项目根目录 `config.toml`：
+
+- `[rag_qa]`：`embedding_model`、`rerank_model` 改为本机模型路径
+- `[vanna_sql]`：`db_user`、`db_password`、`db_host`、`db_name` 与 MySQL 一致
+- `[rag_qa]`：`scan_root`、`build_stages` 确认与本地 `美团/` 数据目录结构匹配
+
+提示词在 `prompt.yaml`（长文本 prompt）和 `language.yaml`（Vanna Web 界面文案）中维护，一般无需改动即可运行。
+
+### 4. 准备数据
+
+**报表数据（RAG 知识库）：**
+
+将美团平台导出的报表放入项目根目录 `美团/` 下，典型结构：
+
+```
+美团/
+├── 商品列表.xlsx
+├── 商品数据/
+│   ├── 商品分类销售/    # .md 类目热销榜
+│   └── 商品销售/        # .csv 商品热销
+├── 交易数据/
+│   ├── 门店成交明细/
+│   └── 门店财务明细/
+├── 流量数据/
+│   ├── 门店流量明细/
+│   └── 流量渠道明细/
+├── 服务数据/
+│   └── 评价数据/
+└── 订单数据/            # 仅用于导入 MySQL，不参与 RAG 建库
+    ├── 商品数据/
+    ├── 售后订单数据/
+    └── 问题订单数据/
+```
+
+**订单数据（MySQL）：**
+
+```powershell
+# 先创建数据库
+mysql -u root -p -e "CREATE DATABASE IF NOT EXISTS operationsdb DEFAULT CHARSET utf8mb4;"
+
+# 导入 CSV 到 MySQL（自动建表、去重、记录导入日志）
+python data/import_order_data_to_mysql.py
+```
+
+### 5. 构建向量索引
+
+```powershell
+# RAG 知识库建库（首次较慢，需加载 bge-m3）
+python data/rag/rag_qa.py build --stages
+
+# SQL 向量库训练（首次使用 sql_vanna 前执行）
+python data/sql/sql_vanna.py train
+```
+
+### 6. 启动主助手（推荐入口）
+
+```powershell
+# 命令行模式
+python agent/meituan_assistant.py
+
+# 浏览器 WebUI（默认 http://127.0.0.1:7860）
+python agent/meituan_assistant.py --mode web
+
+# 加快启动：跳过 Rerank 预热或 SQL 预热
+python agent/meituan_assistant.py --no-rerank-warmup
+python agent/meituan_assistant.py --skip-sql-warmup
+```
+
+---
+
+## 各模块独立启动
+
+除主助手外，各子模块也可单独运行，便于调试：
+
+| 模块 | 路径 | 启动命令 |
+|------|------|----------|
+| RAG 知识库问答 | `data/rag/rag_qa.py` | `python data/rag/rag_qa.py chat` |
+| RAG 单次提问 | `data/rag/rag_qa.py` | `python data/rag/rag_qa.py ask "4月胶带胶水类目销售额"` |
+| RAG 仅检索 | `data/rag/rag_qa.py` | `python data/rag/rag_qa.py search "门店曝光人数"` |
+| RAG 索引统计 | `data/rag/rag_qa.py` | `python data/rag/rag_qa.py stats` |
+| SQL 智能查询 Web | `data/sql/sql_vanna.py` | `python data/sql/sql_vanna.py web`（默认 `http://0.0.0.0:8084`） |
+| SQL 命令行示例 | `data/sql/sql_vanna.py` | `python data/sql/sql_vanna.py demo` |
+| 订单 CSV 导入 | `data/import_order_data_to_mysql.py` | `python data/import_order_data_to_mysql.py` |
+
+---
+
+## 项目结构
+
+```
+OperationsAgnet/
+├── agent/                          # AI 助手与编排层
+│   ├── meituan_assistant.py        # 主入口：qwen-agent CLI / WebUI
+│   ├── agentic_search.py           # Agentic Search 编排器
+│   └── tools.py                    # qwen-agent 自定义工具注册
+├── data/                           # 数据处理与检索层
+│   ├── rag/
+│   │   ├── rag_qa.py               # 知识库 RAG（扫描、建库、检索、问答）
+│   │   ├── lancedb_data/           # RAG LanceDB 向量数据
+│   │   └── faiss_index/            # RAG Faiss 索引
+│   ├── sql/
+│   │   ├── sql_vanna.py            # Vanna + LanceDB 自然语言 SQL
+│   │   └── lancedb_data/           # SQL 样例向量数据
+│   ├── read_common.py              # 数据清洗公共工具
+│   ├── read_product_list.py        # 商品列表 Excel 清洗
+│   ├── read_category_sales.py      # 类目销售 MD 清洗
+│   ├── read_order_product_data.py  # 订单商品 CSV 清洗
+│   ├── read_after_sales_order_data.py  # 售后订单 CSV 清洗
+│   ├── read_review_data.py         # 评价数据清洗
+│   ├── read_store_finance_detail.py    # 门店财务明细清洗
+│   ├── read_store_transaction_detail.py # 门店成交明细清洗
+│   ├── read_store_traffic_detail.py    # 门店流量明细清洗
+│   ├── read_traffic_channel_detail.py  # 流量渠道明细清洗
+│   └── import_order_data_to_mysql.py   # 订单 CSV 批量导入 MySQL
+├── 美团/                           # 美团平台导出原始报表（需自行放置）
+├── at/                             # 开发调试脚本（非主流程）
+│   ├── DEV_AGI进行LLM请求.py       # LLM 接口调用示例
+│   └── sql_vanna.py                # 早期 LangChain SQL Agent 实验（已弃用）
+├── spec/                           # 模块设计规格文档
+│   ├── rag_qa.md
+│   ├── sql_vanna.md
+│   ├── agentic_search.md
+│   ├── data_cleaning.md
+│   └── 数据.md
+├── tests/                          # 单元测试与集成测试
+├── config.toml                     # 运行时配置（数据库、模型路径、检索参数等）
+├── prompt.yaml                     # 提示词配置（RAG / SQL / Agent / Agentic Search）
+├── language.yaml                   # Vanna Web 界面中文文案
+├── requirements.txt                # Python 依赖
+└── pytest.ini                      # 测试配置
+```
+
+---
+
+## 模块说明
+
+### `agent/meituan_assistant.py` — 主助手入口
+
+基于 [qwen-agent](https://github.com/QwenLM/Qwen-Agent) 的统一问答入口，注册三个工具：
+
+- `agentic_search`：智能跨源检索（推荐）
+- `search_native_rag`：直接检索知识库
+- `query_operations_db`：直接查询订单库
+
+支持 `--mode cli`（命令行）和 `--mode web`（Gradio WebUI）。
+
+### `agent/agentic_search.py` — Agentic Search 编排器
+
+对用户问题进行意图分类（rag / sql / mixed），支持子问题分解、多轮 RAG 检索改写、SQL 重试、并行混合查询与证据汇总。配置见 `config.toml` 的 `[agentic_search]` 节点。
+
+### `agent/tools.py` — 工具注册层
+
+将 `data/rag/rag_qa.py` 与 `data/sql/sql_vanna.py` 封装为 qwen-agent 工具，并在启动时预热模型与数据库连接。
+
+### `data/rag/rag_qa.py` — 知识库 RAG
+
+扫描 `美团/` 下报表文件，经层次切片、BM25 + Faiss 混合检索、bge-reranker 重排后，调用 LLM 生成答案。不连接 MySQL。
+
+子命令：`build`（建库）、`ask`（单次问答）、`chat`（交互）、`search`（仅检索）、`stats`（统计）、`delete-stage`（删除指定阶段索引）。
+
+### `data/sql/sql_vanna.py` — 订单库 SQL 智能体
+
+基于 Vanna + LanceDB + bge-m3，对 `operationsdb` 四张业务表进行自然语言 SQL 查询。不访问 `美团/` 报表文件。
+
+子命令：`web`（Web 界面）、`train`（训练向量库）、`demo`（命令行示例）。
+
+业务表白名单（`config.toml` → `business_tables`）：
+
+| 表名 | 说明 |
+|------|------|
+| `order_product_item` | 订单商品明细 |
+| `order_after_sales` | 售后订单 |
+| `order_problem` | 问题订单 |
+| `data_import_log` | CSV 导入日志 |
+
+### `data/read_*.py` — 数据清洗脚本
+
+对各类美团导出文件进行编码检测、空列删除、格式标准化等清洗，供人工核对或作为 RAG 建库前的数据预处理。各脚本均可直接 `python data/read_xxx.py` 运行。
+
+### `data/import_order_data_to_mysql.py` — 订单数据导入
+
+扫描 `美团/订单数据/` 下 CSV，清洗后批量写入 MySQL，支持按文件 MD5 去重与 `data_import_log` 记录。
+
+### `at/` — 开发调试
+
+`DEV_AGI进行LLM请求.py` 为 LLM 环境变量配置参考；`at/sql_vanna.py` 为早期 LangChain 方案，**非当前主流程**。
+
+### `spec/` — 设计文档
+
+各模块的详细行为规格，实现变更时可对照阅读。
+
+### `tests/` — 测试
+
+```powershell
+# 运行全部测试
+pytest
+
+# 仅单元测试（不含需加载模型的集成测试）
+pytest -m "not integration"
+
+# 集成测试（需已 build 索引并配置本地模型）
+pytest -m integration
+```
+
+---
+
+## 配置项说明
+
+### 环境变量
+
+| 变量 | 必填 | 说明 |
+|------|------|------|
+| `DEV_AGI_API_KEY` | 是 | AGICTO LLM API Key |
+| `DEV_AGI_URL` | 是 | AGICTO OpenAI 兼容接口 Base URL |
+| `MYSQL_HOST` | 否 | MySQL 主机，默认 `127.0.0.1` |
+| `MYSQL_PORT` | 否 | MySQL 端口，默认 `3306` |
+| `MYSQL_USER` | 否 | MySQL 用户，默认 `root` |
+| `MYSQL_PASSWORD` | 否 | MySQL 密码，默认空 |
+| `MYSQL_DATABASE` | 否 | 数据库名，默认 `operationsdb` |
+
+### `config.toml` 主要节点
+
+| 节点 | 说明 |
+|------|------|
+| `business_tables` | SQL 模块允许查询的业务表白名单 |
+| `sample_sql_pairs` | SQL few-shot 样例（问题 + SQL） |
+| `[demo]` | SQL demo 默认示例问题 |
+| `[rag_qa]` | Embedding/Rerank 模型路径、检索参数、建库目录、LLM 模型名 |
+| `[rag_qa.store]` | 默认门店名称、ID、城市 |
+| `[agentic_search]` | 多轮检索次数、Rerank 阈值、并行策略等 |
+| `[vanna_sql]` | MySQL 连接、Embedding 模型、调试开关 |
+
+### `prompt.yaml` 主要节点
+
+| 节点 | 对应模块 |
+|------|----------|
+| `rag_qa` | 知识库问答系统提示词 |
+| `table_documentation` | SQL 模块数据库说明 |
+| `sql_system_prompt` / `sql_prompt_schema` | SQL 生成提示词 |
+| `operations_agent` | 主助手系统提示词与工具描述 |
+| `agentic_search` | 意图分类、任务分解、证据汇总提示词 |
+
+---
+
+## 架构概览
+
+```
+用户提问
+    │
+    ▼
+meituan_assistant.py (qwen-agent)
+    │
+    ├── agentic_search ──┬── rag_qa (Faiss + LanceDB + Rerank)
+    │                    └── sql_vanna (Vanna + MySQL)
+    │
+    ├── search_native_rag ──► rag_qa
+    │
+    └── query_operations_db ──► sql_vanna ──► MySQL operationsdb
+```
+
+- **配置分离**：`config.toml` 管运行时参数，`prompt.yaml` 管长文本提示词
+- **数据分离**：`美团/` 报表走 RAG 向量库；订单 CSV 导入 MySQL 后走 SQL 查询
+- **向量库分离**：`data/rag/lancedb_data` 与 `data/sql/lancedb_data` 相互独立
+
+---
+
+## 常见问题
+
+**启动报缺少 `DEV_AGI_API_KEY` 或 `DEV_AGI_URL`**
+
+先设置 LLM 环境变量，参考 `at/DEV_AGI进行LLM请求.py`。
+
+**RAG 检索无结果**
+
+确认已执行 `python data/rag/rag_qa.py build`，且 `config.toml` 中 `scan_root`、`build_stages` 与本地 `美团/` 目录一致。
+
+**SQL 查询失败**
+
+1. 确认 MySQL 已启动且 `operationsdb` 有数据（先运行 `import_order_data_to_mysql.py`）
+2. 确认已执行 `python data/sql/sql_vanna.py train`
+3. 检查 `config.toml` 中 `[vanna_sql]` 数据库配置
+
+**内存不足（建库 OOM）**
+
+将 `config.toml` 中 `[rag_qa].batch_size` 从 `128` 调低至 `64`。
+
+**无 GPU**
+
+将 `[rag_qa].use_faiss_gpu` 设为 `false`，并确保安装 `faiss-cpu`（已在 `requirements.txt` 中）。

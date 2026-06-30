@@ -1,0 +1,631 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>sql_vanna.py 代码架构梳理</title>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --surface: #1a2332;
+      --border: #2d3a4f;
+      --text: #e6edf3;
+      --muted: #8b9cb3;
+      --accent: #58a6ff;
+      --warn: #f0883e;
+      --danger: #f85149;
+      --ok: #3fb950;
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+      margin: 0;
+      padding: 2rem;
+      max-width: 1200px;
+      margin-inline: auto;
+    }
+    h1 { font-size: 1.75rem; border-bottom: 2px solid var(--accent); padding-bottom: .5rem; }
+    h2 { font-size: 1.25rem; color: var(--accent); margin-top: 2.5rem; }
+    h3 { font-size: 1rem; color: var(--muted); margin-top: 1.5rem; }
+    p, li { color: var(--text); }
+    .meta { color: var(--muted); font-size: .9rem; margin-bottom: 2rem; }
+    section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1.25rem 1.5rem;
+      margin: 1rem 0;
+    }
+    .mermaid { background: #fff; border-radius: 6px; padding: 1rem; margin: 1rem 0; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+    th, td { border: 1px solid var(--border); padding: .5rem .75rem; text-align: left; vertical-align: top; }
+    th { background: #243044; color: var(--accent); }
+    code { background: #243044; padding: .1rem .35rem; border-radius: 3px; font-size: .85em; }
+    .tag { display: inline-block; padding: .15rem .5rem; border-radius: 4px; font-size: .75rem; margin: .1rem; }
+    .tag-public { background: #1f3d2e; color: var(--ok); }
+    .tag-internal { background: #3d2e1f; color: var(--warn); }
+    .tag-external { background: #2e1f3d; color: #d2a8ff; }
+    .tag-risk { background: #3d1f1f; color: var(--danger); }
+    ul.suspicious li { margin: .5rem 0; }
+    ul.suspicious li strong { color: var(--danger); }
+    .legend { display: flex; flex-wrap: wrap; gap: .5rem; margin: .75rem 0; }
+    footer { margin-top: 3rem; color: var(--muted); font-size: .85rem; border-top: 1px solid var(--border); padding-top: 1rem; }
+  </style>
+</head>
+<body>
+
+<h1>data/sql/sql_vanna.py 代码架构梳理</h1>
+<p class="meta">
+  源文件：<code>data/sql/sql_vanna.py</code>（697 行）<br>
+  关联配置：<code>prompt.yaml</code>、<code>language.yaml</code><br>
+  参考实现：<code>at/sql_vanna.py</code>、<code>at/DEV_AGI进行LLM请求.py</code><br>
+  生成时间：2026-06-25
+</p>
+
+<!-- ============================================================ -->
+<h2>1. Public API / 入口清单</h2>
+<section>
+  <p>当前仓库内<strong>无其他模块 import 本文件</strong>；下游依赖面主要是 CLI、未来集成方直接 import 的函数，以及 Vanna Flask 暴露的 HTTP API。</p>
+
+  <div class="legend">
+    <span class="tag tag-public">对外 API</span>
+    <span class="tag tag-internal">内部/组装</span>
+    <span class="tag tag-external">外部框架入口</span>
+  </div>
+
+  <div class="mermaid">
+flowchart TB
+  subgraph CLI["CLI __main__"]
+    CMD_WEB["command=web"]
+    CMD_TRAIN["command=train"]
+    CMD_DEMO["command=demo"]
+  end
+
+  subgraph PublicAPI["可 import 的公共面"]
+    BV["build_vanna()"]
+    TV["train_vanna(vn)"]
+    ET["ensure_trained(vn)"]
+    RW["run_web_ui(vn)"]
+    QD["query_database(vn, q)"]
+    LP["load_prompts()"]
+    LL["load_language()"]
+    MV["MyVanna 类"]
+  end
+
+  subgraph Downstream["下游可能依赖的调用面"]
+    HTTP["Flask HTTP API<br/>ChineseVannaFlaskApp"]
+    VANNA_GEN["Vanna.generate_sql 链路<br/>Web 问答"]
+    AGENT["LangChain sql_agent.invoke<br/>demo 路径"]
+    LDB["LanceDB 向量库读写"]
+    MYSQL["MySQL operationsdb"]
+    AGICTO["AGICTO OpenAI API"]
+  end
+
+  CMD_WEB --> BV --> ET --> RW --> HTTP
+  CMD_TRAIN --> BV --> TV
+  CMD_DEMO --> BV --> ET --> QD
+
+  BV --> MV
+  RW --> HTTP
+  HTTP --> VANNA_GEN
+  QD --> AGENT
+  MV --> LDB
+  MV --> MYSQL
+  MV --> AGICTO
+  TV --> LDB
+  TV --> MYSQL
+  LP -.-> MV
+  LL -.-> RW
+  </div>
+
+  <h3>入口与 API 明细表</h3>
+  <table>
+    <thead>
+      <tr><th>符号</th><th>类型</th><th>调用方</th><th>下游依赖</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>__main__</code></td>
+        <td><span class="tag tag-public">CLI</span></td>
+        <td>命令行 <code>python sql_vanna.py [web|train|demo]</code></td>
+        <td><code>build_vanna</code>、三条分支命令</td>
+      </tr>
+      <tr>
+        <td><code>build_vanna()</code></td>
+        <td><span class="tag tag-public">工厂</span></td>
+        <td>CLI；未来集成方</td>
+        <td>AGICTO 客户端、LangChain Agent、MySQL、pymysql 长连接、LanceDB、SentenceTransformer</td>
+      </tr>
+      <tr>
+        <td><code>run_web_ui(vn)</code></td>
+        <td><span class="tag tag-public">服务</span></td>
+        <td>CLI web 命令</td>
+        <td><code>ChineseVannaFlaskApp</code>、静态资源、Vanna 内置路由</td>
+      </tr>
+      <tr>
+        <td><code>query_database(vn, question)</code></td>
+        <td><span class="tag tag-public">查询</span></td>
+        <td>CLI demo 命令</td>
+        <td><code>vn.sql_agent.invoke</code>（LangChain，<strong>不走 Vanna RAG</strong>）</td>
+      </tr>
+      <tr>
+        <td><code>train_vanna(vn)</code></td>
+        <td><span class="tag tag-public">训练</span></td>
+        <td>CLI train；<code>ensure_trained</code></td>
+        <td>MySQL DDL 拉取、LanceDB upsert、prompt.yaml 样例</td>
+      </tr>
+      <tr>
+        <td><code>ensure_trained(vn)</code></td>
+        <td><span class="tag tag-internal">守卫</span></td>
+        <td>web / demo 启动前</td>
+        <td><code>get_training_data</code> 判空后触发训练</td>
+      </tr>
+      <tr>
+        <td><code>MyVanna</code></td>
+        <td><span class="tag tag-public">核心类</span></td>
+        <td>VannaFlaskApp、训练/召回</td>
+        <td>多重继承：LanceDB + OpenAI_Chat；持有 <code>sql_agent</code></td>
+      </tr>
+      <tr>
+        <td><code>load_prompts()</code> / <code>load_language()</code></td>
+        <td><span class="tag tag-public">配置</span></td>
+        <td>全模块 prompt/UI 构建</td>
+        <td><code>prompt.yaml</code>、<code>language.yaml</code>（lru_cache）</td>
+      </tr>
+      <tr>
+        <td><code>build_*_prompt()</code> 系列</td>
+        <td><span class="tag tag-internal">Prompt 构建</span></td>
+        <td>Vanna / Agent 两条路径</td>
+        <td>yaml 配置 + 运行时日期注入</td>
+      </tr>
+      <tr>
+        <td><code>ChineseVannaFlaskApp</code></td>
+        <td><span class="tag tag-external">HTTP</span></td>
+        <td><code>run_web_ui</code></td>
+        <td>继承 VannaFlaskApp；<code>after_request</code> 本地化 JSON header</td>
+      </tr>
+      <tr>
+        <td><code>LanceDB_VectorStore</code></td>
+        <td><span class="tag tag-internal">向量库</span></td>
+        <td><code>MyVanna</code> MRO 第一父类</td>
+        <td>实现 VannaBase 向量接口：ddl/sql/documentation 三表</td>
+      </tr>
+    </tbody>
+  </table>
+</section>
+
+<!-- ============================================================ -->
+<h2>2. 职责板块拆分</h2>
+<section>
+  <div class="mermaid">
+flowchart LR
+  subgraph P1["配置与 Prompt"]
+    PY["prompt.yaml"]
+    LY["language.yaml"]
+    F1["load_prompts / load_language"]
+    F2["build_sql_system_prompt"]
+    F3["build_agent_query_prompt"]
+    F4["get_sample_sql_pairs"]
+  end
+
+  subgraph P2["向量存储 RAG"]
+    C1["LanceDB_VectorStore"]
+    F5["train_vanna / ensure_trained"]
+    F6["generate_embedding"]
+    F7["_search_table / _upsert_record"]
+  end
+
+  subgraph P3["LLM 调用"]
+    C2["MyVanna.submit_prompt"]
+    C3["MyVanna.get_sql_prompt"]
+    F8["build_agicto_client"]
+    F9["build_sql_agent"]
+  end
+
+  subgraph P4["MySQL 数据面"]
+    F10["connect_vanna_to_mysql"]
+    F11["fetch_table_ddls"]
+    F12["parse_mysql_host_port"]
+  end
+
+  subgraph P5["Web UI 本地化"]
+    C4["ChineseVannaFlaskApp"]
+    F13["ensure_chinese_vanna_assets"]
+    F14["apply_ui_label_replacements"]
+    VA["vanna_assets/"]
+  end
+
+  subgraph P6["运行时编排"]
+    F15["build_vanna"]
+    F16["run_web_ui"]
+    F17["query_database"]
+    CLI2["__main__ argparse"]
+  end
+
+  PY --> F1
+  LY --> F1
+  F1 --> F2 & F3 & F4
+  F2 --> C3
+  F3 --> F17
+  F4 --> F5
+  C1 --> F5
+  F5 --> F7
+  F8 --> C2
+  F9 --> F17
+  C2 --> C3
+  F10 --> F15
+  F11 --> F5
+  F13 --> VA
+  F14 --> F13
+  C4 --> F16
+  F15 --> CLI2
+  </div>
+
+  <h3>板块 → 函数/类/文件 映射</h3>
+  <table>
+    <thead>
+      <tr><th>职责板块</th><th>散落位置</th><th>说明</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>提示词管理</td>
+        <td>
+          <code>prompt.yaml</code>（根目录）<br>
+          <code>load_prompts()</code> L56-60<br>
+          <code>get_table_documentation</code> L70-72<br>
+          <code>get_sql_response_guidelines</code> L75-77<br>
+          <code>build_sql_system_prompt</code> L80-92<br>
+          <code>build_agent_query_prompt</code> L95-105<br>
+          <code>build_agent_prefix</code> L108-112<br>
+          <code>get_sample_sql_pairs</code> L115-120<br>
+          <code>get_demo_example_question</code> L200-202
+        </td>
+        <td>业务文档、反幻觉规则、Agent 输入模板、few-shot 样例均外置 yaml；日期规则运行时 format 注入。</td>
+      </tr>
+      <tr>
+        <td>界面文案中文化</td>
+        <td>
+          <code>language.yaml</code><br>
+          <code>get_web_ui_config</code> L123-125<br>
+          <code>get_ui_label_replacements</code> L128-131<br>
+          <code>get_api_header_replacements</code> L134-136<br>
+          <code>apply_ui_label_replacements</code> L139-144<br>
+          <code>build_localized_vanna_js/html</code> L147-159<br>
+          <code>ensure_chinese_vanna_assets</code> L165-175<br>
+          <code>ChineseVannaFlaskApp</code> L178-197
+        </td>
+        <td>对 Vanna 内置 <code>js_content/html_content</code> 做字符串替换；API JSON header 二次本地化。</td>
+      </tr>
+      <tr>
+        <td>向量检索 / 训练</td>
+        <td>
+          <code>LanceDB_VectorStore</code> L205-407<br>
+          <code>train_vanna</code> L608-622<br>
+          <code>ensure_trained</code> L625-632<br>
+          数据目录 <code>data/sql/lancedb_data/</code>
+        </td>
+        <td>三表（sql/ddl/documentation）向量 upsert + 相似度召回；训练时从 MySQL 拉全量 DDL。</td>
+      </tr>
+      <tr>
+        <td>LLM 网关（AGICTO）</td>
+        <td>
+          <code>build_agicto_client</code> L541-545<br>
+          <code>MyVanna.submit_prompt</code> L418-432<br>
+          <code>build_sql_agent</code> L548-568<br>
+          参考 <code>at/DEV_AGI进行LLM请求.py</code>
+        </td>
+        <td>同一 env 变量；Web 路径走 OpenAI SDK 直调；demo 路径走 LangChain ChatOpenAI。</td>
+      </tr>
+      <tr>
+        <td>MySQL 连接与执行</td>
+        <td>
+          模块常量 L39-43<br>
+          <code>parse_mysql_host_port</code> L472-477<br>
+          <code>fetch_table_ddls</code> L480-500<br>
+          <code>connect_vanna_to_mysql</code> L503-538<br>
+          <code>build_sql_agent</code> 内 SQLAlchemy URI L553-555
+        </td>
+        <td><strong>两套连接</strong>：pymysql 长连接给 Vanna <code>run_sql</code>；SQLAlchemy 给 LangChain Agent。</td>
+      </tr>
+      <tr>
+        <td>Web 服务</td>
+        <td>
+          <code>run_web_ui</code> L635-649<br>
+          <code>ChineseVannaFlaskApp</code><br>
+          第三方 <code>vanna.legacy.flask.VannaFlaskApp</code>
+        </td>
+        <td>默认 0.0.0.0:8084；<code>debug=True</code>；<code>allow_llm_to_see_data=True</code>。</td>
+      </tr>
+      <tr>
+        <td>命令行编排</td>
+        <td><code>__main__</code> L670-696</td>
+        <td>web（默认）/ train / demo 三分支；均先 <code>build_vanna()</code>。</td>
+      </tr>
+    </tbody>
+  </table>
+</section>
+
+<!-- ============================================================ -->
+<h2>3. 状态地图（隐式输入输出）</h2>
+<section>
+  <div class="mermaid">
+flowchart TB
+  subgraph External["外部输入"]
+    ENV1["DEV_AGI_API_KEY"]
+    ENV2["DEV_AGI_URL"]
+    MYSQL_DB[("MySQL operationsdb<br/>127.0.0.1:3306")]
+    MODEL["本地 Embedding 模型<br/>D:\\dev\\models\\BAAI\\bge-m3"]
+    VANNA_PKG["vanna.legacy 内置前端资源"]
+  end
+
+  subgraph Files["文件系统状态"]
+    PY2["prompt.yaml"]
+    LY2["language.yaml"]
+    LDB_DIR["lancedb_data/<br/>sql.lance / ddl.lance / documentation.lance"]
+    ASSETS["vanna_assets/<br/>index.html .js .css"]
+  end
+
+  subgraph Memory["进程内状态"]
+    LRU["lru_cache<br/>load_prompts / load_language<br/>build_localized_*"]
+    GLOBAL["模块级常量<br/>db_* / LLM_MODEL / N_RESULTS_*"]
+    VN_STATE["MyVanna 实例<br/>client / sql_agent / config<br/>run_sql 闭包内 pymysql conn"]
+    AGENT_STATE["LangChain Agent<br/>独立 SQLAlchemy 连接池"]
+  end
+
+  subgraph Outputs["输出"]
+    STDOUT["print 日志"]
+    HTTP_OUT["Flask JSON / HTML"]
+    DF["pd.DataFrame 查询结果"]
+  end
+
+  ENV1 & ENV2 --> VN_STATE
+  ENV1 & ENV2 --> AGENT_STATE
+  MYSQL_DB --> VN_STATE
+  MYSQL_DB --> AGENT_STATE
+  MODEL --> LDB_DIR
+  PY2 --> LRU
+  LY2 --> LRU
+  LRU --> VN_STATE
+  GLOBAL --> VN_STATE
+  LDB_DIR <--> VN_STATE
+  VANNA_PKG --> ASSETS
+  LRU --> ASSETS
+  VN_STATE --> STDOUT
+  VN_STATE --> HTTP_OUT
+  VN_STATE --> DF
+  AGENT_STATE --> STDOUT
+  </div>
+
+  <h3>状态明细</h3>
+  <table>
+    <thead>
+      <tr><th>类别</th><th>名称</th><th>位置</th><th>读写特征</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>数据库</td><td>operationsdb (MySQL)</td><td>db_host/db_name 常量</td><td>训练读 DDL；Vanna run_sql 执行 SELECT；Agent toolkit 查 schema+执行</td></tr>
+      <tr><td>向量库</td><td>LanceDB</td><td><code>data/sql/lancedb_data/</code></td><td>训练写入；Web 问答 RAG 读取；进程间持久化</td></tr>
+      <tr><td>全局常量</td><td>db_user/password/host/name</td><td>L39-43</td><td>硬编码；password 为空字符串</td></tr>
+      <tr><td>全局常量</td><td>LLM_MODEL / EMBEDDING_MODEL</td><td>L51-53</td><td>qwen3.6-plus；bge-m3 绝对路径</td></tr>
+      <tr><td>全局常量</td><td>N_RESULTS_*</td><td>L46-48</td><td>DDL=2, Doc=5, SQL=5</td></tr>
+      <tr><td>环境变量</td><td>DEV_AGI_API_KEY / DEV_AGI_URL</td><td>build_agicto_client, build_sql_agent</td><td>无默认值；缺失时客户端行为未校验</td></tr>
+      <tr><td>缓存</td><td>lru_cache(maxsize=1)</td><td>prompt/language/本地化 JS HTML</td><td>进程生命周期内不刷新；改 yaml 需重启</td></tr>
+      <tr><td>生成物</td><td>vanna_assets/</td><td>ensure_chinese_vanna_assets</td><td>每次 run_web_ui 覆盖写入</td></tr>
+      <tr><td>实例状态</td><td>pymysql 连接</td><td>connect_vanna_to_mysql 闭包</td><td>长连接 + ping 重连；无显式关闭</td></tr>
+      <tr><td>实例状态</td><td>sql_agent</td><td>MyVanna.sql_agent</td><td>仅 demo 路径使用；Web 不经过此字段</td></tr>
+      <tr><td>配置</td><td>prompt.yaml</td><td>PROJECT_ROOT</td><td>table_documentation, sql_system_prompt, sample_sql_pairs, agent, demo</td></tr>
+      <tr><td>配置</td><td>language.yaml</td><td>PROJECT_ROOT</td><td>web_ui.title/subtitle, labels, api_headers</td></tr>
+      <tr><td>日志</td><td>print()</td><td>多处</td><td>无 logging 模块；含 API key/base_url 明文输出 L575-576</td></tr>
+      <tr><td>事件</td><td>Flask after_request</td><td>ChineseVannaFlaskApp L185-197</td><td>拦截 JSON 响应替换 header 字段</td></tr>
+      <tr><td>副作用</td><td>stdout UTF-8</td><td>L31-32</td><td>Windows GBK 控制台兼容</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<!-- ============================================================ -->
+<h2>4. 并存的多套实现 / 规则</h2>
+<section>
+  <div class="mermaid">
+flowchart TB
+  subgraph PathA["路径 A：Vanna Web（默认 web 命令）"]
+    A1["用户浏览器"]
+    A2["ChineseVannaFlaskApp"]
+    A3["MyVanna.generate_sql 链路"]
+    A4["LanceDB RAG 召回<br/>DDL + Doc + SQL 样例"]
+    A5["get_sql_prompt + submit_prompt"]
+    A6["vn.run_sql pymysql"]
+    A1 --> A2 --> A3 --> A4 --> A5 --> A6
+  end
+
+  subgraph PathB["路径 B：LangChain Agent（demo 命令）"]
+    B1["query_database"]
+    B2["build_agent_query_prompt"]
+    B3["sql_agent.invoke"]
+    B4["SQLDatabaseToolkit<br/>SQLAlchemy 连接"]
+    B5["ChatOpenAI qwen3.6-plus"]
+    B1 --> B2 --> B3 --> B4 --> B5
+  end
+
+  subgraph PathC["路径 C：历史参考 at/sql_vanna.py"]
+    C1["独立脚本"]
+    C2["life_insurance 库"]
+    C3["qwen-plus 模型"]
+    C4["英文 SQL_PREFIX 默认"]
+    C1 --> C2 & C3 & C4
+  end
+
+  TRAIN["train_vanna / LanceDB"] -.->|"仅服务路径 A"| A4
+  TRAIN -.->|"路径 B 不使用召回"| B3
+
+  style PathA fill:#1a2e1a
+  style PathB fill:#2e2a1a
+  style PathC fill:#2e1a2e
+  </div>
+
+  <table>
+    <thead>
+      <tr><th>维度</th><th>实现 A（Vanna Web）</th><th>实现 B（LangChain demo）</th><th>实现 C（at/sql_vanna.py）</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>触发入口</td><td><code>run_web_ui</code></td><td><code>query_database</code></td><td>at 脚本 __main__</td></tr>
+      <tr><td>SQL 生成</td><td>Vanna RAG + OpenAI_Chat</td><td>LangChain ReAct Agent</td><td>LangChain Agent（无 Vanna）</td></tr>
+      <tr><td>Schema 来源</td><td>LanceDB DDL 向量 + prompt 文档</td><td>SQLDatabase 实时 introspect</td><td>SQLDatabase 实时 introspect</td></tr>
+      <tr><td>Prompt 规则</td><td><code>get_sql_prompt</code> + <code>sql_response_guidelines</code></td><td><code>build_agent_query_prompt</code> + <code>SQL_PREFIX</code></td><td>硬编码英文 SQL 模板</td></tr>
+      <tr><td>数据库</td><td>operationsdb @ localhost</td><td>operationsdb @ localhost</td><td>life_insurance @ 阿里云 RDS</td></tr>
+      <tr><td>模型</td><td>qwen3.6-plus</td><td>qwen3.6-plus</td><td>qwen-plus</td></tr>
+      <tr><td>MySQL 驱动</td><td>pymysql 长连接</td><td>SQLAlchemy pymysql URI</td><td>SQLAlchemy pymysql URI</td></tr>
+      <tr><td>训练数据</td><td>使用 LanceDB</td><td><strong>不使用</strong> LanceDB 召回</td><td>无向量库</td></tr>
+      <tr><td>密码处理</td><td>pymysql 显式空密码</td><td>URI 省略密码段</td><td>URI 含密码</td></tr>
+    </tbody>
+  </table>
+
+  <p><strong>关键结论：</strong>同一 <code>MyVanna</code> 实例同时挂载 Vanna 链路与 LangChain Agent，但两条路径<strong>互不共享 SQL 生成逻辑</strong>；训练向量库对 demo 路径无实际作用。</p>
+</section>
+
+<!-- ============================================================ -->
+<h2>5. 可疑行为清单（疑似 Bug / 风险）</h2>
+<section>
+  <ul class="suspicious">
+    <li>
+      <strong>双路径架构分裂</strong>（L652-667 vs Web）
+      <code>query_database</code> 走 <code>sql_agent.invoke</code>，完全绕过 <code>MyVanna.get_sql_prompt</code> 与 LanceDB RAG；<code>ensure_trained</code> 在 demo 路径仍会触发训练，但召回结果未被使用。易造成「训练了向量库但 demo 行为不变」的困惑。
+    </li>
+    <li>
+      <strong>API Key 明文打印</strong>（L575-576）
+      <code>build_vanna()</code> 将 <code>api_key</code> 和 <code>base_url</code> 打印到 stdout，存在凭证泄露风险（at 版至少做了截断 L39）。
+    </li>
+    <li>
+      <strong>LangChain DB URI 无密码</strong>（L553）
+      <code>mysql+pymysql://{db_user}@{host}:{port}/{db_name}</code> 未拼接 <code>db_password</code>；本地 root 空密码可能侥幸可用，但与 <code>connect_vanna_to_mysql</code> 行为不一致，换环境易连库失败。
+    </li>
+    <li>
+      <strong>入参列表变异</strong>（L451-452）
+      <code>get_sql_prompt</code> 中 <code>doc_list.append(self.static_documentation)</code> 直接修改调用方传入的 list，可能引发跨请求状态污染（若 Vanna 框架复用同一 list）。
+    </li>
+    <li>
+      <strong>SQL 拼接删除</strong>（L276, L406）
+      <code>table.delete(f"id = '{record_id}'")</code> 将 id 拼进过滤表达式；虽 id 来自 deterministic_uuid，仍属不良模式，特殊字符可导致删除失败或注入面。
+    </li>
+    <li>
+      <strong>训练幂等与陈旧数据</strong>（L608-622, L625-632）
+      <code>train</code> 命令重复执行会 upsert 同 id 记录，但不会清理已删除的 MySQL 表对应旧 DDL；<code>ensure_trained</code> 仅判空，schema 变更后不会自动重训。
+    </li>
+    <li>
+      <strong>lru_cache 不感知配置变更</strong>（L56-67, L147-159）
+      修改 <code>prompt.yaml</code> / <code>language.yaml</code> 后需重启进程；无热加载或失效机制，开发时易误判「配置未生效」。
+    </li>
+    <li>
+      <strong>硬编码 Embedding 绝对路径</strong>（L52）
+      <code>EMBEDDING_MODEL = r"D:\dev\models\BAAI\bge-m3"</code> 绑定本机路径，换机器或部署环境直接失败；无 env 覆盖（config 可传但常量仍作默认）。
+    </li>
+    <li>
+      <strong>生产不安全默认值</strong>（L643-644）
+      <code>debug=True</code> 硬编码；<code>allow_llm_to_see_data=True</code> 允许 LLM 查看查询结果，可能泄露敏感运营数据。
+    </li>
+    <li>
+      <strong>数据库连接未关闭</strong>（L513-538）
+      <code>connect_vanna_to_mysql</code> 创建的 pymysql 连接挂在闭包内，进程退出前无 <code>close()</code>；长时间运行或多次 <code>build_vanna</code> 可能泄漏连接。
+    </li>
+    <li>
+      <strong>环境变量无校验</strong>（L543-545, L550-551）
+      <code>DEV_AGI_API_KEY</code> / <code>DEV_AGI_URL</code> 为 None 时仍创建客户端，失败推迟到首次 LLM 调用且无友好错误。
+    </li>
+    <li>
+      <strong>本地化脆弱性</strong>（L139-144）
+      基于纯字符串 replace 的中文化，Vanna 前端版本升级后 key 变化会导致部分 UI 仍为英文；<code>js_content</code> hash 文件名固定写入（L168）与 Vanna 版本强耦合。
+    </li>
+    <li>
+      <strong>fetch_table_ddls 无过滤</strong>（L493-497）
+      <code>SHOW TABLES</code> 拉取库内<strong>所有表</strong> DDL，若 operationsdb 存在非业务表，会违背 prompt 中「仅 4 张表」约束，增加幻觉面。
+    </li>
+    <li>
+      <strong>Agent 与 Vanna 的 prompt 规则不完全对齐</strong>
+      Web 路径追加 <code>sql_response_guidelines</code>（L458）；Agent 路径用 <code>agent.query_requirements</code>，无「仅输出 SELECT / LIMIT 100」等同等约束，两路径输出风格可能不一致。
+    </li>
+  </ul>
+</section>
+
+<!-- ============================================================ -->
+<h2>附：类继承与数据流总览</h2>
+<section>
+  <div class="mermaid">
+classDiagram
+  class VannaBase {
+    <<vanna.legacy>>
+  }
+  class OpenAI_Chat {
+    <<vanna.legacy>>
+  }
+  class LanceDB_VectorStore {
+    +generate_embedding()
+    +add_ddl/sql/documentation()
+    +get_similar_question_sql()
+    +get_related_ddl/documentation()
+  }
+  class MyVanna {
+    +sql_agent
+    +submit_prompt()
+    +get_sql_prompt()
+  }
+  class ChineseVannaFlaskApp {
+    +after_request localize
+  }
+  class VannaFlaskApp {
+    <<vanna.legacy>>
+  }
+
+  VannaBase <|-- LanceDB_VectorStore
+  OpenAI_Chat <|-- MyVanna
+  LanceDB_VectorStore <|-- MyVanna
+  VannaFlaskApp <|-- ChineseVannaFlaskApp
+
+  note for MyVanna "Web: generate_sql 使用此类\nDemo: 仅用 sql_agent 字段"
+  </div>
+
+  <div class="mermaid">
+sequenceDiagram
+  participant U as 用户
+  participant W as Web UI
+  participant V as MyVanna
+  participant L as LanceDB
+  participant LLM as AGICTO
+  participant DB as MySQL
+
+  Note over U,DB: Web 路径
+  U->>W: 自然语言问题
+  W->>V: generate_sql
+  V->>L: 向量召回 DDL/Doc/SQL
+  L-->>V: 上下文
+  V->>LLM: submit_prompt
+  LLM-->>V: SQL 文本
+  V->>DB: run_sql
+  DB-->>V: DataFrame
+  V-->>W: 结果展示
+
+  Note over U,DB: Demo 路径
+  U->>V: query_database
+  V->>V: sql_agent.invoke
+  Note right of V: 跳过 LanceDB 召回
+  V->>DB: Agent toolkit 执行
+  DB-->>V: 结果
+  V-->>U: output 文本
+  </div>
+</section>
+
+<footer>
+  本文档由架构梳理自动生成，仅分析 <code>data/sql/sql_vanna.py</code>，未修改任何源代码文件。
+</footer>
+
+<script>
+  mermaid.initialize({
+    startOnLoad: true,
+    theme: 'default',
+    securityLevel: 'loose',
+    flowchart: { htmlLabels: true, curve: 'basis' }
+  });
+</script>
+</body>
+</html>
