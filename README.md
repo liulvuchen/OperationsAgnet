@@ -7,7 +7,7 @@
 - **知识库 RAG**：对 `美团/` 目录下的 CSV / XLSX / MD 报表进行向量检索与问答
 - **订单库 SQL**：对 MySQL `operationsdb` 进行自然语言转 SQL 查询
 - **Agentic Search**：自动规划、多轮检索、RAG + SQL 跨源编排
-- **统一助手**：基于 qwen-agent 的 CLI / WebUI 入口，整合上述能力
+- **统一助手**：基于 nanobot 的 CLI / Gradio 入口，整合上述能力
 
 默认业务门店：鲸条甄选超市（大居店）（店铺 ID：29800447，城市：上海）
 
@@ -18,7 +18,7 @@
 | 项目 | 说明 |
 |------|------|
 | 操作系统 | Windows / Linux（开发环境为 Windows） |
-| Python | 3.10 及以上（代码使用 `str \| None` 等 3.10+ 类型注解） |
+| Python | 3.11 及以上（nanobot-ai 要求 3.11+；代码使用 3.10+ 类型注解） |
 | MySQL | 5.7+ / 8.0，本地或远程均可，需创建 `operationsdb` 数据库 |
 | 本地模型 | `bge-m3`（Embedding）、`bge-reranker-base`（Rerank），路径在 `config.toml` 中配置 |
 | LLM 接口 | AGICTO OpenAI 兼容接口（模型默认 `qwen3.6-plus`） |
@@ -70,6 +70,7 @@ $env:MYSQL_DATABASE = "operationsdb"
 - `[rag_qa]`：`embedding_model`、`rerank_model` 改为本机模型路径
 - `[vanna_sql]`：`db_user`、`db_password`、`db_host`、`db_name` 与 MySQL 一致
 - `[rag_qa]`：`scan_root`、`build_stages` 确认与本地 `美团/` 数据目录结构匹配
+- `[nanobot_agent]`：`workspace`、`gradio_host`、`gradio_port` 等助手运行时参数
 
 提示词在 `prompt.yaml`（长文本 prompt）和 `language.yaml`（Vanna Web 界面文案）中维护，一般无需改动即可运行。
 
@@ -125,7 +126,7 @@ python data/sql/sql_vanna.py train
 # 命令行模式
 python agent/meituan_assistant.py
 
-# 浏览器 WebUI（默认 http://127.0.0.1:7860）
+# 浏览器 Gradio 界面（默认 http://127.0.0.1:7860）
 python agent/meituan_assistant.py --mode web
 
 # 加快启动：跳过 Rerank 预热或 SQL 预热
@@ -156,9 +157,10 @@ python agent/meituan_assistant.py --skip-sql-warmup
 ```
 OperationsAgnet/
 ├── agent/                          # AI 助手与编排层
-│   ├── meituan_assistant.py        # 主入口：qwen-agent CLI / WebUI
+│   ├── meituan_assistant.py        # 主入口：nanobot CLI / Gradio
+│   ├── nanobot_config.py           # config.toml -> nanobot 配置桥接
 │   ├── agentic_search.py           # Agentic Search 编排器
-│   └── tools.py                    # qwen-agent 自定义工具注册
+│   └── tools.py                    # nanobot 业务工具注册
 ├── data/                           # 数据处理与检索层
 │   ├── rag/
 │   │   ├── rag_qa.py               # 知识库 RAG（扫描、建库、检索、问答）
@@ -202,13 +204,17 @@ OperationsAgnet/
 
 ### `agent/meituan_assistant.py` — 主助手入口
 
-基于 [qwen-agent](https://github.com/QwenLM/Qwen-Agent) 的统一问答入口，注册三个工具：
+基于 [nanobot](https://github.com/HKUDS/nanobot) Python SDK 的统一问答入口，注册三个业务工具：
 
 - `agentic_search`：智能跨源检索（推荐）
 - `search_native_rag`：直接检索知识库
 - `query_operations_db`：直接查询订单库
 
-支持 `--mode cli`（命令行）和 `--mode web`（Gradio WebUI）。
+支持 `--mode cli`（命令行）和 `--mode web`（Gradio 界面）。系统提示词写入 `agent/nanobot_workspace/SOUL.md`（启动时从 `prompt.yaml` 生成）。
+
+### `agent/nanobot_config.py` — nanobot 配置桥接
+
+从 `config.toml` 与环境变量生成 `agent/nanobot_config.json`，并维护 nanobot workspace 引导文件。
 
 ### `agent/agentic_search.py` — Agentic Search 编排器
 
@@ -216,7 +222,7 @@ OperationsAgnet/
 
 ### `agent/tools.py` — 工具注册层
 
-将 `data/rag/rag_qa.py` 与 `data/sql/sql_vanna.py` 封装为 qwen-agent 工具，并在启动时预热模型与数据库连接。
+将 `data/rag/rag_qa.py` 与 `data/sql/sql_vanna.py` 封装为 nanobot 工具，并在启动时预热模型与数据库连接。
 
 ### `data/rag/rag_qa.py` — 知识库 RAG
 
@@ -314,7 +320,7 @@ pytest -m integration
 用户提问
     │
     ▼
-meituan_assistant.py (qwen-agent)
+meituan_assistant.py (nanobot + Gradio)
     │
     ├── agentic_search ──┬── rag_qa (Faiss + LanceDB + Rerank)
     │                    └── sql_vanna (Vanna + MySQL)

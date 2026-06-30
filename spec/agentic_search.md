@@ -1,7 +1,7 @@
 # agentic_search 模块行为规格说明
 
 > 美团运营 Agentic Search 编排方案，用于 `agent/agentic_search.py` 实现与变更对照。  
-> 涉及技术栈：qwen-agent、`data/rag/rag_qa.py`、`data/sql/sql_vanna.py`、AGICTO LLM。  
+> 涉及技术栈：**LangGraph**、nanobot、`data/rag/rag_qa.py`、`data/sql/sql_vanna.py`、AGICTO LLM。  
 > **本文档描述编排层方案；RAG/SQL 底层能力见 `spec/rag_qa.md`、`spec/sql_vanna.md`。**
 
 ---
@@ -10,28 +10,28 @@
 
 | 项目 | 说明 |
 | --- | --- |
-| 计划源文件 | `agent/agentic_search.py` |
+| 源文件 | `agent/agentic_search.py` |
 | 工具注册 | `agent/tools.py` → `agentic_search` |
 | 助手入口 | `agent/meituan_assistant.py` |
-| 业务目标 | 对用户自然语言问题完成 **规划 → 多轮检索/查询 → 评估 → 改写重试 → 跨源汇总** |
-| 核心模式 | **SearchOrchestrator 状态机 + 单工具暴露给 qwen-agent** |
-| 配置 | `config.toml` → `[agentic_search]` |
-| 提示词 | `prompt.yaml` → `agentic_search`（分类/分解/改写） |
+| 业务目标 | 对用户自然语言问题完成 **结构化改写 → 意图校验 → 双引擎检索 → 评估重试 → 跨源融合** |
+| 核心模式 | **LangGraph 状态图 + 结构化双轨改写（rag_query / sql_query）** |
+| 配置 | `config.toml` → `[agentic_search]`、`[nanobot_agent]` |
+| 提示词 | `prompt.yaml` → `agentic_search`（结构化改写 / 扩展 / 精炼） |
 
 ### 1.1 核心数据流
 
 ```mermaid
 flowchart TB
-    User[用户问题] --> Assistant[qwen-agent Assistant]
+    User[用户问题] --> Assistant[nanobot AgentLoop]
     Assistant --> Tool[agentic_search 工具]
-    Tool --> Orch[agentic_search.py]
-    Orch --> Plan[意图分类与子问题分解]
-    Plan --> RAGLoop[RAG 多轮检索]
-    Plan --> SQLLoop[SQL 查询重试]
-    RAGLoop --> Merge[证据合并]
-    SQLLoop --> Merge
-    Merge --> Trace[Search Trace + 上下文]
-    Trace --> Assistant
+    Tool --> Graph[LangGraph 编排]
+    Graph --> Pre[preprocess]
+    Pre --> SR[structured_rewrite LLM JSON]
+    SR --> CI[confirm_intent 规则仲裁]
+    CI --> BS[build_subtasks 双轨]
+    BS --> Exec[execute RAG/SQL 并行]
+    Exec --> Fin[finalize fuse + Trace]
+    Fin --> Assistant
     Assistant --> Answer[最终回答]
 ```
 
@@ -39,33 +39,61 @@ flowchart TB
 
 ---
 
-## 2. 意图分类与子任务
+## 2. 结构化双轨改写
 
-### 2.1 意图类型
+### 2.0 normalize 后处理（方案三）
 
-| Intent | 说明 |
+节点 `normalize_rewrite` 在 `confirm_intent` 之后执行，补全空 `rag_query` / `sql_query` 并写入可追溯 notes：
+
+| 原因码 | 含义 |
 | --- | --- |
-| `rag` | 报表、类目、流量、SKU、评价等知识库问题 |
-| `sql` | 订单号、退款、售后、聚合统计 |
-| `mixed` | 同时需要报表与订单库 |
+| `rag_query_autofill:from_entities_sku` | 从 entities.sku 补 RAG query |
+| `rag_query_autofill:from_keywords` | 从 keywords 拼接 |
+| `rag_query_autofill:from_colloquial_split` | 口语 mixed 分句补全 |
+| `rag_query_autofill:from_raw_question` | 弱 autofill，SQS 降分 |
+| `sql_query_autofill:from_order_no_context` | 订单号联查补 SQL query |
+| `sql_query_autofill:from_colloquial_split` | 口语 mixed SQL 侧 |
+| `intent_override:order_no_primary` | 订单号主诉求 → sql |
+| `intent_override:colloquial_mixed` | 口语双问 → mixed |
 
-### 2.2 规则信号
+配置：`config.toml` → `normalize_rewrite = true`
 
-| 类型 | 信号 |
+### 2.1 StructuredRewrite 契约
+
+LLM 通过 `rewrite_structured_prompt` 输出 JSON：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `intent_hint` | rag / sql / mixed | LLM 建议意图 |
+| `rag_query` | string | 知识库检索问句 |
+| `sql_query` | string | 订单库自然语言问句 |
+| `keywords` | string[] | SKU/条码等，触发 BM25 |
+| `time_range` | {start, end} | ISO 日期，可选 |
+| `entities` | {order_no, sku, barcode} | 精确实体 |
+
+解析入口：`parse_structured_rewrite(text, raw_question)`。
+
+JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace 标记 `fallback: true`。
+
+### 2.2 意图校验（confirm_intent）
+
+| 步骤 | 行为 |
 | --- | --- |
-| SQL | 订单号（15~20 位数字）、退款/售后/聚合等关键词 |
-| RAG | 类目/流量/曝光/SKU/销售额/评价等关键词、条码 |
-| MIXED | 同时命中 SQL 与 RAG 信号 |
+| 规则层 | `classify_intent_rules()`：订单号/SQL 关键词 vs RAG 关键词 |
+| 仲裁 | 规则可判定时 **规则优先**；与 `intent_hint` 冲突时 trace 记录 `intent_override: rule_wins` |
+| 规则无法判定 | 采用 `intent_hint` |
 
-规则无法判定时，可选 LLM 分类（`use_llm_classify=true`）。
+### 2.3 子任务构建（build_subtasks_from_structured）
 
-### 2.3 子任务分解
-
-| Intent | 行为 |
+| final_intent | 行为 |
 | --- | --- |
-| `rag` | 单 SubTask(RAG) |
-| `sql` | 单 SubTask(SQL) |
-| `mixed` | LLM 输出 JSON 数组 `[{type, query}]`；失败时 fallback 为 RAG+SQL 各一条 |
+| `rag` | 单 SubTask(RAG)，query=`rag_query`；忽略 sql_query |
+| `sql` | 单 SubTask(SQL)，query=`sql_query` |
+| `mixed` | RAG + SQL 各一条，**不再调用 decompose LLM** |
+
+缺失 query 时写入 trace 备注 `rag_query_missing` / `sql_query_missing`，并用原问题兜底。
+
+`structured_rewrite=false` 且 `langgraph_enabled=false` 时回退 legacy：`decompose_question()`。
 
 ---
 
@@ -73,13 +101,13 @@ flowchart TB
 
 ### 3.1 单次尝试
 
-调用 `rag_qa.search(query, top_k, retrieve_k, use_bm25, return_trace=True)`。
+调用 `rag_qa.search(rag_query, top_k, retrieve_k, use_bm25, return_trace=True)`。
 
 | 参数 | 默认值 | 重试时 |
 | --- | --- | --- |
 | `top_k` | 5 | 8 |
 | `retrieve_k` | 20 | 30 |
-| `use_bm25` | SKU/条码/订单号或 attempt>1 时 true | |
+| `use_bm25` | keywords/entities/SKU/条码/订单号或 attempt>1 | |
 
 ### 3.2 充分性评估
 
@@ -89,12 +117,10 @@ flowchart TB
 | top rerank < `rerank_threshold`（默认 0.35） | 不充分 |
 | 否则 | 充分，停止循环 |
 
-### 3.3 停止条件
+### 3.3 停止条件与扩展
 
-- 充分性满足，或
-- 达到 `max_rag_attempts`（默认 3）
-
-不充分时调用 LLM 改写 query（`rewrite_rag_prompt`），进入下一轮。
+- 充分性满足，或达到 `max_rag_attempts`（默认 3）
+- 不充分时调用 `expand_rag_query`（prompt：`expand_rag_prompt`）
 
 ---
 
@@ -102,49 +128,62 @@ flowchart TB
 
 ### 4.1 执行
 
-调用 `sql_vanna.query_database(vn, question)`。
+调用 `sql_vanna.query_database(vn, sql_query)`。
 
 ### 4.2 成功判定
 
-输出不含以下标记且含查询结果表：
+输出不含失败标记且含查询结果表（同 v1）。
 
-- `无法生成有效 SQL`
-- `查询无结果`
-- `SQL 执行失败`
-- `订单库查询失败`
+### 4.3 停止条件与精炼
 
-### 4.3 停止条件
-
-- 成功，或
-- 达到 `max_sql_attempts`（默认 2）
-
-失败时 LLM 改写问题（可注入 `business_tables` hint）。
+- 成功，或达到 `max_sql_attempts`（默认 2）
+- 失败时调用 `refine_sql_query`（prompt：`refine_sql_prompt`）
 
 ---
 
-## 5. 跨源并行与汇总
+## 5. LangGraph 节点
+
+| 节点 | 职责 |
+| --- | --- |
+| `preprocess` |  trim 问题；空问题早停 |
+| `structured_rewrite` | LLM 结构化改写或 fallback |
+| `confirm_intent` | 规则与 hint 仲裁 |
+| `build_subtasks` | 双轨 SubTask 列表 |
+| `execute` | 并行/顺序 RAG+SQL |
+| `finalize` | fuse_evidence + format_search_trace |
+
+图构建：`build_langgraph_search_graph()` → `graph.compile()`。
+
+---
+
+## 6. 跨源并行与融合
 
 | 配置 | 行为 |
 | --- | --- |
-| `parallel_mixed=true` 且子任务 >1 | `ThreadPoolExecutor` 并行执行 |
+| `parallel_mixed=true` 且子任务 >1 | `ThreadPoolExecutor` 并行 |
 | 否则 | 顺序执行 |
 
-`merge_evidence()` 按子任务合并上下文，标注 `[知识库]` / `[订单库]` 来源。
+`fuse_evidence()` / `merge_evidence()` 按子任务合并，标注 `[知识库]` / `[订单库]`。
 
 ---
 
-## 6. Search Trace 输出
-
-工具返回结构：
+## 7. Search Trace 输出
 
 ```
 【Agentic Search 过程】
 原问题: ...
+结构化改写:
+  intent_hint: mixed -> final: mixed
+  rag_query: ...
+  sql_query: ...
+  keywords: [...]
+  time_range: 2026-04-01 ~ 2026-04-30
+  entities: order_no=...
 意图: rag|sql|mixed
 子任务数: N | 总耗时: X ms
 
 --- 子任务 [rag_1] rag: ... ---
-  RAG 第1轮 | query: ... | top_rerank=... | 直接命中=... | 充分/不足 | Xms
+  RAG 第1轮 | query: ... | ...
 
 ===检索与查询证据===
 ...
@@ -153,20 +192,7 @@ flowchart TB
 ...
 ```
 
-WebUI 通过 `TimedAssistant` 在工具调用行展示耗时；Search Trace 在工具返回正文中展示。
-
-推荐问题配置：`prompt.yaml` → `operations_agent.prompt_suggestions`，经 `build_web_chatbot_config()` 传入 WebUI `prompt.suggestions`（界面标签「推荐对话」）。
-
----
-
-## 7. CLI / WebUI
-
-| 命令 | 说明 |
-| --- | --- |
-| `python agent/meituan_assistant.py --mode cli` | 命令行，优先 `agentic_search` |
-| `python agent/meituan_assistant.py --mode web` | Gradio WebUI |
-
-工具列表：`agentic_search`（主）、`search_native_rag`、`query_operations_db`（调试 fallback）。
+Gradio 通过 `_parse_agentic_search_subtools` 解析子任务块；结构化改写块为新增展示内容。
 
 ---
 
@@ -184,6 +210,8 @@ top_k_boost = 8
 retrieve_k_boost = 30
 parallel_mixed = true
 use_llm_classify = true
+structured_rewrite = true
+langgraph_enabled = true
 ```
 
 ---
@@ -192,31 +220,146 @@ use_llm_classify = true
 
 | 方法 | 职责 |
 | --- | --- |
-| `classify_intent(question)` | RAG / SQL / MIXED |
-| `decompose_question(question, intent)` | SubTask 列表 |
-| `run_rag_subtask(task, rag_qa, cfg)` | RAG 多轮循环 |
-| `run_sql_subtask(task, sql_vanna, vn, cfg)` | SQL 重试循环 |
-| `evaluate_rag(results, trace, cfg)` | rerank 充分性 |
-| `evaluate_sql(output)` | SQL 成功判定 |
-| `rewrite_rag_query` / `rewrite_sql_query` | LLM 改写 |
-| `merge_evidence(sub_results)` | 上下文合并 |
-| `format_search_trace(trace)` | 过程日志格式化 |
-| `agentic_search(question)` | 总入口 |
+| `parse_structured_rewrite` | JSON → StructuredRewrite / FallbackRewrite |
+| `structured_rewrite_query` | LLM 结构化改写 |
+| `classify_intent_rules` | 纯规则意图 |
+| `confirm_intent` | 规则与 hint 仲裁 |
+| `build_subtasks_from_structured` | 双轨 SubTask（mixed 无 decompose） |
+| `expand_rag_query` / `refine_sql_query` | RAG 扩展 / SQL 精炼 |
+| `run_rag_subtask` / `run_sql_subtask` | 子任务多轮循环 |
+| `evaluate_rag` / `evaluate_sql` | 充分性 / 成功判定 |
+| `fuse_evidence` | 证据融合 |
+| `normalize_rewrite` | 检索前结构化字段补全 |
+| `build_langgraph_search_graph` | LangGraph 图 |
+| `run_langgraph_search` | 图执行入口 |
+| `agentic_search` | nanobot 工具总入口 |
 
 ---
 
-## 10. 测试
+## 10. TDD 测试方案（红-绿-重构）
 
-```bash
-python -m pytest tests/test_agentic_search.py -v
+测试代码位于 `tests/`，使用 **pytest**。默认单元测试 **mock** LLM/RAG/SQL；集成测试标记 `@pytest.mark.integration`。
+
+### 10.1 目录结构
+
+```
+tests/
+├── langgraph_search_fixtures.py          # 结构化 JSON 样例
+├── langgraph_search_integration_cases.py # seed + ext 集成用例表
+├── test_langgraph_search_parse.py        # §2.1 JSON 解析
+├── test_langgraph_search_intent.py       # §2.2 意图仲裁
+├── test_langgraph_search_route.py        # §2.3 双轨路由
+├── test_langgraph_search_fuse.py         # §6 证据融合
+├── test_langgraph_search_trace.py        # §7 Trace 格式
+├── langgraph_search_quality.py           # SQS / PureFallback / L3 评估
+├── test_langgraph_search_normalize.py    # normalize 补全
+├── test_langgraph_search_rules_v2.py     # 订单号主诉求 / 口语 mixed
+├── test_langgraph_search_quality.py      # SQS 单元测试
+├── test_langgraph_search_antifake.py     # 防假通过负向用例
+├── test_langgraph_search_graph.py        # §5 LangGraph 端到端 mock
+├── test_langgraph_search_integration.py  # §10.4 全链路 + SQS
+└── test_agentic_search.py                # 兼容：分类/评估/decompose + mock 入口
 ```
 
-Mock RAG/SQL 后端，覆盖意图分类、RAG/SQL 评估、分解与端到端编排。
+### 10.2 运行方式
+
+```bash
+pip install pytest langgraph langchain-core -i https://pypi.tuna.tsinghua.edu.cn/simple
+
+# 单元测试（默认，不调用真实 LLM/索引）
+python -m pytest tests/test_langgraph_search_*.py tests/test_agentic_search.py -v -m "not integration"
+
+# 集成测试（需 DEV_AGI 凭证 + RAG build + MySQL）
+python -m pytest tests/test_langgraph_search_integration.py -v -m integration
+
+# 全部
+python -m pytest tests/ -v
+```
+
+### 10.3 用例矩阵
+
+| 测试类 | spec 章节 | 红阶段验证点 | 绿阶段通过条件 |
+| --- | --- | --- | --- |
+| `TestParseStructuredRewrite` | §2.1 | JSON 合法/非法/围栏 | StructuredRewrite 或 FallbackRewrite |
+| `TestConfirmIntent` | §2.2 | hint vs 规则 | final_intent + override 备注 |
+| `TestBuildSubTasksFromStructured` | §2.3 | mixed 无 decompose | SubTask 列表、双 query 分离 |
+| `TestFuseEvidence` | §6 | 分源合并 | [知识库]/[订单库] 标签 |
+| `TestFormatSearchTraceV2` | §7 | 结构化块 | 「结构化改写:」字段 |
+| `TestLangGraphFlow` | §5 | 图节点/mock 后端 | trace_steps、双引擎调用 |
+| `TestNormalizeStructuredRewrite` | §2.0 | autofill 补全 | notes 原因码 |
+| `TestOrderNoPrimarySql` / `TestColloquialMixed` | §2.2 | 规则精调 | intent 与 override |
+| `TestPureFallback` / `TestComputeSqs` | §10.6 | SQS / 假通过 | passed + failures |
+| `TestAntiFakePass*` | §10.6 | 负向 mock | normalize 关闭必 FAIL |
+| `TestAgenticSearchIntegrationMock` | §9 | agentic_search 入口 | 与 v1 兼容断言 |
+
+### 10.6 防假通过（SQS 三层断言）
+
+**L1 硬门槛**：intent、引擎调用（`evaluate_l3_behavior`）
+
+**L2 结构化质量（SQS 0~100）**：通用计分，非 case_id 硬编码
+
+| 项 | 分值 | 说明 |
+| --- | --- | --- |
+| intent 一致 | 15 | |
+| 主 query 非空 | 20 | `from_raw_question` autofill 降分 |
+| 关键词在有效 query | 25 | effective = structured 或 subtask |
+| mixed 双轨分离 | 20 | rag_query ≠ sql_query |
+| autofill 可追溯 | 10 | notes 含 autofill 前缀 |
+| 非 partial | 10 | |
+
+**PureFallback**：弱/无 autofill 且 structured query 空或等于原问题 → `forbid_pure_fallback=true` 时 FAIL
+
+**L3 行为**：纯 RAG 不调 SQL；mixed 双引擎均调用
+
+负向 mock：`test_langgraph_search_antifake.py`（`normalize_rewrite=false` 时空 rag 不得 PASS）
+
+### 10.4 集成用例（seed + ext）
+
+定义于 `langgraph_search_integration_cases.py`：
+
+| ID | 验证问题 | 期望 intent | 关键断言 |
+| --- | --- | --- | --- |
+| seed_01 | 4月胶带胶水类目的销售额是多少？ | rag | rag_query 含胶带胶水、销售 |
+| seed_02 | SKU TJ13204 的销量 | rag | rag_query 含 TJ13204 |
+| seed_03 | 查询订单号 1902125673135767127 ... | sql | sql_query 含完整订单号 |
+| seed_04 | 4月文具办公销售额和同期退款订单数 | mixed | rag_query ≠ sql_query |
+| ext_01 | 4月文具办公一级类目的销售汇总情况 | rag | rag_query 含文具办公 |
+| ext_02 | 统计每个城市的订单商品记录数 | sql | sql_query 含城市 |
+| ext_12 | 胶带胶水卖了多少，退款多不多 | mixed | 双轨分离 |
+
+集成断言规则：
+
+1. `assert_integration_quality`：SQS ≥ `min_sqs` 且无 failures、无 PureFallback
+2. `evaluate_l3_behavior`：引擎调用正确
+3. 输出含「结构化改写:」块
+
+索引不存在或 LLM/MySQL 不可用时 `pytest.skip`。
+
+### 10.5 TDD 迭代顺序
+
+1. 迭代 0~1：Schema 解析 + 意图仲裁（`test_langgraph_search_parse/intent`）
+2. 迭代 2：双轨路由（`test_langgraph_search_route`）
+3. 迭代 5：融合 + Trace（`test_langgraph_search_fuse/trace`）
+4. 迭代 6：LangGraph 整图（`test_langgraph_search_graph`）
+5. 迭代 8：集成（`test_langgraph_search_integration`）
 
 ---
 
-## 11. 变更记录
+## 11. CLI / Gradio
+
+| 命令 | 说明 |
+| --- | --- |
+| `python agent/meituan_assistant.py --mode cli` | 命令行，优先 `agentic_search` |
+| `python agent/meituan_assistant.py --mode web` | Gradio Web 界面 |
+
+工具列表：`agentic_search`（主）、`search_native_rag`、`query_operations_db`（调试 fallback）。
+
+---
+
+## 12. 变更记录
 
 | 日期 | 说明 |
 | --- | --- |
 | 2026-06-29 | 初版：SearchOrchestrator、agentic_search 工具、config/prompt、单测 |
+| 2026-06-30 | **第二版**：LangGraph 编排、结构化双轨改写、expand/refine、TDD 套件、spec §10 |
+| 2026-06-30 | **第三版**：normalize 后处理、规则精调、SQS 防假通过、负向 TDD |

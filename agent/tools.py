@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""qwen-agent 自定义工具：知识库检索与订单库 SQL 查询"""
+"""nanobot 自定义工具：知识库检索与订单库 SQL 查询"""
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import sys
 from functools import lru_cache
@@ -10,12 +11,23 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from qwen_agent.tools.base import BaseTool, register_tool
+from nanobot.agent.tools.base import Tool, tool_parameters
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PROMPT_YAML_PATH = PROJECT_ROOT / "prompt.yaml"
 RAG_QA_PATH = PROJECT_ROOT / "data" / "rag" / "rag_qa.py"
 SQL_VANNA_PATH = PROJECT_ROOT / "data" / "sql" / "sql_vanna.py"
+
+_QUESTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "question": {
+            "type": "string",
+            "description": "用户的自然语言问题",
+        }
+    },
+    "required": ["question"],
+}
 
 
 def _load_module(name: str, file_path: Path) -> Any:
@@ -68,105 +80,125 @@ def get_tool_description(tool_key: str, fallback: str) -> str:
     return desc.strip() or fallback
 
 
-@register_tool("agentic_search")
-class AgenticSearchTool(BaseTool):
+def _normalize_question(kwargs: dict[str, Any]) -> str:
+    question = str(kwargs.get("question", "")).strip()
+    if not question:
+        raise ValueError("错误：问题不能为空")
+    return question
+
+
+@tool_parameters(_QUESTION_SCHEMA)
+class AgenticSearchTool(Tool):
     """Agentic Search 智能检索与跨源编排"""
 
-    description = get_tool_description(
-        "agentic_search",
-        "Agentic Search：自动规划、多轮检索、RAG+SQL 跨源查询与证据汇总。",
-    )
-    parameters = {
-        "type": "object",
-        "properties": {
-            "question": {
-                "type": "string",
-                "description": "用户的自然语言问题",
-            }
-        },
-        "required": ["question"],
-    }
+    @property
+    def name(self) -> str:
+        return "agentic_search"
 
-    def call(self, params: str | dict, **kwargs) -> str:
-        args = self._verify_json_format_args(params)
-        question = str(args["question"]).strip()
-        if not question:
-            return "错误：问题不能为空"
+    @property
+    def description(self) -> str:
+        return get_tool_description(
+            "agentic_search",
+            "Agentic Search：自动规划、多轮检索、RAG+SQL 跨源查询与证据汇总。",
+        )
 
+    @property
+    def read_only(self) -> bool:
+        return True
+
+    async def execute(self, **kwargs: Any) -> str:
+        question = _normalize_question(kwargs)
         from agentic_search import agentic_search
 
-        _, tool_output, _ = agentic_search(question)
+        _, tool_output, _ = await asyncio.to_thread(agentic_search, question)
         return tool_output
 
 
-@register_tool("search_native_rag")
-class SearchNativeRagTool(BaseTool):
+@tool_parameters(_QUESTION_SCHEMA)
+class SearchNativeRagTool(Tool):
     """美团运营知识库检索"""
 
-    description = get_tool_description(
-        "search_native_rag",
-        "检索美团运营知识库报表数据，适用于商品、流量、交易、服务类导出问题。",
-    )
-    parameters = {
-        "type": "object",
-        "properties": {
-            "question": {
-                "type": "string",
-                "description": "用户的自然语言问题",
-            }
-        },
-        "required": ["question"],
-    }
+    @property
+    def name(self) -> str:
+        return "search_native_rag"
 
-    def call(self, params: str | dict, **kwargs) -> str:
-        args = self._verify_json_format_args(params)
-        question = str(args["question"]).strip()
-        if not question:
-            return "错误：问题不能为空"
-
-        rag_qa = get_rag_qa_module()
-        rag_qa.warmup_models(include_rerank=True)
-        results = rag_qa.search(question, return_trace=False)
-        if not results:
-            return "知识库未检索到与问题相关的片段。"
-
-        context = rag_qa.build_context(results)
-        citations = rag_qa.format_citations(results)
-        return (
-            f"===知识库参考片段===\n{context}\n\n"
-            f"===引用来源===\n{citations}"
+    @property
+    def description(self) -> str:
+        return get_tool_description(
+            "search_native_rag",
+            "检索美团运营知识库报表数据，适用于商品、流量、交易、服务类导出问题。",
         )
 
+    @property
+    def read_only(self) -> bool:
+        return True
 
-@register_tool("query_operations_db")
-class QueryOperationsDbTool(BaseTool):
+    async def execute(self, **kwargs: Any) -> str:
+        question = _normalize_question(kwargs)
+
+        def _run() -> str:
+            rag_qa = get_rag_qa_module()
+            rag_qa.warmup_models(include_rerank=True)
+            results = rag_qa.search(question, return_trace=False)
+            if not results:
+                return "知识库未检索到与问题相关的片段。"
+            context = rag_qa.build_context(results)
+            citations = rag_qa.format_citations(results)
+            return (
+                f"===知识库参考片段===\n{context}\n\n"
+                f"===引用来源===\n{citations}"
+            )
+
+        return await asyncio.to_thread(_run)
+
+
+@tool_parameters(_QUESTION_SCHEMA)
+class QueryOperationsDbTool(Tool):
     """operationsdb 订单库 SQL 查询"""
 
-    description = get_tool_description(
-        "query_operations_db",
-        "查询 operationsdb MySQL 订单库，适用于订单号、退款、售后、聚合统计。",
-    )
-    parameters = {
-        "type": "object",
-        "properties": {
-            "question": {
-                "type": "string",
-                "description": "用户的自然语言问题",
-            }
-        },
-        "required": ["question"],
-    }
+    @property
+    def name(self) -> str:
+        return "query_operations_db"
 
-    def call(self, params: str | dict, **kwargs) -> str:
-        args = self._verify_json_format_args(params)
-        question = str(args["question"]).strip()
-        if not question:
-            return "错误：问题不能为空"
+    @property
+    def description(self) -> str:
+        return get_tool_description(
+            "query_operations_db",
+            "查询 operationsdb MySQL 订单库，适用于订单号、退款、售后、聚合统计。",
+        )
 
-        sql_vanna = get_sql_vanna_module()
-        vn = get_vanna_instance()
-        output = sql_vanna.query_database(vn, question)
-        return f"===订单库查询结果===\n{output}"
+    @property
+    def read_only(self) -> bool:
+        return True
+
+    async def execute(self, **kwargs: Any) -> str:
+        question = _normalize_question(kwargs)
+
+        def _run() -> str:
+            sql_vanna = get_sql_vanna_module()
+            vn = get_vanna_instance()
+            output = sql_vanna.query_database(vn, question)
+            return f"===订单库查询结果===\n{output}"
+
+        return await asyncio.to_thread(_run)
+
+
+def build_operations_tools() -> list[Tool]:
+    """构建三业务工具实例"""
+    return [
+        AgenticSearchTool(),
+        SearchNativeRagTool(),
+        QueryOperationsDbTool(),
+    ]
+
+
+def register_operations_tools(registry: Any) -> list[str]:
+    """向 nanobot ToolRegistry 注册业务工具"""
+    names: list[str] = []
+    for tool in build_operations_tools():
+        registry.register(tool)
+        names.append(tool.name)
+    return names
 
 
 def warmup_backends(include_rerank: bool = True, warmup_sql: bool = True) -> None:

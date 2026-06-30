@@ -16,6 +16,7 @@ if str(AGENT_DIR) not in sys.path:
     sys.path.insert(0, str(AGENT_DIR))
 
 import agentic_search as as_mod  # noqa: E402
+from langgraph_search_fixtures import STRUCTURED_MIXED, STRUCTURED_RAG_ONLY  # noqa: E402
 
 
 @dataclass
@@ -112,9 +113,13 @@ class TestAgenticSearchIntegrationMock:
         )
         return sql
 
-    @patch.object(as_mod, "rewrite_rag_query", side_effect=lambda t, a, r: t.query)
-    @patch.object(as_mod, "rewrite_sql_query", side_effect=lambda t, a, o: t.query)
-    def test_rag_only_flow(self, _rw_sql, _rw_rag):
+    @patch.object(as_mod, "structured_rewrite_query")
+    @patch.object(as_mod, "expand_rag_query", side_effect=lambda t, a, r, k="": t.query)
+    @patch.object(as_mod, "refine_sql_query", side_effect=lambda t, a, o: t.query)
+    def test_rag_only_flow(self, _rw_sql, _rw_rag, mock_structured):
+        mock_structured.return_value = as_mod.parse_structured_rewrite(
+            STRUCTURED_RAG_ONLY, "4月胶带胶水销售额"
+        )
         rag = self._make_rag_mock()
         _, output, trace = as_mod.agentic_search(
             "4月胶带胶水销售额",
@@ -127,27 +132,23 @@ class TestAgenticSearchIntegrationMock:
         assert "ctx" in output
         rag.search.assert_called()
 
-    @patch.object(as_mod, "rewrite_rag_query", side_effect=lambda t, a, r: t.query)
-    @patch.object(as_mod, "rewrite_sql_query", side_effect=lambda t, a, o: t.query)
-    def test_mixed_parallel_flow(self, _rw_sql, _rw_rag):
+    @patch.object(as_mod, "structured_rewrite_query")
+    @patch.object(as_mod, "expand_rag_query", side_effect=lambda t, a, r, k="": t.query)
+    @patch.object(as_mod, "refine_sql_query", side_effect=lambda t, a, o: t.query)
+    def test_mixed_parallel_flow(self, _rw_sql, _rw_rag, mock_structured):
+        mock_structured.return_value = as_mod.parse_structured_rewrite(
+            STRUCTURED_MIXED, "混合问题"
+        )
         rag = self._make_rag_mock()
         sql = self._make_sql_mock()
         vn = MagicMock()
 
-        with patch.object(as_mod, "classify_intent", return_value=as_mod.Intent.MIXED), patch.object(
-            as_mod,
-            "decompose_question",
-            return_value=[
-                as_mod.SubTask("rag_1", as_mod.TaskType.RAG, "报表部分", "混合"),
-                as_mod.SubTask("sql_1", as_mod.TaskType.SQL, "订单部分", "混合"),
-            ],
-        ):
-            _, output, trace = as_mod.agentic_search(
-                "混合问题",
-                get_rag_qa=lambda: rag,
-                get_sql_vanna=lambda: sql,
-                get_vanna=lambda: vn,
-            )
+        _, output, trace = as_mod.agentic_search(
+            "4月文具办公销售额和同期退款订单数",
+            get_rag_qa=lambda: rag,
+            get_sql_vanna=lambda: sql,
+            get_vanna=lambda: vn,
+        )
 
         assert trace.intent == "mixed"
         assert len(trace.sub_results) == 2

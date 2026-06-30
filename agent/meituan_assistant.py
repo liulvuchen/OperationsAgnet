@@ -1,20 +1,17 @@
 # -*- coding: utf-8 -*-
-"""美团运营 AI 助手：qwen-agent 编排 RAG 知识库 + SQL 订单库"""
+"""美团运营 AI 助手：nanobot 编排 RAG 知识库 + SQL 订单库，Gradio Web / CLI"""
 
 from __future__ import annotations
 
 import argparse
-import os
+import asyncio
+import html
 import re
 import sys
 import time
-import tomllib
-from datetime import datetime
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
-
-import yaml
-from qwen_agent.agents import Assistant
+from typing import Any, AsyncIterator
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -24,160 +21,765 @@ AGENT_DIR = Path(__file__).resolve().parent
 if str(AGENT_DIR) not in sys.path:
     sys.path.insert(0, str(AGENT_DIR))
 
-PROMPT_YAML_PATH = PROJECT_ROOT / "prompt.yaml"
-CONFIG_TOML_PATH = PROJECT_ROOT / "config.toml"
-
-# 注册自定义工具（import 触发 @register_tool）
 import tools as agent_tools  # noqa: E402
-
-TOOL_NAMES = ["agentic_search", "search_native_rag", "query_operations_db"]
-
-# WebUI 工具调用耗时（毫秒），每次 run 开始时清空
-_tool_elapsed_ms: list[float] = []
-
-# 匹配尚未注入耗时的工具调用 summary 行
-_TOOL_SUMMARY_PENDING_RE = re.compile(
-    r'(<summary>Start calling tool "[^"]+" \.\.\.)(?!\s*\(\d+(?:\.\d+)? ms\))(</summary>)'
+from nanobot_config import (  # noqa: E402
+    get_nanobot_agent_config,
+    prepare_nanobot_runtime,
+    validate_llm_credentials,
 )
 
+SESSION_KEY_CLI = "cli:default"
+SESSION_KEY_WEB = "web:default"
 
-def load_config() -> dict[str, Any]:
-    with CONFIG_TOML_PATH.open("rb") as f:
-        return tomllib.load(f) or {}
-
-
-def build_llm_cfg() -> dict[str, Any]:
-    """AGICTO OpenAI 兼容接口配置"""
-    cfg = load_config().get("rag_qa", {})
-    api_key = os.getenv("DEV_AGI_API_KEY") or cfg.get("dev_agi_api_key")
-    base_url = os.getenv("DEV_AGI_URL") or cfg.get("dev_agi_url")
-    if not api_key or not base_url:
-        raise ValueError(
-            "缺少 DEV_AGI_API_KEY 或 DEV_AGI_URL 环境变量（参考 at/DEV_AGI进行LLM请求.py）"
-        )
-    model = cfg.get("llm_model", "qwen3.6-plus")
-    return {
-        "model": model,
-        "model_type": "oai",
-        "model_server": base_url,
-        "api_key": api_key,
-        "generate_cfg": {"top_p": 0.8},
-    }
+# 工具展示名称
+TOOL_LABELS: dict[str, str] = {
+    "agentic_search": "Agentic Search 智能检索",
+    "search_native_rag": "知识库检索",
+    "query_operations_db": "订单库 SQL 查询",
+    "web_search": "联网搜索",
+    "web_fetch": "网页抓取",
+    "read_file": "读取文件",
+    "grep": "文本搜索",
+    "list_dir": "列出目录",
+    "exec": "执行命令",
+}
 
 
-def build_system_prompt() -> str:
-    """组装 operations_agent 系统提示词"""
-    with PROMPT_YAML_PATH.open(encoding="utf-8") as f:
-        prompts = yaml.safe_load(f) or {}
-    ops = prompts.get("operations_agent", {})
-    today = datetime.now().date()
-    date_rules = ops.get("date_time_rules", "")
-    if date_rules and "{" in date_rules:
-        date_rules = date_rules.format(
-            current_date=today.isoformat(),
-            current_year=today.year,
-        )
-    parts = [
-        ops.get("system_prompt", "").strip(),
-        ops.get("anti_hallucination_rules", "").strip(),
-        date_rules.strip(),
-        ops.get("response_guidelines", "").strip(),
-    ]
-    return "\n\n".join(p for p in parts if p)
+def _tool_label(name: str) -> str:
+    return TOOL_LABELS.get(name, name)
 
 
-class TimedAssistant(Assistant):
-    """记录每次工具调用的耗时，供 WebUI 展示"""
-
-    def run(self, messages, **kwargs):
-        _tool_elapsed_ms.clear()
-        yield from super().run(messages, **kwargs)
-
-    def _call_tool(self, tool_name: str, tool_args="{}", **kwargs):
-        t0 = time.perf_counter()
-        try:
-            return super()._call_tool(tool_name, tool_args, **kwargs)
-        finally:
-            _tool_elapsed_ms.append((time.perf_counter() - t0) * 1000)
+def _escape(text: str) -> str:
+    return html.escape(text, quote=True)
 
 
-def _inject_next_tool_elapsed(content: str, elapsed_ms: float) -> tuple[str, bool]:
-    """在第一个未标记耗时的 Start calling 行追加耗时（ms）"""
-    match = _TOOL_SUMMARY_PENDING_RE.search(content)
-    if not match:
-        return content, False
-    replacement = f'{match.group(1)} ({elapsed_ms:.0f} ms){match.group(2)}'
-    return content[: match.start()] + replacement + content[match.end() :], True
+def _extract_evidence_cards(text: str) -> list[tuple[str, str]]:
+    """从工具返回中抽取证据卡片（标题, 来源）"""
+    cards: list[tuple[str, str]] = []
+    if not text:
+        return cards
+
+    if "===引用来源===" in text:
+        section = text.split("===引用来源===", 1)[1]
+        for line in section.splitlines():
+            line = line.strip()
+            if not line or line.startswith("---") or line.startswith("==="):
+                continue
+            title = line.split("/")[-1] if "/" in line else line
+            cards.append((title[:80], line[:160]))
+
+    if not cards and "===检索与查询证据===" in text:
+        section = text.split("===检索与查询证据===", 1)[1].split("===引用来源===", 1)[0]
+        blocks = [b.strip() for b in re.split(r"\n===\[", section) if b.strip()]
+        for block in blocks[:6]:
+            first_line = block.split("\n", 1)[0].strip()
+            preview = block[:200].replace("\n", " ")
+            cards.append((first_line[:80], preview[:160]))
+
+    return cards[:8]
 
 
-def _convert_fncall_to_text_with_tool_timing(messages):
-    """在 qwen-agent 默认转换基础上，为已完成的工具调用注入耗时"""
-    import qwen_agent.gui.utils as gui_utils
+_TRACE_CSS = """
+<style>
+.exec-trace { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 13px; color: #4b5563; line-height: 1.45; }
+.exec-timeline { border-left: 2px solid #e5e7eb; margin-left: 4px; padding-left: 14px; }
+.exec-item { position: relative; margin-bottom: 12px; }
+.exec-item:last-child { margin-bottom: 0; }
+.exec-item::before { content: ""; position: absolute; left: -21px; top: 5px; width: 8px; height: 8px; border-radius: 50%; background: #fff; border: 2px solid #9ca3af; box-sizing: border-box; }
+.exec-plan { color: #6b7280; white-space: pre-wrap; margin: 0; line-height: 1.45; }
+.exec-plan ol { margin: 4px 0 0 18px; padding: 0; line-height: 1.45; }
+.exec-reasoning { color: #6b7280; white-space: pre-wrap; background: #f9fafb; border-radius: 6px; padding: 8px 10px; margin: 0; line-height: 1.45; word-break: break-word; }
+.exec-tool { margin: 0; }
+.exec-tool summary { cursor: pointer; color: #374151; font-weight: 500; list-style: none; line-height: 1.4; padding: 2px 0; }
+.exec-tool summary::-webkit-details-marker { display: none; }
+.exec-tool summary::before { content: "▸ "; color: #9ca3af; }
+.exec-tool[open] summary::before { content: "▾ "; }
+.exec-tool-body { margin-top: 6px; }
+.exec-ms { color: #9ca3af; font-weight: 400; font-size: 11px; margin-left: 4px; }
+.exec-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0 0; }
+.exec-card { border: 1px solid #e5e7eb; border-radius: 8px; padding: 8px 10px; background: #fff; }
+.exec-card-title { color: #111827; font-weight: 600; font-size: 12px; margin: 0 0 2px; line-height: 1.35; word-break: break-all; }
+.exec-card-sub { color: #9ca3af; font-size: 11px; line-height: 1.35; margin: 0; word-break: break-all; }
+.exec-detail { background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 6px; padding: 8px; font-size: 11px; color: #4b5563; white-space: pre-wrap; line-height: 1.4; max-height: 280px; overflow: auto; margin: 8px 0 0; }
+.exec-status { color: #9ca3af; font-style: italic; line-height: 1.4; margin: 0; }
+.exec-error { color: #b91c1c; line-height: 1.4; margin: 0; }
+.exec-subtools { margin: 8px 0 0; padding-left: 10px; border-left: 2px solid #e5e7eb; }
+.exec-subitem { margin-bottom: 8px; }
+.exec-subitem:last-child { margin-bottom: 0; }
+.exec-subitem::before { border-color: #d1d5db; width: 6px; height: 6px; left: -19px; }
+.exec-meta { color: #6b7280; font-size: 12px; margin: 4px 0 0; line-height: 1.45; }
+.exec-step { color: #6b7280; font-size: 11px; line-height: 1.45; margin: 2px 0 0; white-space: pre-wrap; word-break: break-word; }
+.exec-as-trace { background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px 12px; margin: 0; }
+.exec-as-title { color: #111827; font-weight: 600; font-size: 13px; margin: 0 0 6px; }
+.exec-as-meta { color: #6b7280; font-size: 12px; margin: 0 0 8px; line-height: 1.45; }
+.exec-as-subtask { margin: 8px 0 0; padding-top: 8px; border-top: 1px dashed #e5e7eb; }
+.exec-as-subtask:first-of-type { margin-top: 0; padding-top: 0; border-top: none; }
+.exec-as-subtask-head { color: #374151; font-weight: 600; font-size: 12px; margin: 0 0 2px; }
+.exec-as-query { color: #6b7280; font-size: 11px; margin: 0 0 4px; line-height: 1.4; word-break: break-word; }
+.exec-as-round { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 11px; color: #4b5563; background: #fff; border: 1px solid #e5e7eb; border-radius: 4px; padding: 4px 6px; margin: 3px 0 0; line-height: 1.4; word-break: break-word; }
+.exec-as-round-ok { border-color: #bbf7d0; background: #f0fdf4; color: #166534; }
+.exec-as-round-warn { border-color: #fde68a; background: #fffbeb; color: #92400e; }
+.exec-as-round-fail { border-color: #fecaca; background: #fef2f2; color: #991b1b; }
+.exec-trace-full { margin-top: 8px; }
+.exec-trace-full summary { cursor: pointer; color: #374151; font-weight: 500; font-size: 12px; padding: 4px 0; }
+.exec-detail-full { max-height: none; margin-top: 6px; }
+.exec-trace-raw { font-size: 11px; color: #4b5563; white-space: pre-wrap; line-height: 1.45; margin: 0; word-break: break-word; }
+</style>
+"""
 
-    orig = gui_utils._orig_convert_fncall_to_text
-    result = orig(messages)
-    timing_idx = 0
-    for msg in result:
-        if msg.get("role") != "assistant":
+# Agentic Search 子任务类型展示名称
+SUBTASK_LABELS: dict[str, str] = {
+    "rag": "知识库检索",
+    "sql": "订单库 SQL 查询",
+}
+
+_SUBTASK_HEADER_RE = re.compile(
+    r"^---\s*子任务\s*\[(?P<task_id>[^\]]+)\]\s*(?P<task_type>\w+):\s*(?P<query>.+)\s*---$"
+)
+_STEP_MS_RE = re.compile(r"\|\s*(?P<ms>\d+(?:\.\d+)?)\s*ms\s*$")
+
+
+@dataclass
+class AgenticSearchSubTool:
+    """Agentic Search 内部子工具调用"""
+
+    task_id: str
+    task_type: str
+    label: str
+    query: str
+    steps: list[str] = field(default_factory=list)
+    error: str = ""
+
+
+def _parse_agentic_search_meta(text: str) -> dict[str, str]:
+    """从 Agentic Search 过程文本解析意图与耗时摘要"""
+    meta: dict[str, str] = {}
+    if "【Agentic Search 过程】" not in text:
+        return meta
+    section = text.split("【Agentic Search 过程】", 1)[1]
+    if "===检索与查询证据===" in section:
+        section = section.split("===检索与查询证据===", 1)[0]
+    for line in section.splitlines():
+        line = line.strip()
+        if line.startswith("意图:"):
+            meta["intent"] = line.split(":", 1)[1].strip()
+        elif line.startswith("子任务数:"):
+            meta["summary"] = line
+    return meta
+
+
+def _subtask_total_ms(steps: list[str]) -> float | None:
+    """汇总子任务各轮次耗时（毫秒）"""
+    total = 0.0
+    found = False
+    for step in steps:
+        match = _STEP_MS_RE.search(step.strip())
+        if match:
+            total += float(match.group("ms"))
+            found = True
+    return total if found else None
+
+
+def _parse_agentic_search_subtools(text: str) -> list[AgenticSearchSubTool]:
+    """解析 Agentic Search 返回中的子工具调用列表"""
+    if "【Agentic Search 过程】" not in text:
+        return []
+
+    section = text.split("【Agentic Search 过程】", 1)[1]
+    if "===检索与查询证据===" in section:
+        section = section.split("===检索与查询证据===", 1)[0]
+
+    subtools: list[AgenticSearchSubTool] = []
+    current: AgenticSearchSubTool | None = None
+    for raw_line in section.splitlines():
+        line = raw_line.strip()
+        if not line:
             continue
-        content = msg.get("content") or ""
-        while timing_idx < len(_tool_elapsed_ms):
-            content, injected = _inject_next_tool_elapsed(
-                content, _tool_elapsed_ms[timing_idx]
+        header = _SUBTASK_HEADER_RE.match(line)
+        if header:
+            task_type = header.group("task_type").lower()
+            current = AgenticSearchSubTool(
+                task_id=header.group("task_id"),
+                task_type=task_type,
+                label=SUBTASK_LABELS.get(task_type, task_type),
+                query=header.group("query").strip(),
             )
-            if not injected:
+            subtools.append(current)
+            continue
+        if current is None:
+            continue
+        if line.startswith("RAG 第") or line.startswith("SQL 第"):
+            current.steps.append(line)
+        elif line.startswith("错误:"):
+            current.error = line.split(":", 1)[1].strip()
+        elif line.startswith("原因:") and current.steps:
+            current.steps[-1] = f"{current.steps[-1]}\n  {line}"
+
+    return subtools
+
+
+def _extract_agentic_search_trace_section(text: str) -> str:
+    """提取 Agentic Search 过程原文（不含证据段）"""
+    if "【Agentic Search 过程】" not in text:
+        return ""
+    section = text.split("【Agentic Search 过程】", 1)[1]
+    if "===检索与查询证据===" in section:
+        section = section.split("===检索与查询证据===", 1)[0]
+    return ("【Agentic Search 过程】\n" + section.strip()).strip()
+
+
+def _round_line_css(step: str) -> str:
+    """按轮次结果选择样式"""
+    if "| 充分 |" in step or "| 成功 |" in step:
+        return "exec-as-round exec-as-round-ok"
+    if "| 不足 |" in step:
+        return "exec-as-round exec-as-round-warn"
+    if "| 失败 |" in step:
+        return "exec-as-round exec-as-round-fail"
+    return "exec-as-round"
+
+
+def _render_agentic_search_trace_timeline(text: str) -> str:
+    """渲染 Agentic Search 子任务与各轮 RAG/SQL 明细（平铺展示）"""
+    subtools = _parse_agentic_search_subtools(text)
+    meta = _parse_agentic_search_meta(text)
+    if not subtools and not meta:
+        return ""
+
+    parts: list[str] = ['<div class="exec-as-trace">']
+    parts.append('<div class="exec-as-title">Agentic Search 过程</div>')
+
+    meta_bits: list[str] = []
+    if meta.get("intent"):
+        meta_bits.append(f"意图: {meta['intent']}")
+    if meta.get("summary"):
+        meta_bits.append(meta["summary"])
+    if meta_bits:
+        parts.append(f'<div class="exec-as-meta">{_escape(" | ".join(meta_bits))}</div>')
+
+    if not subtools:
+        parts.append('<div class="exec-as-meta">子任务明细解析中或内容不完整，请展开下方完整过程日志。</div>')
+    for sub in subtools:
+        total_ms = _subtask_total_ms(sub.steps)
+        ms = f"（合计 {total_ms:.0f} ms）" if total_ms is not None else ""
+        parts.append('<div class="exec-as-subtask">')
+        parts.append(
+            f'<div class="exec-as-subtask-head">'
+            f'{_escape(sub.label)} [{_escape(sub.task_id)}]{_escape(ms)}'
+            f"</div>"
+        )
+        parts.append(f'<div class="exec-as-query">子问题：{_escape(sub.query)}</div>')
+        if sub.steps:
+            for step in sub.steps:
+                parts.append(f'<div class="{_round_line_css(step)}">{_escape(step)}</div>')
+        else:
+            parts.append('<div class="exec-as-meta">暂无轮次明细</div>')
+        if sub.error:
+            parts.append(f'<div class="exec-error">{_escape(sub.error)}</div>')
+        parts.append("</div>")
+
+    parts.append("</div>")
+    return "".join(parts)
+
+
+def _render_agentic_search_full_block(text: str) -> str:
+    """渲染 Agentic Search 过程：结构化时间线 + 可展开完整日志"""
+    trace_section = _extract_agentic_search_trace_section(text)
+    if not trace_section:
+        return ""
+
+    timeline_html = _render_agentic_search_trace_timeline(text)
+    parts: list[str] = []
+    if timeline_html:
+        parts.append(timeline_html)
+    else:
+        parts.append('<div class="exec-as-trace">')
+        parts.append('<div class="exec-as-title">Agentic Search 过程</div>')
+        parts.append(f'<pre class="exec-trace-raw">{_escape(trace_section)}</pre>')
+        parts.append("</div>")
+
+    parts.append('<details class="exec-tool exec-trace-full">')
+    parts.append("<summary>完整过程日志（点击展开）</summary>")
+    parts.append(f'<pre class="exec-detail exec-detail-full">{_escape(trace_section)}</pre>')
+    parts.append("</details>")
+    return "".join(parts)
+
+
+@dataclass
+class ToolTraceItem:
+    tool_id: str
+    name: str
+    arguments: dict[str, Any]
+    status: str = "running"
+    elapsed_ms: float | None = None
+    result: str = ""
+    agentic_trace: str = ""
+    error: str = ""
+
+
+def _format_agentic_subtool_summary(text: str) -> list[str]:
+    """生成 Agentic Search 子工具摘要行"""
+    lines: list[str] = []
+    meta = _parse_agentic_search_meta(text)
+    if meta.get("intent"):
+        intent_map = {"rag": "知识库", "sql": "订单库", "mixed": "混合（知识库+订单库）"}
+        lines.append(f"意图：{intent_map.get(meta['intent'], meta['intent'])}")
+    subtools = _parse_agentic_search_subtools(text)
+    for sub in subtools:
+        total_ms = _subtask_total_ms(sub.steps)
+        ms = f"（{total_ms:.0f} ms）" if total_ms is not None else ""
+        lines.append(f"子工具：{sub.label} [{sub.task_id}]{ms}")
+        for step in sub.steps:
+            lines.append(f"  {step}")
+    return lines
+
+
+def _agentic_search_display_text(tool: ToolTraceItem) -> str:
+    """优先使用完整 Agentic Search 返回，避免流式事件 metadata 截断"""
+    if tool.agentic_trace:
+        return tool.agentic_trace
+    if tool.result and "【Agentic Search 过程】" in tool.result:
+        return tool.result
+    return tool.result
+
+
+@dataclass
+class ExecutionTraceBuilder:
+    question: str
+    plan_text: str = ""
+    current_step: str = ""
+    tools_used_names: list[str] = field(default_factory=list)
+    tools: list[ToolTraceItem] = field(default_factory=list)
+    status: str = "running"
+    _tool_index: dict[str, ToolTraceItem] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        self.plan_text = (
+            f"用户问题是「{self.question}」。为准确回答，将按需调用运营工具：\n"
+            "1. 优先使用 Agentic Search 进行跨源检索与证据汇总\n"
+            "2. 必要时直接查询知识库或订单库\n"
+            "3. 基于工具返回内容组织最终回答"
+        )
+
+    def set_current_step(self, text: str) -> None:
+        self.current_step = text.strip()
+
+    def set_tools_used(self, names: list[str]) -> None:
+        self.tools_used_names = [str(n).strip() for n in names if str(n).strip()]
+
+    def render_progress_text(self) -> str:
+        """渲染执行过程状态摘要（仅中文）"""
+        if self.status == "done":
+            lines = ["执行完成。"]
+            if self.tools:
+                for tool in self.tools:
+                    ms = f"（{tool.elapsed_ms:.0f} ms）" if tool.elapsed_ms is not None else ""
+                    if tool.error:
+                        lines.append(f"调用失败：{_tool_label(tool.name)}{ms}")
+                    else:
+                        lines.append(f"已调用：{_tool_label(tool.name)}{ms}")
+                    if tool.name == "agentic_search":
+                        trace_text = _agentic_search_display_text(tool)
+                        lines.extend(_format_agentic_subtool_summary(trace_text))
+            elif self.tools_used_names:
+                for name in self.tools_used_names:
+                    lines.append(f"已调用：{_tool_label(name)}")
+            else:
+                lines.append("未调用工具，已基于会话上下文直接回答。")
+            return "\n".join(lines)
+
+        if self.current_step:
+            return self.current_step
+        if self.tools:
+            running = [t for t in self.tools if t.status == "running"]
+            if running:
+                return f"正在调用：{_tool_label(running[-1].name)}..."
+        return "正在分析..."
+
+    def start_tool(self, tool_id: str, name: str, arguments: dict[str, Any] | None) -> None:
+        tool_id = (tool_id or "").strip()
+        if not tool_id:
+            # 无 call id 时按同参数未完成的同名校验，避免重复条目
+            question = str((arguments or {}).get("question", "")).strip()
+            for tool in reversed(self.tools):
+                if tool.name != name or tool.status != "running":
+                    continue
+                existing_q = str(tool.arguments.get("question", "")).strip()
+                if existing_q == question:
+                    return
+            tool_id = name
+        if tool_id in self._tool_index:
+            existing = self._tool_index[tool_id]
+            if existing.status == "running":
+                return
+            tool_id = f"{tool_id}:{len(self.tools) + 1}"
+        item = ToolTraceItem(
+            tool_id=tool_id,
+            name=name,
+            arguments=dict(arguments or {}),
+        )
+        self.tools.append(item)
+        self._tool_index[item.tool_id] = item
+
+    def _find_tool_item(self, tool_id: str, name: str) -> ToolTraceItem | None:
+        item = self._tool_index.get((tool_id or "").strip())
+        if item is not None:
+            return item
+        for tool in reversed(self.tools):
+            if tool.name == name and tool.status == "running":
+                return tool
+        return None
+
+    def finish_tool(
+        self,
+        tool_id: str,
+        name: str,
+        result: Any,
+        *,
+        elapsed_ms: float | None = None,
+        error: str = "",
+    ) -> None:
+        item = self._find_tool_item(tool_id, name)
+        if item is None:
+            resolved_id = (tool_id or "").strip() or name
+            item = ToolTraceItem(tool_id=resolved_id, name=name, arguments={})
+            self.tools.append(item)
+            self._tool_index[item.tool_id] = item
+        item.name = name
+        item.status = "failed" if error else "done"
+        if elapsed_ms is not None:
+            item.elapsed_ms = elapsed_ms
+        new_result = "" if result is None else str(result)
+        if new_result and "【Agentic Search 过程】" in new_result:
+            if not item.agentic_trace or len(new_result) >= len(item.agentic_trace):
+                item.agentic_trace = new_result
+        if new_result and (not item.result or len(new_result) >= len(item.result)):
+            item.result = new_result
+        item.error = error
+
+    def mark_tool_completed(
+        self,
+        tool_id: str,
+        name: str,
+        *,
+        elapsed_ms: float | None = None,
+    ) -> None:
+        """仅标记工具完成，不覆盖返回内容（供 agentic_search 等长结果工具）"""
+        item = self._find_tool_item(tool_id, name)
+        if item is None:
+            item = ToolTraceItem(tool_id=tool_id or name, name=name, arguments={})
+            self.tools.append(item)
+            self._tool_index[item.tool_id] = item
+        item.name = name
+        item.status = "done"
+        if elapsed_ms is not None:
+            item.elapsed_ms = elapsed_ms
+
+    def ingest_agentic_trace_from_messages(self, messages: list[dict[str, Any]] | None) -> None:
+        """从 run 消息列表回填 agentic_search 完整 trace"""
+        if not messages:
+            return
+        for msg in messages:
+            if msg.get("role") != "tool":
+                continue
+            content = str(msg.get("content") or "")
+            if "【Agentic Search 过程】" not in content:
+                continue
+            for tool in self.tools:
+                if tool.name != "agentic_search":
+                    continue
+                if not tool.agentic_trace or len(content) >= len(tool.agentic_trace):
+                    tool.agentic_trace = content
+                    tool.result = content
                 break
-            timing_idx += 1
-        msg["content"] = content
-    return result
+
+    def finalize_running_tools(self) -> None:
+        """兜底：将仍标记为执行中的工具置为完成"""
+        for tool in self.tools:
+            if tool.status == "running":
+                tool.status = "done"
+
+    def tool_log_lines(self) -> list[str]:
+        lines: list[str] = []
+        for tool in self.tools:
+            ms = f" ({tool.elapsed_ms:.0f} ms)" if tool.elapsed_ms is not None else ""
+            status = " [失败]" if tool.error else ""
+            lines.append(f'开始调用工具「{_tool_label(tool.name)}」{ms}{status}')
+        return lines
+
+    def mark_done(self) -> None:
+        self.status = "done"
+        self.current_step = ""
+
+    def mark_failed(self, error: str) -> None:
+        self.status = "failed"
+        self.current_step = f"运行失败：{error}"
+
+    def render_html(self) -> str:
+        parts: list[str] = [_TRACE_CSS, '<div class="exec-trace"><div class="exec-timeline">']
+
+        parts.append('<div class="exec-item"><div class="exec-plan">')
+        parts.append(_escape(self.plan_text))
+        parts.append("</div></div>")
+
+        progress = self.render_progress_text()
+        if progress:
+            parts.append('<div class="exec-item"><div class="exec-reasoning">')
+            parts.append(_escape(progress))
+            parts.append("</div></div>")
+
+        for tool in self.tools:
+            if tool.name != "agentic_search":
+                continue
+            agentic_text = _agentic_search_display_text(tool)
+            if not agentic_text or "【Agentic Search 过程】" not in agentic_text:
+                continue
+            trace_block = _render_agentic_search_full_block(agentic_text)
+            if trace_block:
+                parts.append(f'<div class="exec-item">{trace_block}</div>')
+
+        for tool in self.tools:
+            label = _tool_label(tool.name)
+            ms = f'<span class="exec-ms">{tool.elapsed_ms:.0f} ms</span>' if tool.elapsed_ms else ""
+            open_attr = " open" if tool.status != "running" else ""
+            parts.append(f'<div class="exec-item"><details class="exec-tool"{open_attr}>')
+            parts.append(f"<summary>使用工具：{_escape(label)}{ms}</summary>")
+            parts.append('<div class="exec-tool-body">')
+
+            question = str(tool.arguments.get("question", "")).strip()
+            if question:
+                parts.append(f'<div class="exec-plan">查询：{_escape(question)}</div>')
+
+            if tool.status == "running" and not tool.result:
+                parts.append('<div class="exec-status">执行中...</div>')
+            elif tool.error:
+                parts.append(f'<div class="exec-error">{_escape(tool.error)}</div>')
+
+            agentic_text = _agentic_search_display_text(tool) if tool.name == "agentic_search" else tool.result
+
+            cards = _extract_evidence_cards(agentic_text or tool.result)
+            if cards:
+                parts.append('<div class="exec-cards">')
+                for title, subtitle in cards:
+                    parts.append(
+                        f'<div class="exec-card">'
+                        f'<div class="exec-card-title">{_escape(title)}</div>'
+                        f'<div class="exec-card-sub">{_escape(subtitle)}</div>'
+                        f"</div>"
+                    )
+                parts.append("</div>")
+
+            evidence_source = agentic_text or tool.result
+            if evidence_source and (tool.status == "done" or tool.status == "running"):
+                detail_text = evidence_source
+                if (
+                    tool.name == "agentic_search"
+                    and "===检索与查询证据===" in detail_text
+                ):
+                    detail_text = detail_text.split("===检索与查询证据===", 1)[1].strip()
+                    detail_text = "===检索与查询证据===\n" + detail_text
+                if detail_text.strip() and (
+                    tool.name != "agentic_search" or "===检索与查询证据===" in detail_text
+                ):
+                    preview = (
+                        detail_text if len(detail_text) <= 4000 else detail_text[:4000] + "\n...(已截断)"
+                    )
+                    parts.append(f'<pre class="exec-detail">{_escape(preview)}</pre>')
+
+            parts.append("</div></details></div>")
+
+        if self.status == "running" and not self.tools:
+            parts.append('<div class="exec-item"><div class="exec-status">正在分析...</div></div>')
+        elif self.status == "done" and not self.tools:
+            # 无工具明细时，在底部补充一行工具摘要（与上方 progress 呼应）
+            summary_tools = self.tools_used_names or []
+            if summary_tools:
+                labels = "、".join(_tool_label(n) for n in summary_tools)
+                parts.append(
+                    f'<div class="exec-item"><div class="exec-plan">'
+                    f"本轮调用工具：{_escape(labels)}</div></div>"
+                )
+
+        parts.append("</div></div>")
+        return "".join(parts)
 
 
-def _patch_web_ui_tool_timing() -> None:
-    """Patch WebUI：在 Start calling 行展示工具耗时"""
-    import qwen_agent.gui.utils as gui_utils
+class TraceCaptureHook:
+    """捕获完整工具返回，用于执行过程面板"""
 
-    if not getattr(gui_utils, "_tool_timing_patched", False):
-        gui_utils._orig_convert_fncall_to_text = gui_utils.convert_fncall_to_text
-        gui_utils.convert_fncall_to_text = _convert_fncall_to_text_with_tool_timing
-        gui_utils._tool_timing_patched = True
+    def __init__(self, builder: ExecutionTraceBuilder) -> None:
+        self.builder = builder
+        self._tool_started_at: dict[str, float] = {}
 
-    # web_ui 在 import 时会绑定 convert_fncall_to_text 引用，需同步更新
-    import sys
+    async def before_execute_tools(self, context: Any) -> None:
+        for call in context.tool_calls:
+            self._tool_started_at[call.id] = time.perf_counter()
+            self.builder.start_tool(call.id, call.name, call.arguments)
 
-    web_ui_mod = sys.modules.get("qwen_agent.gui.web_ui")
-    if web_ui_mod is not None:
-        web_ui_mod.convert_fncall_to_text = gui_utils.convert_fncall_to_text
+    async def after_iteration(self, context: Any) -> None:
+        for call, result in zip(context.tool_calls, context.tool_results):
+            t0 = self._tool_started_at.pop(call.id, None)
+            elapsed_ms = (time.perf_counter() - t0) * 1000 if t0 is not None else None
+            if call.name == "agentic_search" and result is not None:
+                item = self.builder._find_tool_item(call.id, call.name)
+                if item is not None:
+                    text = str(result)
+                    if text:
+                        item.agentic_trace = text
+            self.builder.finish_tool(call.id, call.name, result, elapsed_ms=elapsed_ms)
+
+    async def emit_reasoning(self, reasoning_content: str | None) -> None:
+        # 流式 reasoning 由 stream_agent_turn 统一写入，避免重复追加
+        return
 
 
-def create_assistant() -> Assistant:
-    """创建 qwen-agent Assistant"""
-    llm_cfg = build_llm_cfg()
-    system = build_system_prompt()
-    return TimedAssistant(
-        llm=llm_cfg,
-        name="美团运营AI助手",
-        description="鲸条甄选超市（大居店）运营报表与订单库 Agentic Search 问答",
-        system_message=system,
-        function_list=TOOL_NAMES,
+def _make_trace_hook(builder: ExecutionTraceBuilder) -> Any:
+    from nanobot.agent import AgentHook
+
+    class _Hook(AgentHook, TraceCaptureHook):
+        def __init__(self) -> None:
+            AgentHook.__init__(self)
+            TraceCaptureHook.__init__(self, builder)
+
+    return _Hook()
+
+
+def _empty_trace_html() -> str:
+    return (
+        _TRACE_CSS
+        + '<div class="exec-trace"><div class="exec-timeline">'
+        + '<div class="exec-item"><div class="exec-status">等待提问...</div></div>'
+        + "</div></div>"
     )
 
 
-def _print_response(response: list[dict[str, Any]]) -> None:
-    """打印 Agent 最后一轮回复"""
-    if not response:
-        return
-    last = response[-1]
-    content = last.get("content", "")
-    if content:
-        print(content)
+def _format_tool_log(lines: list[str]) -> str:
+    if not lines:
+        return "*暂无工具调用*"
+    return "\n".join(f"- {line}" for line in lines)
 
 
-def run_cli(bot: Assistant) -> None:
+def create_nanobot():
+    """创建 nanobot 实例并注册业务工具"""
+    from nanobot import Nanobot
+
+    validate_llm_credentials()
+    config_path, workspace = prepare_nanobot_runtime()
+    bot = Nanobot.from_config(config_path=config_path, workspace=workspace)
+    agent_tools.register_operations_tools(bot._loop.tools)
+    return bot
+
+
+async def stream_agent_turn(
+    bot: Any,
+    message: str,
+    session_key: str,
+    builder: ExecutionTraceBuilder | None = None,
+) -> AsyncIterator[tuple[str, str]]:
+    """流式执行一轮对话，yield (assistant_content, trace_html)"""
+    from nanobot import (
+        STREAM_EVENT_RUN_COMPLETED,
+        STREAM_EVENT_RUN_FAILED,
+        STREAM_EVENT_REASONING_DELTA,
+        STREAM_EVENT_TEXT_DELTA,
+        STREAM_EVENT_TOOL_COMPLETED,
+        STREAM_EVENT_TOOL_FAILED,
+        STREAM_EVENT_TOOL_STARTED,
+    )
+
+    builder = builder or ExecutionTraceBuilder(message)
+    trace_hook = _make_trace_hook(builder)
+    content_parts: list[str] = []
+    final_content = ""
+    tool_started_at: dict[str, float] = {}
+
+    async for event in bot.stream(message, session_key=session_key, hooks=[trace_hook]):
+        if event.type == STREAM_EVENT_TEXT_DELTA:
+            content_parts.append(event.delta)
+            if content_parts and builder.status == "running":
+                builder.set_current_step("正在生成最终回答...")
+        elif event.type == STREAM_EVENT_REASONING_DELTA:
+            if builder.status == "running" and not builder.tools:
+                builder.set_current_step("正在理解问题并规划检索方案...")
+        elif event.type == STREAM_EVENT_TOOL_STARTED:
+            name = event.name or "unknown"
+            tool_id = event.tool_call_id or name
+            tool_started_at[tool_id] = time.perf_counter()
+            builder.start_tool(tool_id, name, event.arguments or {})
+            builder.set_current_step(f"正在调用：{_tool_label(name)}...")
+        elif event.type == STREAM_EVENT_TOOL_COMPLETED:
+            name = event.name or "unknown"
+            tool_id = event.tool_call_id or name
+            t0 = tool_started_at.pop(tool_id, None)
+            elapsed_ms = (time.perf_counter() - t0) * 1000 if t0 is not None else None
+            if name == "agentic_search":
+                builder.mark_tool_completed(tool_id, name, elapsed_ms=elapsed_ms)
+            else:
+                metadata = event.metadata or {}
+                detail = str(metadata.get("detail") or "")
+                builder.finish_tool(tool_id, name, detail, elapsed_ms=elapsed_ms)
+            builder.set_current_step(f"已完成：{_tool_label(name)}，正在整理结果...")
+        elif event.type == STREAM_EVENT_TOOL_FAILED:
+            name = event.name or "unknown"
+            tool_id = event.tool_call_id or name
+            t0 = tool_started_at.pop(tool_id, None)
+            elapsed_ms = (time.perf_counter() - t0) * 1000 if t0 is not None else None
+            builder.finish_tool(
+                tool_id,
+                name,
+                "",
+                elapsed_ms=elapsed_ms,
+                error=event.error or "工具执行失败",
+            )
+            builder.set_current_step(f"调用失败：{_tool_label(name)}")
+        elif event.type == STREAM_EVENT_RUN_COMPLETED and event.result is not None:
+            final_content = event.result.content or "".join(content_parts)
+            builder.set_tools_used(event.result.tools_used or [])
+            builder.ingest_agentic_trace_from_messages(event.result.messages)
+            builder.finalize_running_tools()
+            builder.mark_done()
+        elif event.type == STREAM_EVENT_RUN_FAILED:
+            builder.finalize_running_tools()
+            builder.mark_failed(event.error or "nanobot 运行失败")
+            raise RuntimeError(event.error or "nanobot 运行失败")
+
+        yield "".join(content_parts), builder.render_html()
+
+    if not final_content:
+        final_content = "".join(content_parts)
+    builder.finalize_running_tools()
+    builder.mark_done()
+    yield final_content, builder.render_html()
+
+
+async def run_agent_stream(
+    bot: Any,
+    message: str,
+    session_key: str,
+    *,
+    print_text: bool = False,
+) -> tuple[str, list[str]]:
+    """流式执行一轮对话，返回最终回复与工具调用日志（CLI 用）"""
+    builder = ExecutionTraceBuilder(message)
+    final_content = ""
+    async for content, _trace_html in stream_agent_turn(
+        bot, message, session_key, builder=builder
+    ):
+        final_content = content
+        if print_text and content:
+            print(content, end="", flush=True)
+    if print_text:
+        print()
+    return final_content, builder.tool_log_lines()
+
+
+async def run_cli_async(bot: Any) -> None:
     """命令行多轮对话"""
     prompts = agent_tools.load_operations_agent_prompts()
     welcome = prompts.get("chat_welcome", "输入 exit 退出。").strip()
     print(welcome)
-    messages: list[dict[str, str]] = []
+    session_key = SESSION_KEY_CLI
+
     while True:
         try:
             query = input("\n> ").strip()
@@ -189,54 +791,126 @@ def run_cli(bot: Assistant) -> None:
             break
         if not query:
             continue
-        messages.append({"role": "user", "content": query})
         try:
-            response = []
-            for chunk in bot.run(messages=messages):
-                response = chunk
-            if response:
-                messages.extend(response)
             print("\n【回答】")
-            _print_response(response)
+            content, tool_lines = await run_agent_stream(
+                bot,
+                query,
+                session_key,
+                print_text=True,
+            )
+            if tool_lines:
+                print("\n【工具调用】")
+                print(_format_tool_log(tool_lines))
+            if not content.strip():
+                print("（无文本回复）")
         except Exception as exc:
             print(f"错误: {exc}")
 
 
-def build_web_chatbot_config() -> dict[str, Any]:
-    """WebUI 配置：推荐问题、输入框占位符"""
+def _load_prompt_suggestions() -> list[str]:
     prompts = agent_tools.load_operations_agent_prompts()
     suggestions = prompts.get("prompt_suggestions") or []
     if not isinstance(suggestions, list):
-        suggestions = []
-    suggestions = [str(s).strip() for s in suggestions if str(s).strip()]
-    return {
-        "input.placeholder": "输入运营或订单问题，或点击下方推荐问题…",
-        "prompt.suggestions": suggestions,
-    }
+        return []
+    return [str(s).strip() for s in suggestions if str(s).strip()]
 
 
-def run_web(bot: Assistant, host: str, port: int) -> None:
-    """浏览器 WebUI"""
-    _patch_web_ui_tool_timing()
-    from qwen_agent.gui import WebUI
+def run_gradio(bot: Any, host: str, port: int) -> None:
+    """Gradio Web 界面"""
+    import gradio as gr
 
-    _patch_web_ui_tool_timing()
+    session_key = SESSION_KEY_WEB
+    suggestions = _load_prompt_suggestions()
 
-    chatbot_config = build_web_chatbot_config()
-    print(f"WebUI 启动: http://{host}:{port}", flush=True)
-    WebUI(bot, chatbot_config=chatbot_config).run(server_name=host, server_port=port)
+    async def respond(message: str, history: list[dict[str, str]] | None):
+        if not message.strip():
+            yield history or [], _empty_trace_html()
+            return
+
+        history = list(history or [])
+        history.append({"role": "user", "content": message})
+        placeholder = {"role": "assistant", "content": "思考中..."}
+        yield history + [placeholder], ExecutionTraceBuilder(message).render_html()
+
+        builder = ExecutionTraceBuilder(message)
+        final_content = ""
+        async for content, trace_html in stream_agent_turn(
+            bot, message, session_key, builder=builder
+        ):
+            final_content = content or final_content
+            streaming_history = list(history)
+            streaming_history.append(
+                {"role": "assistant", "content": final_content or "思考中..."}
+            )
+            yield streaming_history, trace_html
+
+        history.append(
+            {"role": "assistant", "content": final_content or "（无文本回复）"}
+        )
+        yield history, builder.render_html()
+
+    with gr.Blocks(
+        title="美团运营 AI 助手",
+        css=".exec-trace { max-height: 520px; overflow-y: auto; } .exec-trace p { margin: 0; }",
+    ) as demo:
+        gr.Markdown("# 美团运营 AI 助手\n鲸条甄选超市（大居店）运营报表与订单库 Agentic Search 问答")
+        with gr.Row():
+            chatbot = gr.Chatbot(height=520, label="对话", type="messages")
+            with gr.Column():
+                gr.Markdown("### 执行过程")
+                trace_panel = gr.HTML(value=_empty_trace_html())
+        msg = gr.Textbox(
+            label="输入",
+            placeholder="输入运营或订单问题，或点击下方推荐问题…",
+            lines=2,
+        )
+        with gr.Row():
+            submit = gr.Button("发送", variant="primary")
+            clear = gr.Button("清空")
+        if suggestions:
+            gr.Examples(examples=[[s] for s in suggestions], inputs=msg, label="推荐对话")
+
+        submit.click(respond, inputs=[msg, chatbot], outputs=[chatbot, trace_panel]).then(
+            lambda: "", outputs=msg
+        )
+        msg.submit(respond, inputs=[msg, chatbot], outputs=[chatbot, trace_panel]).then(
+            lambda: "", outputs=msg
+        )
+        clear.click(lambda: ([], _empty_trace_html()), outputs=[chatbot, trace_panel])
+
+    print(f"Gradio 启动: http://{host}:{port}", flush=True)
+    demo.queue().launch(server_name=host, server_port=port, show_error=True)
+
+
+def run_cli(bot: Any) -> None:
+    asyncio.run(run_cli_async(bot))
+
+
+async def _shutdown_bot(bot: Any) -> None:
+    await bot.aclose()
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="美团运营 AI 助手（qwen-agent）")
+    parser = argparse.ArgumentParser(description="美团运营 AI 助手（nanobot + Gradio）")
     parser.add_argument(
         "--mode",
         choices=["cli", "web"],
         default="cli",
-        help="运行模式：cli 命令行 / web 浏览器界面",
+        help="运行模式：cli 命令行 / web Gradio 界面",
     )
-    parser.add_argument("--host", default="127.0.0.1", help="WebUI 监听地址")
-    parser.add_argument("--port", type=int, default=7860, help="WebUI 端口")
+    nb_cfg = get_nanobot_agent_config()
+    parser.add_argument(
+        "--host",
+        default=str(nb_cfg.get("gradio_host", "127.0.0.1")),
+        help="Gradio 监听地址",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(nb_cfg.get("gradio_port", 7860)),
+        help="Gradio 端口",
+    )
     parser.add_argument(
         "--no-rerank-warmup",
         action="store_true",
@@ -254,13 +928,16 @@ def main(argv: list[str] | None = None) -> None:
         include_rerank=not args.no_rerank_warmup,
         warmup_sql=not args.skip_sql_warmup,
     )
-    bot = create_assistant()
+    bot = create_nanobot()
     print("助手就绪。", flush=True)
 
-    if args.mode == "web":
-        run_web(bot, args.host, args.port)
-    else:
-        run_cli(bot)
+    try:
+        if args.mode == "web":
+            run_gradio(bot, args.host, args.port)
+        else:
+            run_cli(bot)
+    finally:
+        asyncio.run(_shutdown_bot(bot))
 
 
 if __name__ == "__main__":

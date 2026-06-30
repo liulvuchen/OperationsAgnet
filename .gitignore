@@ -29,3 +29,8 @@ Desktop.ini
 # 环境变量与密钥
 .env
 .env.*
+
+# nanobot 运行时生成
+agent/nanobot_config.json
+agent/nanobot_workspace/sessions/
+agent/nanobot_workspace/memory/

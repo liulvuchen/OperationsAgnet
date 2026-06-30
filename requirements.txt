@@ -9,5 +9,8 @@ pyyaml==6.0.3
 openai==2.37.0
 numpy==2.4.6
 pytest==7.2.1
-qwen-agent>=0.0.10
+nanobot-ai==0.2.2
+gradio==5.23.1
 json5>=0.9.25
+langgraph==0.4.8
+langchain-core==0.3.59
