@@ -3,18 +3,71 @@
 
 from __future__ import annotations
 
+import io
+import os
+import sys
+
+
+def _ensure_utf8_console() -> None:
+    """Windows 控制台使用 UTF-8，避免 nanobot / print 中文乱码"""
+    os.environ.setdefault("PYTHONUTF8", "1")
+    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel32.SetConsoleOutputCP(65001)
+            kernel32.SetConsoleCP(65001)
+        except Exception:
+            pass
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        if getattr(stream, "encoding", "").lower() == "utf-8":
+            continue
+        if hasattr(stream, "buffer"):
+            setattr(
+                sys,
+                name,
+                io.TextIOWrapper(
+                    stream.buffer,
+                    encoding="utf-8",
+                    errors="replace",
+                    line_buffering=True,
+                    write_through=True,
+                ),
+            )
+        elif hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def _configure_loguru_utf8() -> None:
+    """loguru 须在 nanobot 导入前配置，否则 Windows 默认 GBK 导致中文乱码"""
+    try:
+        from loguru import logger
+
+        logger.remove()
+        logger.add(
+            sys.stderr,
+            format="{time:YYYY-MM-DD HH:mm:ss.SSS} | {level:<8} | {name}:{function}:{line} - {message}",
+            level="DEBUG",
+            enqueue=False,
+        )
+    except Exception:
+        pass
+
+
+_ensure_utf8_console()
+_configure_loguru_utf8()
+
 import argparse
 import asyncio
 import html
 import re
-import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator
-
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 AGENT_DIR = Path(__file__).resolve().parent
@@ -662,6 +715,8 @@ def _format_tool_log(lines: list[str]) -> str:
 def create_nanobot():
     """创建 nanobot 实例并注册业务工具"""
     from nanobot import Nanobot
+
+    _configure_loguru_utf8()
 
     validate_llm_credentials()
     config_path, workspace = prepare_nanobot_runtime()

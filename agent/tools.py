@@ -3,9 +3,34 @@
 
 from __future__ import annotations
 
+import io
+import os
+import sys
+
+if sys.platform == "win32":
+    os.environ.setdefault("PYTHONUTF8", "1")
+    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+    for _name in ("stdout", "stderr"):
+        _stream = getattr(sys, _name)
+        if getattr(_stream, "encoding", "").lower() == "utf-8":
+            continue
+        if hasattr(_stream, "buffer"):
+            setattr(
+                sys,
+                _name,
+                io.TextIOWrapper(
+                    _stream.buffer,
+                    encoding="utf-8",
+                    errors="replace",
+                    line_buffering=True,
+                    write_through=True,
+                ),
+            )
+        elif hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+
 import asyncio
 import importlib.util
-import sys
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
