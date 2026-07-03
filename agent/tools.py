@@ -31,6 +31,8 @@ if sys.platform == "win32":
 
 import asyncio
 import importlib.util
+import time
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -49,9 +51,13 @@ _QUESTION_SCHEMA = {
         "question": {
             "type": "string",
             "description": "用户的自然语言问题",
-        }
+        },
+        "query": {
+            "type": "string",
+            "description": "用户问题（与 question 同义，任选其一传入）",
+        },
     },
-    "required": ["question"],
+    "required": [],
 }
 
 
@@ -98,6 +104,206 @@ def load_operations_agent_prompts() -> dict[str, Any]:
     return data.get("operations_agent", {})
 
 
+def _dingtalk_busy_eta_config() -> dict[str, int]:
+    """读取钉钉忙时 ETA 配置（秒）"""
+    raw = load_operations_agent_prompts().get("dingtalk_busy_eta_seconds") or {}
+    if not isinstance(raw, dict):
+        return {"default": 60, "agentic_search": 90, "search_native_rag": 45, "query_operations_db": 50, "simple": 30}
+    out: dict[str, int] = {}
+    for key, value in raw.items():
+        try:
+            out[str(key)] = max(5, int(value))
+        except (TypeError, ValueError):
+            continue
+    return out or {"default": 60, "agentic_search": 90, "search_native_rag": 45, "query_operations_db": 50, "simple": 30}
+
+
+def estimate_dingtalk_query_seconds(question: str) -> int:
+    """根据问题内容估算当前问题总查询耗时（秒）"""
+    cfg = _dingtalk_busy_eta_config()
+    q = question.strip()
+    if not q:
+        return cfg.get("default", 60)
+    sql_hints = ("订单", "退款", "售后", "统计", "销售额", "销量", "数量", "订单号", "SKU")
+    rag_hints = ("曝光", "流量", "动销", "类目", "报表", "趋势", "转化", "入店")
+    if any(h in q for h in sql_hints):
+        return cfg.get("agentic_search", cfg.get("default", 60))
+    if any(h in q for h in rag_hints):
+        return cfg.get("search_native_rag", cfg.get("default", 60))
+    if len(q) <= 12:
+        return cfg.get("simple", cfg.get("default", 60))
+    return cfg.get("default", 60)
+
+
+def _refine_dingtalk_eta_from_checkpoint(estimated_total_sec: int, checkpoint: dict[str, Any] | None) -> int:
+    """结合会话 checkpoint 中待执行工具，细化总耗时估算"""
+    if not checkpoint:
+        return estimated_total_sec
+    cfg = _dingtalk_busy_eta_config()
+    pending = checkpoint.get("pending_tool_calls") or []
+    if pending:
+        fn = pending[0].get("function") or {}
+        tool_name = str(fn.get("name") or "").strip()
+        if tool_name and tool_name in cfg:
+            return cfg[tool_name]
+    assistant_msg = checkpoint.get("assistant_message") or {}
+    for call in assistant_msg.get("tool_calls") or []:
+        fn = call.get("function") or {}
+        tool_name = str(fn.get("name") or "").strip()
+        if tool_name and tool_name in cfg:
+            return cfg[tool_name]
+    return estimated_total_sec
+
+
+@dataclass
+class _DingTalkActiveTurn:
+    started_at: float
+    question: str
+    estimated_total_sec: int
+
+
+_dingtalk_active_turns: dict[str, _DingTalkActiveTurn] = {}
+
+
+def start_dingtalk_turn(session_key: str, question: str) -> None:
+    """记录钉钉会话当前进行中的问题，用于忙时回复动态 ETA"""
+    _dingtalk_active_turns[session_key] = _DingTalkActiveTurn(
+        started_at=time.monotonic(),
+        question=question,
+        estimated_total_sec=estimate_dingtalk_query_seconds(question),
+    )
+
+
+def clear_dingtalk_turn(session_key: str) -> None:
+    """当前问题处理结束后清理 ETA 跟踪"""
+    _dingtalk_active_turns.pop(session_key, None)
+
+
+def dingtalk_busy_remaining_seconds(session_key: str, agent: Any | None = None) -> int:
+    """计算当前进行中问题的预计剩余秒数"""
+    cfg = _dingtalk_busy_eta_config()
+    turn = _dingtalk_active_turns.get(session_key)
+    if turn is None:
+        return cfg.get("default", 60)
+
+    estimated = turn.estimated_total_sec
+    if agent is not None:
+        try:
+            session = agent.sessions.get_or_create(session_key)
+            checkpoint = (session.metadata or {}).get("runtime_checkpoint")
+            if isinstance(checkpoint, dict):
+                estimated = _refine_dingtalk_eta_from_checkpoint(estimated, checkpoint)
+        except Exception:
+            pass
+
+    elapsed = time.monotonic() - turn.started_at
+    remaining = int(estimated - elapsed)
+    remaining = max(5, ((remaining + 4) // 5) * 5)
+    return remaining
+
+
+def load_dingtalk_busy_reply(eta_seconds: int | None = None) -> str:
+    """钉钉会话忙时提示语（单聊/群聊共用）；eta_seconds 为当前问题预计剩余秒数"""
+    if eta_seconds is None:
+        eta_seconds = _dingtalk_busy_eta_config().get("default", 60)
+    eta_seconds = max(5, int(eta_seconds))
+    default = (
+        "别着急，我已经在为你抓紧查询啦！😊 目前进度很稳，预计{eta_seconds}秒左右就能出结果~"
+        "这段时间麻烦稍等片刻，等我把答案梳理清楚反馈给你，咱们再无缝衔接下一个问题，"
+        "我一直在线陪着你~ 💪"
+    )
+    template = str(load_operations_agent_prompts().get("dingtalk_busy_reply", "")).strip() or default
+    return template.format(eta_seconds=eta_seconds)
+
+
+def is_dingtalk_group_user_isolation() -> bool:
+    """钉钉群聊是否按成员隔离会话（每人独立上下文与忙时锁）"""
+    try:
+        from nanobot_config import get_nanobot_agent_config
+
+        dingtalk_cfg = get_nanobot_agent_config().get("dingtalk") or {}
+        return bool(dingtalk_cfg.get("group_user_isolation"))
+    except Exception:
+        return False
+
+
+def is_dingtalk_group_chat(chat_id: str) -> bool:
+    """是否为钉钉群聊会话"""
+    return str(chat_id).startswith("group:")
+
+
+def dingtalk_busy_scope_key(channel: str, chat_id: str, sender_id: str) -> str:
+    """钉钉忙时锁作用域：群聊按人隔离时为 group+sender，否则整群共享"""
+    cid = str(chat_id)
+    if channel == "dingtalk" and is_dingtalk_group_chat(cid) and is_dingtalk_group_user_isolation():
+        return f"{channel}:{cid}:{sender_id}"
+    return f"{channel}:{cid}"
+
+
+def should_apply_dingtalk_quote_reply(metadata: dict[str, Any] | None) -> bool:
+    """是否对出站消息套用群聊引用回复格式（流式片段等跳过）"""
+    meta = metadata or {}
+    if meta.get("_dingtalk_quote_applied"):
+        return False
+    if meta.get("_stream_delta") or meta.get("_stream_end") or meta.get("_progress"):
+        return False
+    if meta.get("_dingtalk_skip_quote"):
+        return False
+    return True
+
+
+def format_dingtalk_group_quote_reply(sender_name: str, question: str, body: str) -> str:
+    """钉钉群聊引用回复：上方为提问人+原问题，下方为机器人正文"""
+    prompts = load_operations_agent_prompts()
+    sender = sender_name.strip() or "用户"
+    q = question.strip()
+    if not q:
+        return body.strip()
+    header_tpl = str(prompts.get("dingtalk_group_quote_header") or "{sender_name}({sender_name}):").strip()
+    quote_tpl = str(prompts.get("dingtalk_group_quote_line") or "> {question}").strip()
+    header = header_tpl.format(sender_name=sender, question=q)
+    quote = quote_tpl.format(sender_name=sender, question=q)
+    return f"{header}\n{quote}\n\n{body.strip()}"
+
+
+def wrap_dingtalk_outbound_content(
+    body: str,
+    *,
+    chat_id: str,
+    sender_name: str = "",
+    question: str = "",
+    metadata: dict[str, Any] | None = None,
+) -> str:
+    """群聊出站消息统一套用引用回复；单聊保持原样"""
+    if not is_dingtalk_group_chat(chat_id):
+        return body
+    if not should_apply_dingtalk_quote_reply(metadata):
+        return body
+    meta = metadata or {}
+    sender = sender_name.strip() or str(meta.get("sender_name") or "").strip()
+    q = question.strip() or str(meta.get("dingtalk_quote_question") or "").strip()
+    if not sender or not q:
+        return body
+    return format_dingtalk_group_quote_reply(sender, q, body)
+
+
+def build_dingtalk_busy_reply_content(
+    eta_seconds: int,
+    *,
+    chat_id: str,
+    sender_name: str = "",
+    question: str = "",
+) -> str:
+    """生成钉钉忙时回复（群聊自动引用提问人与新问题）"""
+    body = load_dingtalk_busy_reply(eta_seconds)
+    return wrap_dingtalk_outbound_content(
+        body,
+        chat_id=chat_id,
+        sender_name=sender_name,
+        question=question,
+    )
+
+
 def get_tool_description(tool_key: str, fallback: str) -> str:
     """从 prompt.yaml 读取工具描述"""
     prompts = load_operations_agent_prompts()
@@ -106,9 +312,9 @@ def get_tool_description(tool_key: str, fallback: str) -> str:
 
 
 def _normalize_question(kwargs: dict[str, Any]) -> str:
-    question = str(kwargs.get("question", "")).strip()
+    question = str(kwargs.get("question") or kwargs.get("query") or "").strip()
     if not question:
-        raise ValueError("错误：问题不能为空")
+        raise ValueError("错误：问题不能为空（参数 question 或 query）")
     return question
 
 

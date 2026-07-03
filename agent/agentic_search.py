@@ -124,6 +124,14 @@ class Entities:
 
 
 @dataclass
+class AnswerHints:
+    """结构化改写中的回答证据提示"""
+
+    must_have_evidence: list[str] = field(default_factory=list)
+    risk_notes: list[str] = field(default_factory=list)
+
+
+@dataclass
 class StructuredRewrite:
     """方案二：LLM 结构化双轨改写结果"""
 
@@ -133,6 +141,8 @@ class StructuredRewrite:
     keywords: list[str] = field(default_factory=list)
     time_range: TimeRange | None = None
     entities: Entities | None = None
+    cot_summary: str = ""
+    answer_hints: AnswerHints | None = None
     partial: bool = False
     fallback: bool = False
 
@@ -406,6 +416,22 @@ def _parse_time_range(raw: Any) -> TimeRange | None:
     return TimeRange(start=start, end=end)
 
 
+def _parse_string_list(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return [str(item).strip() for item in raw if str(item).strip()]
+
+
+def _parse_answer_hints(raw: Any) -> AnswerHints | None:
+    if not isinstance(raw, dict):
+        return None
+    must_have = _parse_string_list(raw.get("must_have_evidence"))
+    risks = _parse_string_list(raw.get("risk_notes"))
+    if not must_have and not risks:
+        return None
+    return AnswerHints(must_have_evidence=must_have, risk_notes=risks)
+
+
 def parse_structured_rewrite(text: str, raw_question: str) -> StructuredRewrite | FallbackRewrite:
     """解析 LLM 结构化改写 JSON；失败时 fallback 为单行改写"""
     cleaned = _strip_json_fence(text)
@@ -448,6 +474,8 @@ def parse_structured_rewrite(text: str, raw_question: str) -> StructuredRewrite 
         keywords=keywords,
         time_range=_parse_time_range(data.get("time_range")),
         entities=_parse_entities(data.get("entities")),
+        cot_summary=str(data.get("cot_summary", "") or "").strip(),
+        answer_hints=_parse_answer_hints(data.get("answer_hints")),
         partial=partial,
         fallback=False,
     )
@@ -507,6 +535,8 @@ def normalize_structured_rewrite(
         keywords=list(rewrite.keywords),
         time_range=rewrite.time_range,
         entities=rewrite.entities,
+        cot_summary=rewrite.cot_summary,
+        answer_hints=rewrite.answer_hints,
         partial=rewrite.partial,
         fallback=False,
     )
@@ -1078,6 +1108,14 @@ def _format_structured_rewrite_block(trace: SearchTrace) -> list[str]:
             parts.append(f"barcode={ent.barcode}")
         if parts:
             lines.append(f"  entities: {', '.join(parts)}")
+    if rw.cot_summary:
+        lines.append(f"  cot_summary: {rw.cot_summary}")
+    if rw.answer_hints:
+        hints = rw.answer_hints
+        if hints.must_have_evidence:
+            lines.append(f"  must_have_evidence: {hints.must_have_evidence}")
+        if hints.risk_notes:
+            lines.append(f"  risk_notes: {hints.risk_notes}")
     if rw.partial:
         lines.append("  partial: true")
     return lines

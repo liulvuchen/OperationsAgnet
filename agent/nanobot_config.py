@@ -28,23 +28,38 @@ def get_nanobot_agent_config() -> dict[str, Any]:
     return load_project_config().get("nanobot_agent", {})
 
 
+def apply_nanobot_runtime_env(nb_cfg: dict[str, Any] | None = None) -> None:
+    """将 config.toml 中的 nanobot 运行时项写入进程环境变量（须在 AgentLoop 创建前调用）"""
+    cfg = nb_cfg if nb_cfg is not None else get_nanobot_agent_config()
+    if "max_concurrent_requests" in cfg:
+        os.environ["NANOBOT_MAX_CONCURRENT_REQUESTS"] = str(int(cfg["max_concurrent_requests"]))
+
+
 def build_system_prompt() -> str:
     """组装 operations_agent 系统提示词，写入 workspace/SOUL.md"""
     with PROMPT_YAML_PATH.open(encoding="utf-8") as f:
         prompts = yaml.safe_load(f) or {}
     ops = prompts.get("operations_agent", {})
     today = datetime.now().date()
-    date_rules = ops.get("date_time_rules", "")
-    if date_rules and "{" in date_rules:
-        date_rules = date_rules.format(
-            current_date=today.isoformat(),
-            current_year=today.year,
-        )
+    fmt_kwargs = {
+        "current_date": today.isoformat(),
+        "current_year": today.year,
+    }
+
+    def _format_block(text: str) -> str:
+        block = str(text or "").strip()
+        if not block:
+            return block
+        for key, value in fmt_kwargs.items():
+            block = block.replace(f"{{{key}}}", str(value))
+        return block
+
     parts = [
-        ops.get("system_prompt", "").strip(),
-        ops.get("anti_hallucination_rules", "").strip(),
-        date_rules.strip(),
-        ops.get("response_guidelines", "").strip(),
+        _format_block(ops.get("system_prompt", "")),
+        _format_block(ops.get("anti_hallucination_rules", "")),
+        _format_block(ops.get("date_time_rules", "")),
+        _format_block(ops.get("response_guidelines", "")),
+        _format_block(ops.get("cot_protocol", "")),
     ]
     return "\n\n".join(p for p in parts if p)
 
@@ -55,6 +70,41 @@ def _resolve_workspace_path(cfg: dict[str, Any]) -> Path:
     if not path.is_absolute():
         path = PROJECT_ROOT / path
     return path.resolve()
+
+
+def build_channels_config(nb_cfg: dict[str, Any]) -> dict[str, Any] | None:
+    """从 config.toml [nanobot_agent.channels] / [nanobot_agent.dingtalk] 生成 nanobot channels 段"""
+    channels_cfg = nb_cfg.get("channels") or {}
+    dingtalk_cfg = nb_cfg.get("dingtalk") or {}
+    if not channels_cfg and not dingtalk_cfg:
+        return None
+
+    result: dict[str, Any] = {}
+    if "send_tool_hints" in channels_cfg:
+        result["sendToolHints"] = bool(channels_cfg["send_tool_hints"])
+    if "send_max_retries" in channels_cfg:
+        result["sendMaxRetries"] = int(channels_cfg["send_max_retries"])
+
+    if dingtalk_cfg:
+        client_id = os.getenv("DINGTALK_CLIENT_ID") or str(dingtalk_cfg.get("client_id", ""))
+        client_secret = os.getenv("DINGTALK_CLIENT_SECRET") or str(
+            dingtalk_cfg.get("client_secret", "")
+        )
+        allow_from = dingtalk_cfg.get("allow_from") or []
+        if isinstance(allow_from, str):
+            allow_from = [allow_from]
+
+        dt: dict[str, Any] = {
+            "enabled": bool(dingtalk_cfg.get("enabled", False)),
+            "clientId": client_id,
+            "clientSecret": client_secret,
+            "allowFrom": list(allow_from),
+        }
+        if dingtalk_cfg.get("group_user_isolation"):
+            dt["groupUserIsolation"] = True
+        result["dingtalk"] = dt
+
+    return result or None
 
 
 def write_workspace_files(workspace: Path) -> None:
@@ -75,7 +125,7 @@ def build_nanobot_config_dict() -> dict[str, Any]:
     model = rag_cfg.get("llm_model", "qwen3.6-plus")
     workspace = _resolve_workspace_path(nb_cfg)
 
-    return {
+    config: dict[str, Any] = {
         "providers": {
             "custom": {
                 "apiKey": api_key,
@@ -104,6 +154,10 @@ def build_nanobot_config_dict() -> dict[str, Any]:
             "restrictToWorkspace": bool(nb_cfg.get("restrict_to_workspace", True)),
         },
     }
+    channels = build_channels_config(nb_cfg)
+    if channels:
+        config["channels"] = channels
+    return config
 
 
 def write_nanobot_config() -> Path:
@@ -119,6 +173,7 @@ def write_nanobot_config() -> Path:
 def prepare_nanobot_runtime() -> tuple[Path, Path]:
     """生成 config 与 workspace 文件，返回 (config_path, workspace_path)"""
     nb_cfg = get_nanobot_agent_config()
+    apply_nanobot_runtime_env(nb_cfg)
     workspace = _resolve_workspace_path(nb_cfg)
     write_workspace_files(workspace)
     config_path = write_nanobot_config()

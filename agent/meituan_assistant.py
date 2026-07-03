@@ -942,6 +942,267 @@ def run_cli(bot: Any) -> None:
     asyncio.run(run_cli_async(bot))
 
 
+class _DingTalkSingleChatGate:
+    """钉钉忙时锁：单聊按 chat；群聊 group_user_isolation=true 时按成员，否则整群共享"""
+
+    def __init__(self) -> None:
+        self._busy_scope_keys: set[str] = set()
+        self._mutex = asyncio.Lock()
+
+    async def try_acquire(self, scope_key: str) -> bool:
+        async with self._mutex:
+            if scope_key in self._busy_scope_keys:
+                return False
+            self._busy_scope_keys.add(scope_key)
+            return True
+
+    async def release(self, scope_key: str) -> None:
+        async with self._mutex:
+            self._busy_scope_keys.discard(scope_key)
+
+
+_dingtalk_single_chat_gate = _DingTalkSingleChatGate()
+
+
+async def _dingtalk_busy_reply_if_active(agent: Any, msg: Any, effective_key: str, raw: str) -> bool:
+    """钉钉会话已有进行中的回合时，立即回复忙时提示（不进入 nanobot pending 队列）。"""
+    from nanobot.bus.events import OutboundMessage
+
+    if msg.channel != "dingtalk":
+        return False
+    if effective_key not in agent._pending_queues:
+        return False
+    if agent.commands.is_dispatchable_command(raw):
+        return False
+    meta = dict(msg.metadata or {})
+    eta = agent_tools.dingtalk_busy_remaining_seconds(effective_key, agent=agent)
+    await agent.bus.publish_outbound(
+        OutboundMessage(
+            channel=msg.channel,
+            chat_id=msg.chat_id,
+            content=agent_tools.build_dingtalk_busy_reply_content(
+                eta,
+                chat_id=msg.chat_id,
+                sender_name=str(meta.get("sender_name") or ""),
+                question=str(msg.content or ""),
+            ),
+            metadata={**meta, "_dingtalk_quote_applied": True},
+        )
+    )
+    return True
+
+
+def _patch_dingtalk_channel_group_quote_reply() -> Any:
+    """钉钉群聊出站消息套用引用回复格式（正常回答与忙时提示）"""
+    from dataclasses import replace
+
+    from nanobot.bus.events import OutboundMessage
+    from nanobot.channels.dingtalk import DingTalkChannel
+
+    original_send = DingTalkChannel.send
+
+    async def _send_with_group_quote(self: Any, msg: OutboundMessage) -> None:
+        meta = dict(msg.metadata or {})
+        wrapped = agent_tools.wrap_dingtalk_outbound_content(
+            msg.content,
+            chat_id=msg.chat_id,
+            metadata=meta,
+        )
+        if wrapped != msg.content:
+            msg = replace(msg, content=wrapped, metadata={**meta, "_dingtalk_quote_applied": True})
+        await original_send(self, msg)
+
+    DingTalkChannel.send = _send_with_group_quote  # type: ignore[method-assign]
+    return original_send
+
+
+def _patch_agent_loop_for_dingtalk_single_turn() -> tuple[Any, Any]:
+    """拦截钉钉入站消息：上一问未答完时不再排队，立即回复忙时提示"""
+    import dataclasses
+
+    from loguru import logger
+    from nanobot.agent import context as agent_context
+    from nanobot.agent.loop import AgentLoop
+    from nanobot.bus.events import OutboundMessage
+
+    original_dispatch = AgentLoop._dispatch
+    original_run = AgentLoop.run
+
+    async def _dispatch_with_dingtalk_busy_guard(self: Any, msg: Any) -> None:
+        if msg.channel != "dingtalk":
+            return await original_dispatch(self, msg)
+
+        session_key = self._effective_session_key(msg)
+        scope_key = agent_tools.dingtalk_busy_scope_key(msg.channel, msg.chat_id, msg.sender_id)
+        acquired = await _dingtalk_single_chat_gate.try_acquire(scope_key)
+        if not acquired:
+            meta = dict(msg.metadata or {})
+            eta = agent_tools.dingtalk_busy_remaining_seconds(session_key, agent=self)
+            await self.bus.publish_outbound(
+                OutboundMessage(
+                    channel=msg.channel,
+                    chat_id=msg.chat_id,
+                    content=agent_tools.build_dingtalk_busy_reply_content(
+                        eta,
+                        chat_id=msg.chat_id,
+                        sender_name=str(meta.get("sender_name") or ""),
+                        question=str(msg.content or ""),
+                    ),
+                    metadata={**meta, "_dingtalk_quote_applied": True},
+                )
+            )
+            return
+
+        meta = dict(msg.metadata or {})
+        meta["dingtalk_quote_question"] = str(msg.content or "").strip()
+        msg = dataclasses.replace(msg, metadata=meta)
+        agent_tools.start_dingtalk_turn(session_key, msg.content)
+        try:
+            return await original_dispatch(self, msg)
+        finally:
+            agent_tools.clear_dingtalk_turn(session_key)
+            await _dingtalk_single_chat_gate.release(scope_key)
+
+    async def _run_with_dingtalk_busy_guard(self: Any) -> None:
+        """在 nanobot AgentLoop.run 基础上，钉钉会话忙时跳过 pending 队列注入。"""
+        self._running = True
+        try:
+            await self._connect_mcp()
+            logger.info("Agent loop started")
+
+            while self._running:
+                try:
+                    msg = await asyncio.wait_for(self.bus.consume_inbound(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    self.auto_compact.check_expired(
+                        self._schedule_background,
+                        active_session_keys=self._pending_queues.keys(),
+                    )
+                    continue
+                except asyncio.CancelledError:
+                    if not self._running or asyncio.current_task().cancelling():
+                        raise
+                    continue
+                except Exception as e:
+                    logger.warning("Error consuming inbound message: {}, continuing...", e)
+                    continue
+
+                raw = msg.content.strip()
+                effective_key = self._effective_session_key(msg)
+                if await agent_context.handle_runtime_control(self, msg, self.tools):
+                    continue
+                if self.commands.is_priority(raw):
+                    await self._dispatch_command_inline(
+                        msg,
+                        effective_key,
+                        raw,
+                        self.commands.dispatch_priority,
+                    )
+                    continue
+                if self._cron_turns.defer_if_active(
+                    msg,
+                    session_key=effective_key,
+                    active_session_keys=self._pending_queues.keys(),
+                ):
+                    logger.info(
+                        "Deferred cron turn for active session {}",
+                        effective_key,
+                    )
+                    continue
+                if await _dingtalk_busy_reply_if_active(self, msg, effective_key, raw):
+                    continue
+                if effective_key in self._pending_queues:
+                    if self.commands.is_dispatchable_command(raw):
+                        await self._dispatch_command_inline(
+                            msg,
+                            effective_key,
+                            raw,
+                            self.commands.dispatch,
+                        )
+                        continue
+                    pending_msg = msg
+                    if effective_key != msg.session_key:
+                        pending_msg = dataclasses.replace(
+                            msg,
+                            session_key_override=effective_key,
+                        )
+                    try:
+                        self._pending_queues[effective_key].put_nowait(pending_msg)
+                    except asyncio.QueueFull:
+                        logger.warning(
+                            "Pending queue full for session {}, falling back to queued task",
+                            effective_key,
+                        )
+                    else:
+                        logger.info(
+                            "Routed follow-up message to pending queue for session {}",
+                            effective_key,
+                        )
+                        continue
+                task = asyncio.create_task(self._dispatch(msg))
+                self._active_tasks.setdefault(effective_key, []).append(task)
+                task.add_done_callback(
+                    lambda t, k=effective_key: self._active_tasks.get(k, [])
+                    and self._active_tasks[k].remove(t)
+                    if t in self._active_tasks.get(k, [])
+                    else None
+                )
+        finally:
+            await self.close_mcp()
+
+    AgentLoop._dispatch = _dispatch_with_dingtalk_busy_guard  # type: ignore[method-assign]
+    AgentLoop.run = _run_with_dingtalk_busy_guard  # type: ignore[method-assign]
+    return original_dispatch, original_run
+
+
+def run_gateway(
+    port: int | None = None,
+    *,
+    no_rerank_warmup: bool = False,
+    skip_sql_warmup: bool = False,
+) -> None:
+    """启动 nanobot gateway（钉钉等 IM 通道），注册运营业务工具并预热后端"""
+    from nanobot.agent.loop import AgentLoop
+    from nanobot.cli.commands import _run_gateway
+    from nanobot.config.loader import load_config
+
+    validate_llm_credentials()
+    config_path, _workspace = prepare_nanobot_runtime()
+
+    print("正在预热知识库与订单库后端（首次启动较慢）...", flush=True)
+    agent_tools.warmup_backends(
+        include_rerank=not no_rerank_warmup,
+        warmup_sql=not skip_sql_warmup,
+    )
+
+    original_from_config = AgentLoop.from_config.__func__
+
+    @classmethod
+    def _from_config_with_operations_tools(cls, config: Any, bus: Any, **extra: Any) -> Any:
+        agent = original_from_config(cls, config, bus, **extra)
+        names = agent_tools.register_operations_tools(agent.tools)
+        print(f"已注册运营工具: {', '.join(names)}", flush=True)
+        return agent
+
+    AgentLoop.from_config = _from_config_with_operations_tools  # type: ignore[method-assign]
+    original_dispatch, original_run = _patch_agent_loop_for_dingtalk_single_turn()
+    original_dingtalk_send = _patch_dingtalk_channel_group_quote_reply()
+    try:
+        from nanobot.config.loader import resolve_config_env_vars, set_config_path
+
+        set_config_path(config_path)
+        config = resolve_config_env_vars(load_config(config_path))
+        print("Gateway 启动中（钉钉等通道）...", flush=True)
+        _run_gateway(config, port=port)
+    finally:
+        from nanobot.channels.dingtalk import DingTalkChannel
+
+        DingTalkChannel.send = original_dingtalk_send  # type: ignore[method-assign]
+        AgentLoop._dispatch = original_dispatch  # type: ignore[method-assign]
+        AgentLoop.run = original_run  # type: ignore[method-assign]
+        AgentLoop.from_config = classmethod(original_from_config)  # type: ignore[method-assign]
+
+
 async def _shutdown_bot(bot: Any) -> None:
     await bot.aclose()
 
@@ -950,9 +1211,9 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="美团运营 AI 助手（nanobot + Gradio）")
     parser.add_argument(
         "--mode",
-        choices=["cli", "web"],
+        choices=["cli", "web", "gateway"],
         default="cli",
-        help="运行模式：cli 命令行 / web Gradio 界面",
+        help="运行模式：cli 命令行 / web Gradio / gateway 钉钉等 IM 通道",
     )
     nb_cfg = get_nanobot_agent_config()
     parser.add_argument(
@@ -964,7 +1225,13 @@ def main(argv: list[str] | None = None) -> None:
         "--port",
         type=int,
         default=int(nb_cfg.get("gradio_port", 7860)),
-        help="Gradio 端口",
+        help="Gradio 端口（--mode web 时生效）",
+    )
+    parser.add_argument(
+        "--gateway-port",
+        type=int,
+        default=int(nb_cfg.get("gateway_port", 18790)),
+        help="nanobot gateway 端口（--mode gateway 时生效）",
     )
     parser.add_argument(
         "--no-rerank-warmup",
@@ -977,6 +1244,14 @@ def main(argv: list[str] | None = None) -> None:
         help="启动时不预热订单库（首次 SQL 查询时再连接）",
     )
     args = parser.parse_args(argv)
+
+    if args.mode == "gateway":
+        run_gateway(
+            args.gateway_port,
+            no_rerank_warmup=args.no_rerank_warmup,
+            skip_sql_warmup=args.skip_sql_warmup,
+        )
+        return
 
     print("正在预热知识库与订单库后端（首次启动较慢）...", flush=True)
     agent_tools.warmup_backends(

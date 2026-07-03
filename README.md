@@ -6,8 +6,9 @@
 
 - **知识库 RAG**：对 `美团/` 目录下的 CSV / XLSX / MD 报表进行向量检索与问答
 - **订单库 SQL**：对 MySQL `operationsdb` 进行自然语言转 SQL 查询
-- **Agentic Search**：自动规划、多轮检索、RAG + SQL 跨源编排
-- **统一助手**：基于 nanobot 的 CLI / Gradio 入口，整合上述能力
+- **Agentic Search**：LangGraph 编排、结构化双轨改写、多轮检索、RAG + SQL 跨源融合
+- **统一助手**：基于 nanobot 的 CLI / Gradio / 钉钉 Gateway，整合上述能力
+- **COT 推理协议**：主 Agent 8 步内部思考 + agentic_search 结构化改写 C1～C6（规格见 `spec/cot_protocol.md`）
 
 默认业务门店：鲸条甄选超市（大居店）（店铺 ID：29800447，城市：上海）
 
@@ -15,18 +16,24 @@
 
 ## 环境要求
 
-| 项目 | 说明 |
-|------|------|
-| 操作系统 | Windows / Linux（开发环境为 Windows） |
-| Python | 3.11 及以上（nanobot-ai 要求 3.11+；代码使用 3.10+ 类型注解） |
-| MySQL | 5.7+ / 8.0，本地或远程均可，需创建 `operationsdb` 数据库 |
-| 本地模型 | `bge-m3`（Embedding）、`bge-reranker-base`（Rerank），路径在 `config.toml` 中配置 |
-| LLM 接口 | AGICTO OpenAI 兼容接口（模型默认 `qwen3.6-plus`） |
+
+| 项目     | 说明                                                                                      |
+| ------ | --------------------------------------------------------------------------------------- |
+| 操作系统   | Windows / Linux（开发环境为 Windows）                                                          |
+| Python | 3.11 及以上（nanobot-ai 要求 3.11+；代码使用 3.10+ 类型注解）                                           |
+| MySQL  | 5.7+ / 8.0，本地或远程均可，需创建 `operationsdb` 数据库                                               |
+| 本地模型   | `bge-m3`（Embedding）、`bge-reranker-base`（Rerank），路径在 `config.toml` 中配置                   |
+| LLM 接口 | AGICTO OpenAI 兼容接口（模型默认 `qwen3.6-plus`）                                                 |
 | 可选 GPU | Faiss GPU 加速（`config.toml` 中 `use_faiss_gpu = true`）；无 GPU 时可改为 `false` 并使用 `faiss-cpu` |
+
 
 ---
 
+
+
 ## 快速开始
+
+
 
 ### 1. 克隆与安装依赖
 
@@ -39,6 +46,8 @@ pip install pymysql vanna -i https://pypi.tuna.tsinghua.edu.cn/simple
 ```
 
 > `requirements.txt` 中未列出 `pymysql`、`vanna`，但 `data/sql/sql_vanna.py` 与 `data/import_order_data_to_mysql.py` 依赖它们，需单独安装。
+
+
 
 ### 2. 配置环境变量
 
@@ -70,9 +79,10 @@ $env:MYSQL_DATABASE = "operationsdb"
 - `[rag_qa]`：`embedding_model`、`rerank_model` 改为本机模型路径
 - `[vanna_sql]`：`db_user`、`db_password`、`db_host`、`db_name` 与 MySQL 一致
 - `[rag_qa]`：`scan_root`、`build_stages` 确认与本地 `美团/` 数据目录结构匹配
-- `[nanobot_agent]`：`workspace`、`gradio_host`、`gradio_port` 等助手运行时参数
+- `[nanobot_agent]`：`workspace`、`gradio_host`、`gradio_port`、`gateway_port` 等助手运行时参数
+- `[nanobot_agent.dingtalk]`：钉钉 Stream 机器人（`enabled`、`client_id`、`allow_from`、`group_user_isolation`）
 
-提示词在 `prompt.yaml`（长文本 prompt）和 `language.yaml`（Vanna Web 界面文案）中维护，一般无需改动即可运行。
+提示词在 `prompt.yaml`（长文本 prompt，含 `operations_agent.cot_protocol`）和 `language.yaml`（Vanna Web 界面文案）中维护，一般无需改动即可运行。
 
 ### 4. 准备数据
 
@@ -110,6 +120,8 @@ mysql -u root -p -e "CREATE DATABASE IF NOT EXISTS operationsdb DEFAULT CHARSET 
 python data/import_order_data_to_mysql.py
 ```
 
+
+
 ### 5. 构建向量索引
 
 ```powershell
@@ -120,47 +132,70 @@ python data/rag/rag_qa.py build --stages
 python data/sql/sql_vanna.py train
 ```
 
+
+
 ### 6. 启动主助手（推荐入口）
 
 ```powershell
 # 命令行模式
-python agent/meituan_assistant.py
+python agent/meituan_assistant.py --mode cli
 
 # 浏览器 Gradio 界面（默认 http://127.0.0.1:7860）
 python agent/meituan_assistant.py --mode web
 
+# 钉钉等 IM 通道（nanobot gateway，默认健康检查 http://127.0.0.1:18790/health）
+python agent/meituan_assistant.py --mode gateway
+
 # 加快启动：跳过 Rerank 预热或 SQL 预热
-python agent/meituan_assistant.py --no-rerank-warmup
-python agent/meituan_assistant.py --skip-sql-warmup
+python agent/meituan_assistant.py --mode web --no-rerank-warmup --skip-sql-warmup
+python agent/meituan_assistant.py --mode gateway --no-rerank-warmup --skip-sql-warmup
 ```
 
+**钉钉 Gateway 额外配置**（`config.toml` → `[nanobot_agent.dingtalk]`）：
+
+- `enabled = true` 开启通道
+- `client_id` / `client_secret`：钉钉应用凭证（`client_secret` 优先读环境变量 `DINGTALK_CLIENT_SECRET`）
+- `allow_from`：允许对话的钉钉用户 ID 列表
+- `group_user_isolation = true`：群聊内按成员隔离会话与忙时锁（不同成员可并行提问）
+
+群聊回复支持引用原问题（Markdown `>` 块）；同一成员连发时返回带预计剩余秒数的忙时提示（`prompt.yaml` → `dingtalk_busy_reply`）。
+
 ---
+
+
 
 ## 各模块独立启动
 
 除主助手外，各子模块也可单独运行，便于调试：
 
-| 模块 | 路径 | 启动命令 |
-|------|------|----------|
-| RAG 知识库问答 | `data/rag/rag_qa.py` | `python data/rag/rag_qa.py chat` |
-| RAG 单次提问 | `data/rag/rag_qa.py` | `python data/rag/rag_qa.py ask "4月胶带胶水类目销售额"` |
-| RAG 仅检索 | `data/rag/rag_qa.py` | `python data/rag/rag_qa.py search "门店曝光人数"` |
-| RAG 索引统计 | `data/rag/rag_qa.py` | `python data/rag/rag_qa.py stats` |
-| SQL 智能查询 Web | `data/sql/sql_vanna.py` | `python data/sql/sql_vanna.py web`（默认 `http://0.0.0.0:8084`） |
-| SQL 命令行示例 | `data/sql/sql_vanna.py` | `python data/sql/sql_vanna.py demo` |
-| 订单 CSV 导入 | `data/import_order_data_to_mysql.py` | `python data/import_order_data_to_mysql.py` |
+
+| 模块           | 路径                                   | 启动命令                                                         |
+| ------------ | ------------------------------------ | ------------------------------------------------------------ |
+| RAG 知识库问答    | `data/rag/rag_qa.py`                 | `python data/rag/rag_qa.py chat`                             |
+| RAG 单次提问     | `data/rag/rag_qa.py`                 | `python data/rag/rag_qa.py ask "4月胶带胶水类目销售额"`                |
+| RAG 仅检索      | `data/rag/rag_qa.py`                 | `python data/rag/rag_qa.py search "门店曝光人数"`                  |
+| RAG 索引统计     | `data/rag/rag_qa.py`                 | `python data/rag/rag_qa.py stats`                            |
+| SQL 智能查询 Web | `data/sql/sql_vanna.py`              | `python data/sql/sql_vanna.py web`（默认 `http://0.0.0.0:8084`） |
+| SQL 命令行示例    | `data/sql/sql_vanna.py`              | `python data/sql/sql_vanna.py demo`                          |
+| 订单 CSV 导入    | `data/import_order_data_to_mysql.py` | `python data/import_order_data_to_mysql.py`                  |
+
 
 ---
+
+
 
 ## 项目结构
 
 ```
 OperationsAgnet/
 ├── agent/                          # AI 助手与编排层
-│   ├── meituan_assistant.py        # 主入口：nanobot CLI / Gradio
-│   ├── nanobot_config.py           # config.toml -> nanobot 配置桥接
-│   ├── agentic_search.py           # Agentic Search 编排器
-│   └── tools.py                    # nanobot 业务工具注册
+│   ├── meituan_assistant.py        # 主入口：CLI / Gradio / 钉钉 Gateway
+│   ├── nanobot_config.py           # config.toml -> nanobot 配置与 SOUL.md 生成
+│   ├── nanobot_config.json         # 运行时生成（勿手改，由 nanobot_config.py 写入）
+│   ├── agentic_search.py           # Agentic Search（LangGraph + 结构化双轨改写）
+│   ├── tools.py                    # nanobot 业务工具与钉钉忙时/引用回复
+│   ├── nanobot_workspace/          # nanobot 工作区（SOUL.md、会话、cron 等）
+│   └── webui/                      # Gradio 辅助（如 token 用量统计）
 ├── data/                           # 数据处理与检索层
 │   ├── rag/
 │   │   ├── rag_qa.py               # 知识库 RAG（扫描、建库、检索、问答）
@@ -188,6 +223,7 @@ OperationsAgnet/
 │   ├── rag_qa.md
 │   ├── sql_vanna.md
 │   ├── agentic_search.md
+│   ├── cot_protocol.md             # COT 推理协议终稿（主 Agent + 结构化改写）
 │   ├── data_cleaning.md
 │   └── 数据.md
 ├── tests/                          # 单元测试与集成测试
@@ -200,7 +236,11 @@ OperationsAgnet/
 
 ---
 
+
+
 ## 模块说明
+
+
 
 ### `agent/meituan_assistant.py` — 主助手入口
 
@@ -210,19 +250,29 @@ OperationsAgnet/
 - `search_native_rag`：直接检索知识库
 - `query_operations_db`：直接查询订单库
 
-支持 `--mode cli`（命令行）和 `--mode web`（Gradio 界面）。系统提示词写入 `agent/nanobot_workspace/SOUL.md`（启动时从 `prompt.yaml` 生成）。
+支持三种运行模式：
+
+| 模式 | 命令 | 说明 |
+| --- | --- | --- |
+| CLI | `--mode cli` | 命令行多轮对话 |
+| Web | `--mode web` | Gradio 界面，含执行过程 Trace |
+| Gateway | `--mode gateway` | 钉钉 Stream 等 IM 通道 |
+
+系统提示词由 `prompt.yaml` → `operations_agent`（含 `cot_protocol`）经 `nanobot_config.build_system_prompt()` 写入 `agent/nanobot_workspace/SOUL.md`。Gateway 模式额外 patch 钉钉忙时回复、群聊引用格式与按成员会话隔离。
 
 ### `agent/nanobot_config.py` — nanobot 配置桥接
 
-从 `config.toml` 与环境变量生成 `agent/nanobot_config.json`，并维护 nanobot workspace 引导文件。
+从 `config.toml` 与环境变量生成 `agent/nanobot_config.json`，维护 nanobot workspace，并将 `operations_agent`（反幻觉、日期规则、文风、`cot_protocol`）组装为 `SOUL.md`。
 
 ### `agent/agentic_search.py` — Agentic Search 编排器
 
-对用户问题进行意图分类（rag / sql / mixed），支持子问题分解、多轮 RAG 检索改写、SQL 重试、并行混合查询与证据汇总。配置见 `config.toml` 的 `[agentic_search]` 节点。
+对用户问题执行 **LangGraph 状态图**编排：结构化双轨改写（`rag_query` / `sql_query`，内部 COT C1～C6）→ 意图规则仲裁 → normalize 补全 → 双轨子任务 → RAG 多轮扩展 / SQL 精炼 → 证据融合与 Trace。
+
+配置见 `config.toml` → `[agentic_search]`（`structured_rewrite`、`langgraph_enabled`、`normalize_rewrite` 等）。行为规格见 `spec/agentic_search.md`；COT 终稿见 `spec/cot_protocol.md`。
 
 ### `agent/tools.py` — 工具注册层
 
-将 `data/rag/rag_qa.py` 与 `data/sql/sql_vanna.py` 封装为 nanobot 工具，并在启动时预热模型与数据库连接。
+将 `data/rag/rag_qa.py` 与 `data/sql/sql_vanna.py` 封装为 nanobot 工具；启动时预热模型与数据库连接。钉钉相关：`dingtalk_busy_scope_key`、忙时 ETA 回复、群聊引用块格式化（`prompt.yaml` → `dingtalk_*`）。
 
 ### `data/rag/rag_qa.py` — 知识库 RAG
 
@@ -238,12 +288,16 @@ OperationsAgnet/
 
 业务表白名单（`config.toml` → `business_tables`）：
 
-| 表名 | 说明 |
-|------|------|
-| `order_product_item` | 订单商品明细 |
-| `order_after_sales` | 售后订单 |
-| `order_problem` | 问题订单 |
-| `data_import_log` | CSV 导入日志 |
+
+| 表名                   | 说明       |
+| -------------------- | -------- |
+| `order_product_item` | 订单商品明细   |
+| `order_after_sales`  | 售后订单     |
+| `order_problem`      | 问题订单     |
+| `data_import_log`    | CSV 导入日志 |
+
+
+
 
 ### `data/read_*.py` — 数据清洗脚本
 
@@ -270,59 +324,85 @@ pytest
 # 仅单元测试（不含需加载模型的集成测试）
 pytest -m "not integration"
 
+# Agentic Search / LangGraph 单元测试
+python -m pytest tests/test_langgraph_search_*.py tests/test_meituan_assistant_tools.py -v -m "not integration"
+
 # 集成测试（需已 build 索引并配置本地模型）
 pytest -m integration
 ```
 
 ---
 
+
+
 ## 配置项说明
+
+
 
 ### 环境变量
 
-| 变量 | 必填 | 说明 |
-|------|------|------|
-| `DEV_AGI_API_KEY` | 是 | AGICTO LLM API Key |
-| `DEV_AGI_URL` | 是 | AGICTO OpenAI 兼容接口 Base URL |
-| `MYSQL_HOST` | 否 | MySQL 主机，默认 `127.0.0.1` |
-| `MYSQL_PORT` | 否 | MySQL 端口，默认 `3306` |
-| `MYSQL_USER` | 否 | MySQL 用户，默认 `root` |
-| `MYSQL_PASSWORD` | 否 | MySQL 密码，默认空 |
-| `MYSQL_DATABASE` | 否 | 数据库名，默认 `operationsdb` |
+
+| 变量                | 必填  | 说明                          |
+| ----------------- | --- | --------------------------- |
+| `DEV_AGI_API_KEY` | 是   | AGICTO LLM API Key          |
+| `DEV_AGI_URL`     | 是   | AGICTO OpenAI 兼容接口 Base URL |
+| `MYSQL_HOST`      | 否   | MySQL 主机，默认 `127.0.0.1`     |
+| `MYSQL_PORT`      | 否   | MySQL 端口，默认 `3306`          |
+| `MYSQL_USER`      | 否   | MySQL 用户，默认 `root`          |
+| `MYSQL_PASSWORD`  | 否   | MySQL 密码，默认空                |
+| `MYSQL_DATABASE`  | 否   | 数据库名，默认 `operationsdb`      |
+| `DINGTALK_CLIENT_SECRET` | 否 | 钉钉应用 Secret，优先于 `config.toml` 中的 `client_secret` |
+
+
+
 
 ### `config.toml` 主要节点
 
-| 节点 | 说明 |
-|------|------|
-| `business_tables` | SQL 模块允许查询的业务表白名单 |
-| `sample_sql_pairs` | SQL few-shot 样例（问题 + SQL） |
-| `[demo]` | SQL demo 默认示例问题 |
-| `[rag_qa]` | Embedding/Rerank 模型路径、检索参数、建库目录、LLM 模型名 |
-| `[rag_qa.store]` | 默认门店名称、ID、城市 |
-| `[agentic_search]` | 多轮检索次数、Rerank 阈值、并行策略等 |
-| `[vanna_sql]` | MySQL 连接、Embedding 模型、调试开关 |
+
+| 节点                 | 说明                                      |
+| ------------------ | --------------------------------------- |
+| `business_tables`  | SQL 模块允许查询的业务表白名单                       |
+| `sample_sql_pairs` | SQL few-shot 样例（问题 + SQL）               |
+| `[demo]`           | SQL demo 默认示例问题                         |
+| `[rag_qa]`         | Embedding/Rerank 模型路径、检索参数、建库目录、LLM 模型名 |
+| `[rag_qa.store]`   | 默认门店名称、ID、城市                            |
+| `[agentic_search]` | 多轮检索次数、Rerank 阈值、并行策略、`structured_rewrite` / `normalize_rewrite` |
+| `[nanobot_agent]`  | workspace、Gradio/Gateway 端口、`max_concurrent_requests` |
+| `[nanobot_agent.dingtalk]` | 钉钉 Stream 开关、凭证、`allow_from`、`group_user_isolation` |
+| `[vanna_sql]`      | MySQL 连接、Embedding 模型、调试开关              |
+
+
+
 
 ### `prompt.yaml` 主要节点
 
-| 节点 | 对应模块 |
-|------|----------|
-| `rag_qa` | 知识库问答系统提示词 |
-| `table_documentation` | SQL 模块数据库说明 |
-| `sql_system_prompt` / `sql_prompt_schema` | SQL 生成提示词 |
-| `operations_agent` | 主助手系统提示词与工具描述 |
-| `agentic_search` | 意图分类、任务分解、证据汇总提示词 |
+
+| 节点                                        | 对应模块              |
+| ----------------------------------------- | ----------------- |
+| `rag_qa`                                  | 知识库问答系统提示词        |
+| `table_documentation`                     | SQL 模块数据库说明       |
+| `sql_system_prompt` / `sql_prompt_schema` | SQL 生成提示词         |
+| `operations_agent`                        | 主助手系统提示词、`cot_protocol`、工具描述、钉钉文案 |
+| `agentic_search`                          | 结构化改写（COT + JSON）、RAG 扩展、SQL 精炼 |
+
 
 ---
+
+
 
 ## 架构概览
 
 ```
-用户提问
+用户（CLI / Gradio / 钉钉）
     │
     ▼
-meituan_assistant.py (nanobot + Gradio)
+meituan_assistant.py (nanobot AgentLoop)
+    │  SOUL.md ← prompt.yaml (cot_protocol + 工具路由)
     │
-    ├── agentic_search ──┬── rag_qa (Faiss + LanceDB + Rerank)
+    ├── agentic_search ──┬── LangGraph 编排
+    │                    │     structured_rewrite (C1～C6 → JSON)
+    │                    │     → RAG 循环 / SQL 循环 → fuse + Trace
+    │                    ├── rag_qa (Faiss + LanceDB + Rerank)
     │                    └── sql_vanna (Vanna + MySQL)
     │
     ├── search_native_rag ──► rag_qa
@@ -331,14 +411,17 @@ meituan_assistant.py (nanobot + Gradio)
 ```
 
 - **配置分离**：`config.toml` 管运行时参数，`prompt.yaml` 管长文本提示词
+- **规格分离**：`spec/agentic_search.md` 编排行为，`spec/cot_protocol.md` COT 终稿与端到端协作流程
 - **数据分离**：`美团/` 报表走 RAG 向量库；订单 CSV 导入 MySQL 后走 SQL 查询
 - **向量库分离**：`data/rag/lancedb_data` 与 `data/sql/lancedb_data` 相互独立
 
 ---
 
+
+
 ## 常见问题
 
-**启动报缺少 `DEV_AGI_API_KEY` 或 `DEV_AGI_URL`**
+**启动报缺少** `DEV_AGI_API_KEY` **或** `DEV_AGI_URL`
 
 先设置 LLM 环境变量，参考 `at/DEV_AGI进行LLM请求.py`。
 
@@ -359,3 +442,7 @@ meituan_assistant.py (nanobot + Gradio)
 **无 GPU**
 
 将 `[rag_qa].use_faiss_gpu` 设为 `false`，并确保安装 `faiss-cpu`（已在 `requirements.txt` 中）。
+
+**钉钉 Gateway 无回复或日志错乱**
+
+确认仅有一个 gateway 进程在运行（端口 `18790` 独占）。多实例会争抢钉钉 Stream 连接。重启前先结束旧进程。

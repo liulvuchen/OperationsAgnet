@@ -16,7 +16,8 @@
 | 业务目标 | 对用户自然语言问题完成 **结构化改写 → 意图校验 → 双引擎检索 → 评估重试 → 跨源融合** |
 | 核心模式 | **LangGraph 状态图 + 结构化双轨改写（rag_query / sql_query）** |
 | 配置 | `config.toml` → `[agentic_search]`、`[nanobot_agent]` |
-| 提示词 | `prompt.yaml` → `agentic_search`（结构化改写 / 扩展 / 精炼） |
+| 提示词 | `prompt.yaml` → `agentic_search`（结构化改写 / 扩展 / 精炼）；主 Agent COT 见 `prompt.yaml` → `operations_agent.cot_protocol` |
+| COT 规格 | `spec/cot_protocol.md`（终稿：主 Agent Step 1～8 + 结构化改写 C1～C6） |
 
 ### 1.1 核心数据流
 
@@ -26,16 +27,23 @@ flowchart TB
     Assistant --> Tool[agentic_search 工具]
     Tool --> Graph[LangGraph 编排]
     Graph --> Pre[preprocess]
-    Pre --> SR[structured_rewrite LLM JSON]
+    Pre --> SR[structured_rewrite<br/>COT C1～C6 → JSON]
     SR --> CI[confirm_intent 规则仲裁]
-    CI --> BS[build_subtasks 双轨]
+    CI --> NR[normalize_rewrite 补全]
+    NR --> BS[build_subtasks 双轨]
     BS --> Exec[execute RAG/SQL 并行]
     Exec --> Fin[finalize fuse + Trace]
     Fin --> Assistant
-    Assistant --> Answer[最终回答]
+    Assistant --> Answer[最终回答<br/>主 Agent Step 7～8]
 ```
 
 **模块边界**：编排层不修改向量库与 MySQL；仅调用 `rag_qa.search()` 与 `sql_vanna.query_database()`。
+
+### 1.2 与主 Agent COT 协作
+
+主 Agent 在调用本工具前完成 **Step 1～6**（听懂问题、定时间、决定调 `agentic_search`）；工具内完成 **C1～C6** 结构化改写与双引擎检索；主 Agent 收到证据后执行 **Step 7～8** 输出温暖事务风正文。
+
+端到端流程图与终稿全文见 **`spec/cot_protocol.md` §1.1**。
 
 ---
 
@@ -60,7 +68,7 @@ flowchart TB
 
 ### 2.1 StructuredRewrite 契约
 
-LLM 通过 `rewrite_structured_prompt` 输出 JSON：
+LLM 通过 `rewrite_structured_prompt` 输出 JSON。改写前须完成**内部 COT（C1～C6，中文，不输出）**，再仅输出 JSON；用户消息模板见 `rewrite_structured_user_template`。完整终稿见 **`spec/cot_protocol.md` §3**。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
@@ -70,8 +78,21 @@ LLM 通过 `rewrite_structured_prompt` 输出 JSON：
 | `keywords` | string[] | SKU/条码等，触发 BM25 |
 | `time_range` | {start, end} | ISO 日期，可选 |
 | `entities` | {order_no, sku, barcode} | 精确实体 |
+| `cot_summary` | string | 中文 1～2 句：intent 选择与 rag/sql 拆分理由（Trace） |
+| `answer_hints` | object | 可选；`must_have_evidence`、`risk_notes` 字符串数组 |
 
-解析入口：`parse_structured_rewrite(text, raw_question)`。
+**内部 COT 步骤（阶段 A）**：
+
+| 步骤 | 内容 |
+| --- | --- |
+| C1 | 用户真正要的指标/实体（口语归一） |
+| C2 | 数据来源：rag / sql / mixed |
+| C3 | 时间落 ISO；`{current_year}` / `{current_date}` 占位 |
+| C4 | 硬实体：order_no / sku / barcode / 类目 |
+| C5 | 口径歧义与 rag_query/sql_query 写法 |
+| C6 | 信息不足时的保守查询与风险点 |
+
+解析入口：`parse_structured_rewrite(text, raw_question)` → `StructuredRewrite`（含 `AnswerHints`）或 `FallbackRewrite`。
 
 JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace 标记 `fallback: true`。
 
@@ -145,12 +166,15 @@ JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace �
 
 | 节点 | 职责 |
 | --- | --- |
-| `preprocess` |  trim 问题；空问题早停 |
-| `structured_rewrite` | LLM 结构化改写或 fallback |
+| `preprocess` | trim 问题；空问题早停 |
+| `structured_rewrite` | LLM 结构化改写（COT C1～C6 → JSON）或 fallback |
 | `confirm_intent` | 规则与 hint 仲裁 |
+| `normalize_rewrite` | 补全空 query / 实体，写入 autofill notes |
 | `build_subtasks` | 双轨 SubTask 列表 |
 | `execute` | 并行/顺序 RAG+SQL |
 | `finalize` | fuse_evidence + format_search_trace |
+
+边：`confirm_intent` → `normalize_rewrite` → `build_subtasks`（`normalize_rewrite=false` 时跳过补全逻辑）。
 
 图构建：`build_langgraph_search_graph()` → `graph.compile()`。
 
@@ -179,6 +203,9 @@ JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace �
   keywords: [...]
   time_range: 2026-04-01 ~ 2026-04-30
   entities: order_no=...
+  cot_summary: ...
+  must_have_evidence: [...]
+  risk_notes: [...]
 意图: rag|sql|mixed
 子任务数: N | 总耗时: X ms
 
@@ -212,6 +239,7 @@ parallel_mixed = true
 use_llm_classify = true
 structured_rewrite = true
 langgraph_enabled = true
+normalize_rewrite = true
 ```
 
 ---
@@ -220,7 +248,7 @@ langgraph_enabled = true
 
 | 方法 | 职责 |
 | --- | --- |
-| `parse_structured_rewrite` | JSON → StructuredRewrite / FallbackRewrite |
+| `parse_structured_rewrite` | JSON → `StructuredRewrite`（含 `AnswerHints`）/ `FallbackRewrite` |
 | `structured_rewrite_query` | LLM 结构化改写 |
 | `classify_intent_rules` | 纯规则意图 |
 | `confirm_intent` | 规则与 hint 仲裁 |
@@ -258,6 +286,7 @@ tests/
 ├── test_langgraph_search_antifake.py     # 防假通过负向用例
 ├── test_langgraph_search_graph.py        # §5 LangGraph 端到端 mock
 ├── test_langgraph_search_integration.py  # §10.4 全链路 + SQS
+├── test_meituan_assistant_tools.py       # nanobot 配置 / SOUL / 钉钉文案
 └── test_agentic_search.py                # 兼容：分类/评估/decompose + mock 入口
 ```
 
@@ -280,7 +309,7 @@ python -m pytest tests/ -v
 
 | 测试类 | spec 章节 | 红阶段验证点 | 绿阶段通过条件 |
 | --- | --- | --- | --- |
-| `TestParseStructuredRewrite` | §2.1 | JSON 合法/非法/围栏 | StructuredRewrite 或 FallbackRewrite |
+| `TestParseStructuredRewrite` | §2.1 | JSON 合法/非法/围栏；cot_summary/answer_hints | StructuredRewrite 或 FallbackRewrite |
 | `TestConfirmIntent` | §2.2 | hint vs 规则 | final_intent + override 备注 |
 | `TestBuildSubTasksFromStructured` | §2.3 | mixed 无 decompose | SubTask 列表、双 query 分离 |
 | `TestFuseEvidence` | §6 | 分源合并 | [知识库]/[订单库] 标签 |
@@ -345,14 +374,17 @@ python -m pytest tests/ -v
 
 ---
 
-## 11. CLI / Gradio
+## 11. 入口与通道
 
 | 命令 | 说明 |
 | --- | --- |
 | `python agent/meituan_assistant.py --mode cli` | 命令行，优先 `agentic_search` |
 | `python agent/meituan_assistant.py --mode web` | Gradio Web 界面 |
+| `python agent/meituan_assistant.py --mode gateway` | 钉钉 Stream Gateway（`config.toml` → `[nanobot_agent.dingtalk]`） |
 
 工具列表：`agentic_search`（主）、`search_native_rag`、`query_operations_db`（调试 fallback）。
+
+Gateway 与 CLI/Web 共用同一套 `agentic_search` 编排；主 Agent 系统提示含 `cot_protocol`（见 `spec/cot_protocol.md`）。钉钉侧额外行为（忙时回复、群聊引用、按成员隔离）在 `agent/meituan_assistant.py` / `agent/tools.py` 实现，不改变本模块 LangGraph 图结构。
 
 ---
 
@@ -363,3 +395,4 @@ python -m pytest tests/ -v
 | 2026-06-29 | 初版：SearchOrchestrator、agentic_search 工具、config/prompt、单测 |
 | 2026-06-30 | **第二版**：LangGraph 编排、结构化双轨改写、expand/refine、TDD 套件、spec §10 |
 | 2026-06-30 | **第三版**：normalize 后处理、规则精调、SQS 防假通过、负向 TDD |
+| 2026-07-03 | **COT 终稿**：结构化改写 C1～C6 + `cot_summary`/`answer_hints`；规格见 `spec/cot_protocol.md`；主 Agent Step 1～8 经 `operations_agent.cot_protocol` 注入 SOUL.md |

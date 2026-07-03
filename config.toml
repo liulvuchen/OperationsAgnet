@@ -119,3 +119,20 @@ dream_enabled = true
 restrict_to_workspace = true
 gradio_host = "127.0.0.1"
 gradio_port = 7860
+gateway_port = 18790
+# nanobot AgentLoop 跨会话最大并行请求数（同 session 仍串行）；<=0 表示不限制
+max_concurrent_requests = 5
+
+# nanobot gateway 通道（生成 agent/nanobot_config.json -> channels）
+[nanobot_agent.channels]
+# 不在用户可见回复中展示工具调用行（如 agentic_search("...")、$ curl ...）；详情见右侧「执行过程」
+send_tool_hints = false
+send_max_retries = 1
+
+# 钉钉 Stream 机器人；client_secret 优先读环境变量 DINGTALK_CLIENT_SECRET
+[nanobot_agent.dingtalk]
+enabled = true
+client_id = "ding61ujl41cecj0ee63"
+client_secret = "7uFDoeo1ZAO25ridviaCLvIDcfZyB-I7AHaV9x6_6RabSvl6xzChw9EJ4WuCPgoR"
+allow_from = ["036827205221147129"]
+group_user_isolation = true

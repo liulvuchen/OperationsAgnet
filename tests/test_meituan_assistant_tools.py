@@ -32,7 +32,13 @@ class TestOperationsToolSchemas:
             schema = tool.to_schema()
             params = schema["function"]["parameters"]
             assert "question" in params["properties"]
-            assert params["required"] == ["question"]
+            assert "query" in params["properties"]
+
+    def test_normalize_accepts_query_alias(self):
+        tool = tools_mod.AgenticSearchTool()
+        with patch("agentic_search.agentic_search", return_value=("", "ok", MagicMock())) as mocked:
+            asyncio.run(tool.execute(query="5月份订单数"))
+        mocked.assert_called_once_with("5月份订单数")
 
 
 class TestOperationsToolExecute:
@@ -76,7 +82,12 @@ class TestNanobotConfigBridge:
         assert "providers" in cfg
         assert "modelPresets" in cfg
         assert cfg["modelPresets"]["primary"]["model"] == "qwen3.6-plus"
-        assert cfg["agents"]["defaults"]["dream"]["enabled"] is False
+        assert cfg["agents"]["defaults"]["dream"]["enabled"] is True
+        assert "channels" in cfg
+        dt = cfg["channels"]["dingtalk"]
+        assert dt["enabled"] is True
+        assert dt["clientId"]
+        assert dt["allowFrom"]
 
     def test_build_system_prompt_contains_routing(self):
         from nanobot_config import build_system_prompt
@@ -84,3 +95,5 @@ class TestNanobotConfigBridge:
         text = build_system_prompt()
         assert "agentic_search" in text
         assert "禁止" in text
+        assert "COT 推理协议" in text
+        assert "Step 1" in text

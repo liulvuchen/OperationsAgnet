@@ -68,3 +68,17 @@ class TestParseStructuredRewrite:
         rw = as_mod.parse_structured_rewrite(STRUCTURED_MIXED, "混合")
         assert rw.rag_query != rw.sql_query
         assert rw.intent_hint == "mixed"
+
+    def test_parse_cot_summary_and_answer_hints(self):
+        text = (
+            '{"intent_hint":"rag","rag_query":"动销率","sql_query":"",'
+            '"keywords":["动销率"],"time_range":null,'
+            '"entities":{"order_no":"","sku":"","barcode":""},'
+            '"cot_summary":"动销率属报表指标","answer_hints":{'
+            '"must_have_evidence":["动销率数值"],"risk_notes":["可能无直接字段"]}}'
+        )
+        rw = as_mod.parse_structured_rewrite(text, "动销率")
+        assert rw.cot_summary == "动销率属报表指标"
+        assert rw.answer_hints is not None
+        assert rw.answer_hints.must_have_evidence == ["动销率数值"]
+        assert rw.answer_hints.risk_notes == ["可能无直接字段"]
