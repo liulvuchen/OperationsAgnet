@@ -38,6 +38,8 @@ CONFIG_TOML_PATH = PROJECT_ROOT / "config.toml"
 PROMPT_YAML_PATH = PROJECT_ROOT / "prompt.yaml"
 
 SCAN_EXTENSIONS = {".csv", ".xlsx", ".md"}
+# 商品分类销售仅索引 MD（CSV 由 read_category_sales 导出 MD，见 spec/data_cleaning.md §3.6）
+CATEGORY_SALES_MD_ONLY_PREFIX = "美团/商品数据/商品分类销售/"
 MAX_EMBED_CHARS = 12000
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 DATE_RANGE_RE = re.compile(
@@ -282,6 +284,8 @@ def scan_files(
             continue
         rel = _normalize_rel_path(fp)
         if any(rel.startswith(ex) or rel == ex for ex in exclude_norm):
+            continue
+        if rel.startswith(CATEGORY_SALES_MD_ONLY_PREFIX) and fp.suffix.lower() == ".csv":
             continue
         files.append(fp)
     return sorted(files)
@@ -941,6 +945,21 @@ def _chunk_to_page_info_entry(
     }
 
 
+def _dedupe_chunks_by_id(chunks: list[ChunkRecord]) -> list[ChunkRecord]:
+    """同一 chunk_id 仅保留首条，避免 Faiss 向量数与 metadata 不一致"""
+    seen: set[str] = set()
+    deduped: list[ChunkRecord] = []
+    for c in chunks:
+        if c.chunk_id in seen:
+            continue
+        seen.add(c.chunk_id)
+        deduped.append(c)
+    removed = len(chunks) - len(deduped)
+    if removed:
+        logger.info("chunk_id 去重: 删除 %d 条重复 chunk", removed)
+    return deduped
+
+
 def _build_metadata_and_page_info(
     chunks: list[ChunkRecord],
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
@@ -1477,6 +1496,7 @@ def build_index_stage(
         return False
 
     valid_chunks = [c for c in chunks if c.text.strip()]
+    valid_chunks = _dedupe_chunks_by_id(valid_chunks)
     total_batches = (len(valid_chunks) + batch_size - 1) // batch_size if valid_chunks else 0
     logger.info(
         "[阶段 %d/%d] %s - 开始 Embedding: chunk %d, 批次 %d, batch_size %d",
@@ -1607,6 +1627,7 @@ def build_index(
         return
 
     valid_chunks = [c for c in chunks if c.text.strip()]
+    valid_chunks = _dedupe_chunks_by_id(valid_chunks)
     total_batches = (len(valid_chunks) + batch_size - 1) // batch_size if valid_chunks else 0
     logger.info("开始 Embedding: chunk %d, 批次 %d, batch_size %d", len(valid_chunks), total_batches, batch_size)
 

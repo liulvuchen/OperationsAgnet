@@ -53,6 +53,15 @@ class TestScanFiles:
         missing = tmp_path / "not_exist"
         assert rag_qa.scan_files(root=str(missing)) == []
 
+    def test_scan_excludes_category_sales_csv(self, rag_qa, sample_scan_root: Path):
+        """商品分类销售目录仅纳入 MD，排除 CSV 原始导出"""
+        cat_dir = sample_scan_root / "美团" / "商品数据" / "商品分类销售"
+        (cat_dir / "20260601-20260630-test.csv").write_text("类目名称,a\n食品>零食,1\n", encoding="utf-8")
+        files = rag_qa.scan_files(root="美团", exclude=["美团/订单数据"])
+        rel_paths = {rag_qa._normalize_rel_path(f) for f in files}
+        assert "美团/商品数据/商品分类销售/20260401-20260430-test.md" in rel_paths
+        assert not any(p.endswith(".csv") and "商品分类销售" in p for p in rel_paths)
+
 
 class TestStoreConfig:
     """§2.7 门店元数据"""

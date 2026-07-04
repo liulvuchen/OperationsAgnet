@@ -287,7 +287,12 @@ tests/
 ├── test_langgraph_search_graph.py        # §5 LangGraph 端到端 mock
 ├── test_langgraph_search_integration.py  # §10.4 全链路 + SQS
 ├── test_meituan_assistant_tools.py       # nanobot 配置 / SOUL / 钉钉文案
-└── test_agentic_search.py                # 兼容：分类/评估/decompose + mock 入口
+├── test_agentic_search.py                # 兼容：分类/评估/decompose + mock 入口
+├── test_june_data_integration.py         # 6 月 MySQL + RAG 导入与历史回归（§10.7）
+├── june_data_cases.py                    # 6 月用例常量
+├── rag_integration_helpers.py            # RAG 集成共享断言（search / metadata）
+├── test_rag_qa_*.py                      # RAG 单元与切片集成（见 spec/rag_qa.md §16）
+└── rag_qa_integration_cases.py           # RAG 24 条切片用例
 ```
 
 ### 10.2 运行方式
@@ -300,6 +305,9 @@ python -m pytest tests/test_langgraph_search_*.py tests/test_agentic_search.py -
 
 # 集成测试（需 DEV_AGI 凭证 + RAG build + MySQL）
 python -m pytest tests/test_langgraph_search_integration.py -v -m integration
+
+# 6 月数据导入回归（MySQL 订单 + RAG 索引 + 4–5 月历史）
+python -m pytest tests/test_june_data_integration.py -v
 
 # 全部
 python -m pytest tests/ -v
@@ -372,6 +380,18 @@ python -m pytest tests/ -v
 4. 迭代 6：LangGraph 整图（`test_langgraph_search_graph`）
 5. 迭代 8：集成（`test_langgraph_search_integration`）
 
+### 10.7 数据导入回归（6 月 MySQL + RAG）
+
+与编排层独立，验证**数据层**增量导入是否正确、是否破坏历史数据。用例位于 `tests/test_june_data_integration.py`，常量见 `tests/june_data_cases.py`。
+
+| 层级 | 用例 | 断言要点 |
+| --- | --- | --- |
+| 快速 | `test_rag_storage_counts_consistent` 等 6 条 | Faiss/LanceDB/metadata/BM25 计数一致；无重复 chunk_id；6 月七类报表路径已索引 |
+| integration + MySQL | `test_mysql_june_*` 等 5 条 | 2026-06 订单行与 import_log；4–5 月行数与 source_file 仍在 |
+| integration + RAG search | `test_june_search_cases`、`test_april_seed_still_works` | 6 月检索召回；4 月种子问题仍命中 202604 |
+
+共享断言：`tests/rag_integration_helpers.py`（`assert_search_case`、metadata 过滤）。RAG 切片细节见 **`spec/rag_qa.md` §16.6**。
+
 ---
 
 ## 11. 入口与通道
@@ -396,3 +416,4 @@ Gateway 与 CLI/Web 共用同一套 `agentic_search` 编排；主 Agent 系统�
 | 2026-06-30 | **第二版**：LangGraph 编排、结构化双轨改写、expand/refine、TDD 套件、spec §10 |
 | 2026-06-30 | **第三版**：normalize 后处理、规则精调、SQS 防假通过、负向 TDD |
 | 2026-07-03 | **COT 终稿**：结构化改写 C1～C6 + `cot_summary`/`answer_hints`；规格见 `spec/cot_protocol.md`；主 Agent Step 1～8 经 `operations_agent.cot_protocol` 注入 SOUL.md |
+| 2026-07-05 | **数据导入 TDD**：`test_june_data_integration.py`（6 月 MySQL + RAG + 历史回归）；§10.7；共享 helper `rag_integration_helpers.py` |

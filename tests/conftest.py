@@ -13,23 +13,65 @@ import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RAG_QA_PATH = PROJECT_ROOT / "data" / "rag" / "rag_qa.py"
+IMPORT_ORDER_PATH = PROJECT_ROOT / "data" / "import_order_data_to_mysql.py"
+
+
+def _load_module_from_path(module_name: str, path: Path):
+    """从文件路径加载非包模块"""
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"无法加载模块: {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _load_rag_qa():
     """从文件路径加载 rag_qa 模块（data 非 Python 包）"""
-    spec = importlib.util.spec_from_file_location("rag_qa", RAG_QA_PATH)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"无法加载模块: {RAG_QA_PATH}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["rag_qa"] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    return _load_module_from_path("rag_qa", RAG_QA_PATH)
+
+
+def _load_import_order_module():
+    """从文件路径加载订单导入模块"""
+    data_dir = str(PROJECT_ROOT / "data")
+    if data_dir not in sys.path:
+        sys.path.insert(0, data_dir)
+    return _load_module_from_path("import_order_data_to_mysql", IMPORT_ORDER_PATH)
 
 
 @pytest.fixture(scope="session")
 def rag_qa():
     """会话级 rag_qa 模块"""
     return _load_rag_qa()
+
+
+@pytest.fixture(scope="session")
+def import_order_module():
+    """会话级订单导入模块"""
+    return _load_import_order_module()
+
+
+@pytest.fixture(scope="session")
+def mysql_conn(import_order_module):
+    """MySQL 连接；不可用则 skip"""
+    import pymysql
+
+    config = import_order_module.get_mysql_config()
+    try:
+        conn = pymysql.connect(
+            host=config["host"],
+            port=config["port"],
+            user=config["user"],
+            password=config["password"],
+            database=config["database"],
+            connect_timeout=3,
+            init_command="SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci",
+        )
+    except pymysql.Error as exc:
+        pytest.skip(f"MySQL 不可用: {exc}")
+    yield conn
+    conn.close()
 
 
 @pytest.fixture(autouse=True)

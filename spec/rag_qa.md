@@ -1269,6 +1269,7 @@ flowchart TB
 | 2026-06-25 | §16.4 扩展 24 条切片验证问题；新增 @pytest.mark.integration 全链路 search 测试                             |
 | 2026-06-27 | MD 一级块子标题截断（§3.4）；CSV 全行去重（§3.2）；`build_stages` 拆分商品分类/商品销售；`delete-stage` CLI |
 | 2026-06-27 | 全量 6 阶段 build 完成：25,143 chunks；集成用例对齐 202604 路径约束与 top_k 调参；§11 规模更新实测值        |
+| 2026-07-05 | §16.6 6 月数据导入 TDD（`test_june_data_integration.py`）；共享 `rag_integration_helpers.py`；`conftest` 增加 MySQL fixture |
 
 
 ---
@@ -1281,8 +1282,11 @@ flowchart TB
 
 ```
 tests/
-├── conftest.py                   # 模块加载、缓存清理、样例文件与 mini 索引 fixture
+├── conftest.py                   # rag_qa / MySQL fixture、mini 索引
+├── rag_integration_helpers.py    # search 断言与 metadata 过滤（RAG 集成共享）
 ├── rag_qa_integration_cases.py   # §16.4 共 24 条切片验证用例（4 种子 + 20 扩展）
+├── june_data_cases.py            # §16.6 6 月导入用例常量
+├── test_june_data_integration.py # §16.6 6 月 MySQL + RAG 导入与历史回归
 ├── test_rag_qa_scan_parse.py     # §2 扫描、日期解析、类别推断、门店配置
 ├── test_rag_qa_chunking.py       # §3 CSV/MD/XLSX 切片、父块、stores 汇总
 ├── test_rag_qa_retrieval.py      # §5/§7 混合融合、Faiss/BM25、持久化、search mock
@@ -1309,6 +1313,9 @@ python data/rag/rag_qa.py build --stage "美团/商品数据/商品销售" --for
 
 python -m pytest tests/test_rag_qa_integration.py -v -m integration
 
+# 6 月数据导入回归（MySQL + RAG 索引 + 4–5 月历史）
+python -m pytest tests/test_june_data_integration.py -v
+
 # 运行全部测试
 python -m pytest tests/ -v
 ```
@@ -1316,7 +1323,8 @@ python -m pytest tests/ -v
 **说明**：
 
 - **单元测试**（默认）：**不加载** bge-m3 / bge-reranker；`search()` / `ask()` 通过 `unittest.mock.patch` 与 `conftest.mini_persistence` 完成。
-- **集成测试**（`@pytest.mark.integration`）：调用真实 `search()` 全链路（Embedding → Faiss → BM25 → Rerank → 父块召回）；索引不存在时自动 `pytest.skip`。运行前须完成 `build --stages` 六阶段全量建库（约 25k chunks）。
+- **集成测试**（`@pytest.mark.integration`）：调用真实 `search()` 全链路（Embedding → Faiss → BM25 → Rerank → 父块召回）；索引不存在时自动 `pytest.skip`。运行前须完成 `build --stages` 全量建库。
+- **6 月导入回归**（`test_june_data_integration.py`）：15 条用例覆盖 Faiss/LanceDB 一致性、6 月七类报表索引、MySQL 6 月订单与 import_log、4–5 月历史未破坏；其中 6 条快速测试不加载 bge 模型。
 
 ### 16.3 用例矩阵（与 spec 章节对照）
 
@@ -1419,5 +1427,24 @@ python -m pytest tests/ -v
 | ------------------- | ---------------------------------------------------------------- |
 | `@pytest.mark.slow` | 加载真实 bge-m3 的 embed 冒烟测试                                         |
 | CI                  | 单元测试：`pytest tests/ -m "not integration"`；集成测试在 build 后单独 job 执行 |
+
+### 16.6 6 月数据导入回归（MySQL + RAG）
+
+验证新增月份（`202606`）报表与订单是否正确进入向量库与 MySQL，且 4–5 月数据未被覆盖或重复索引。
+
+| 文件 | 说明 |
+| --- | --- |
+| `tests/june_data_cases.py` | `JUNE_RAG_SOURCE_PATTERNS`、`JUNE_SEARCH_CASES`、历史月份 token |
+| `tests/test_june_data_integration.py` | 15 条：索引完整性 6 + MySQL 5 + search 4 |
+| `tests/rag_integration_helpers.py` | `assert_search_case`、`filter_metadata_by_token` 等 |
+
+**运行**：
+
+```bash
+python -m pytest tests/test_june_data_integration.py -v
+python -m pytest tests/test_june_data_integration.py -v -m "not integration"  # 仅索引完整性
+```
+
+**断言要点**：Faiss/LanceDB/metadata/BM25 计数一致；七类 6 月源路径均有 chunk；`order_product_item` 含 2026-06 行；`data_import_log` 含 success；202604/202605 的 MySQL 行与 RAG 源文件仍存在；4 月种子 search 仍通过。
 
 

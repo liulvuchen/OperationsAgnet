@@ -3,11 +3,11 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
 from typing import Any
 
 import pytest
 
+from rag_integration_helpers import assert_no_duplicate_text_in_files, assert_search_case
 from rag_qa_integration_cases import INTEGRATION_SEARCH_CASES
 
 pytestmark = pytest.mark.integration
@@ -24,67 +24,6 @@ def require_built_index(rag_qa):
         pytest.skip("索引未构建，请先执行: python data/rag/rag_qa.py build --stages")
     rag_qa._persistence_cache = None
     return True
-
-
-def _match_all(text: str, patterns: list[str]) -> bool:
-    return all(p in text for p in patterns)
-
-
-def _match_any(text: str, patterns: list[str]) -> bool:
-    return any(p in text for p in patterns)
-
-
-def _assert_search_case(results: list[Any], case: dict[str, Any]) -> None:
-    """校验 search 结果是否满足切片准确性期望"""
-    q = case["question"]
-    direct = [r for r in results if not r.is_parent_context]
-    assert direct, f"[{case['id']}] 无直接命中切片: {q}"
-
-    all_hits = results
-    sources = [r.source_file for r in all_hits]
-    texts = [r.text for r in all_hits]
-    direct_texts = [r.text for r in direct]
-    headings = [
-        (r.heading_path or "") + r.text
-        for r in all_hits
-    ]
-
-    if patterns := case.get("source_file_contains_any"):
-        assert any(_match_any(s, patterns) for s in sources), (
-            f"[{case['id']}] source_file 未命中任一 {patterns}，实际: {sources[:3]}"
-        )
-
-    if patterns := case.get("source_file_contains"):
-        assert any(_match_all(s, patterns) for s in sources), (
-            f"[{case['id']}] source_file 未同时命中 {patterns}，实际: {sources[:3]}"
-        )
-
-    if patterns := case.get("date_range_contains"):
-        date_ranges = [r.date_range for r in all_hits]
-        assert any(_match_all(d, patterns) for d in date_ranges), (
-            f"[{case['id']}] date_range 未同时命中 {patterns}，实际: {date_ranges[:3]}"
-        )
-
-    if patterns := case.get("heading_contains"):
-        assert any(_match_any(h, patterns) for h in headings), (
-            f"[{case['id']}] heading/text 未含 {patterns}"
-        )
-
-    if patterns := case.get("text_contains"):
-        assert any(_match_all(t, patterns) for t in texts), (
-            f"[{case['id']}] text 未同时含 {patterns}"
-        )
-
-    if patterns := case.get("text_must_not_contain"):
-        for t in direct_texts:
-            assert not _match_any(t, patterns), (
-                f"[{case['id']}] 直接命中 text 不应含 {patterns}"
-            )
-
-    if case.get("require_parent"):
-        assert any(r.is_parent_context for r in results), (
-            f"[{case['id']}] 未召回 MD 父块"
-        )
 
 
 @pytest.mark.parametrize(
@@ -104,7 +43,7 @@ def test_search_slice_accuracy(rag_qa, require_built_index, case: dict[str, Any]
     )
     assert trace.query == case["question"]
     assert trace.step_ms.get("embedding", 0) >= 0
-    _assert_search_case(results, case)
+    assert_search_case(results, case)
 
 
 def test_search_seed_tape_glue_may_recall_parent(rag_qa, require_built_index):
@@ -119,23 +58,12 @@ def test_search_seed_tape_glue_may_recall_parent(rag_qa, require_built_index):
         "胶带胶水" in ((r.heading_path or "") + r.text)
         for r in direct
     )
-    parents = [r for r in results if r.is_parent_context]
-    # 父块召回为可选增强，不强制断言父块标题
 
 
 def test_index_product_sales_no_duplicate_chunk_text(rag_qa, require_built_index):
     """商品销售 CSV 去重后：同一 source_file 内不应存在完全相同 text 的 chunk"""
     meta = rag_qa.load_persistence()["metadata"]
-    texts_by_file: dict[str, set[str]] = defaultdict(set)
-    for rec in meta.values():
-        sf = rec.get("source_file", "")
-        if "商品销售" not in sf:
-            continue
-        text = rec.get("text", "")
-        assert text not in texts_by_file[sf], (
-            f"商品销售文件 {sf} 存在重复 text chunk"
-        )
-        texts_by_file[sf].add(text)
+    assert_no_duplicate_text_in_files(meta, source_substr="商品销售")
 
 
 def test_index_md_level1_block_excludes_child_metrics(rag_qa, require_built_index):

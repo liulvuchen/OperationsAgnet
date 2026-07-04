@@ -58,8 +58,8 @@ def format_metric_value(value: Any) -> str:
 
 
 def build_category_tree(df: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
-    """按一级类目分组，保留二级条目及全部指标"""
-    tree: dict[str, list[dict[str, Any]]] = {}
+    """按一级类目分组，同一一级下相同二级类目仅保留最后一条（避免 MD 重复标题）"""
+    tree: dict[str, dict[str, dict[str, Any]]] = {}
     for _, row in df.iterrows():
         try:
             level1, level2 = parse_category_name(row["类目名称"])
@@ -68,9 +68,8 @@ def build_category_tree(df: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
             continue
 
         metrics = {col: format_metric_value(row[col]) for col in METRIC_COLUMNS}
-        entry = {"level2": level2, "metrics": metrics}
-        tree.setdefault(level1, []).append(entry)
-    return tree
+        tree.setdefault(level1, {})[level2] = {"level2": level2, "metrics": metrics}
+    return {level1: list(entries.values()) for level1, entries in tree.items()}
 
 
 def export_category_sales_md(

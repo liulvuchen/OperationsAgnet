@@ -125,12 +125,20 @@ python data/import_order_data_to_mysql.py
 ### 5. 构建向量索引
 
 ```powershell
-# RAG 知识库建库（首次较慢，需加载 bge-m3）
+# RAG 知识库建库（首次较慢，需加载 bge-m3；支持分阶段断点续建）
 python data/rag/rag_qa.py build --stages
+
+# 新增月份报表后：按阶段追加或强制重建该阶段
+python data/rag/rag_qa.py build --stage "美团/商品数据/商品销售" --force-stage
+
+# 查看索引统计
+python data/rag/rag_qa.py stats
 
 # SQL 向量库训练（首次使用 sql_vanna 前执行）
 python data/sql/sql_vanna.py train
 ```
+
+**数据隔离说明**：RAG 索引（`data/rag/`）与 MySQL 订单库相互独立；RAG 扫描 `美团/` 报表并**排除** `美团/订单数据/`；订单 CSV 仅通过 `import_order_data_to_mysql.py` 写入 MySQL。两类 LanceDB（`data/rag/lancedb_data` 与 `data/sql/lancedb_data`）用途不同，互不混用。
 
 
 
@@ -226,7 +234,7 @@ OperationsAgnet/
 │   ├── cot_protocol.md             # COT 推理协议终稿（主 Agent + 结构化改写）
 │   ├── data_cleaning.md
 │   └── 数据.md
-├── tests/                          # 单元测试与集成测试
+├── tests/                          # 单元测试与集成测试（含 6 月导入回归 test_june_data_integration.py）
 ├── config.toml                     # 运行时配置（数据库、模型路径、检索参数等）
 ├── prompt.yaml                     # 提示词配置（RAG / SQL / Agent / Agentic Search）
 ├── language.yaml                   # Vanna Web 界面中文文案
@@ -325,11 +333,27 @@ pytest
 pytest -m "not integration"
 
 # Agentic Search / LangGraph 单元测试
-python -m pytest tests/test_langgraph_search_*.py tests/test_meituan_assistant_tools.py -v -m "not integration"
+python -m pytest tests/test_langgraph_search_*.py tests/test_agentic_search.py -v -m "not integration"
 
-# 集成测试（需已 build 索引并配置本地模型）
+# RAG 切片准确性集成（需已 build 索引）
+python -m pytest tests/test_rag_qa_integration.py -v -m integration
+
+# 6 月数据导入回归（MySQL 订单 + RAG 向量库 + 4–5 月历史不受影响）
+python -m pytest tests/test_june_data_integration.py -v
+
+# Agentic Search 全链路集成（需 DEV_AGI 凭证 + RAG build + MySQL）
 pytest -m integration
 ```
+
+主要测试文件：
+
+| 文件 | 说明 |
+| --- | --- |
+| `test_langgraph_search_*.py` | Agentic Search 编排、SQS 防假通过 |
+| `test_rag_qa_*.py` | RAG 扫描/切片/检索/集成（24 条切片用例） |
+| `test_june_data_integration.py` | 6 月 MySQL + RAG 导入与历史回归（15 条） |
+| `june_data_cases.py` / `rag_integration_helpers.py` | 6 月用例常量与共享断言 |
+| `test_meituan_assistant_tools.py` | nanobot 配置、SOUL、钉钉文案 |
 
 ---
 
@@ -427,7 +451,15 @@ meituan_assistant.py (nanobot AgentLoop)
 
 **RAG 检索无结果**
 
-确认已执行 `python data/rag/rag_qa.py build`，且 `config.toml` 中 `scan_root`、`build_stages` 与本地 `美团/` 目录一致。
+确认已执行 `python data/rag/rag_qa.py build --stages`，且 `config.toml` 中 `scan_root`、`build_stages` 与本地 `美团/` 目录一致。新增月份文件后需对该阶段重新 `build --stage ... --force-stage` 或增量建库。
+
+**验证 6 月数据是否导入正常**
+
+```powershell
+python -m pytest tests/test_june_data_integration.py -v
+```
+
+通过即表示 6 月 MySQL 与 RAG 均已就绪，且 4–5 月历史数据未被破坏。
 
 **SQL 查询失败**
 

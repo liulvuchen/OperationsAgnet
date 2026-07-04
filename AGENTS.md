@@ -10,58 +10,45 @@
 
 | 路标 | 路径 |
 |------|------|
-| 主入口（CLI / Gradio / Gateway） | `agent/meituan_assistant.py` |
-| nanobot 配置与 SOUL 生成 | `agent/nanobot_config.py` |
-| 工作区 / 系统提示 | `agent/nanobot_workspace/`（`SOUL.md`） |
+| 主入口 | `agent/meituan_assistant.py`（`--mode cli` \| `web` \| `gateway`） |
+| nanobot / SOUL | `agent/nanobot_config.py`、`agent/nanobot_workspace/SOUL.md` |
 | 业务工具 | `agent/tools.py` → `agentic_search`、`search_native_rag`、`query_operations_db` |
-
-运行模式：`--mode cli` | `web` | `gateway`（钉钉 Stream，端口见 `config.toml` → `gateway_port`）。
 
 ## 核心模块
 
 | 能力 | 实现 | 规格 |
 |------|------|------|
-| Agentic Search（LangGraph） | `agent/agentic_search.py` | `spec/agentic_search.md` |
-| COT 推理协议（二 + 三） | `prompt.yaml` → `operations_agent.cot_protocol`、`agentic_search.rewrite_structured_*` | `spec/cot_protocol.md` |
-| RAG 知识库 | `data/rag/rag_qa.py` | `spec/rag_qa.md` |
-| 订单库 Text-to-SQL | `data/sql/sql_vanna.py` | `spec/sql_vanna.md` |
+| Agentic Search | `agent/agentic_search.py` | `spec/agentic_search.md` |
+| COT 协议 | `prompt.yaml`（`operations_agent.cot_protocol`、`agentic_search.rewrite_structured_*`） | `spec/cot_protocol.md` |
+| RAG | `data/rag/rag_qa.py` | `spec/rag_qa.md` |
+| Text-to-SQL | `data/sql/sql_vanna.py` | `spec/sql_vanna.md` |
 
 ## 数据层
 
 | 路标 | 路径 |
 |------|------|
-| 原始报表 | `美团/`（本地，通常不入库） |
-| 清洗脚本 | `data/read_*.py` |
-| 清洗规格 | `spec/data_cleaning.md`、`spec/数据.md` |
-| 订单导入 | `data/import_order_data_to_mysql.py` |
-| RAG 索引 | `data/rag/faiss_index/`、`lancedb_data/` |
-| SQL 向量库 | `data/sql/lancedb_data/` |
+| 原始报表 | `美团/`（RAG 用，排除 `订单数据/`） |
+| 订单 CSV | `美团/订单数据/` → `data/import_order_data_to_mysql.py` → MySQL |
+| 清洗 | `data/read_*.py`；规格 `spec/data_cleaning.md`、`spec/数据.md` |
+| RAG 索引 | `data/rag/faiss_index/`、`data/rag/lancedb_data/` |
+| SQL 向量库 | `data/sql/lancedb_data/`（与 RAG 独立） |
 
-业务表见 `config.toml`：`order_product_item`、`order_after_sales`、`order_problem`、`data_import_log`。
+MySQL 表：`order_product_item`、`order_after_sales`、`order_problem`、`data_import_log`（`config.toml` → `business_tables`）。
 
-## 配置
+## 配置与钉钉
 
 - `config.toml`：`[rag_qa]`、`[vanna_sql]`、`[agentic_search]`、`[nanobot_agent]`、`[nanobot_agent.dingtalk]`
-- `prompt.yaml`：LLM 提示词（含 `operations_agent.cot_protocol`、钉钉忙时/引用文案）
-- `language.yaml`：Vanna Web 文案
-- `prompt.md`：开发任务备忘
-
-## 钉钉 Gateway 要点
-
-- 配置：`config.toml` → `[nanobot_agent.dingtalk]`（`group_user_isolation` 群聊按成员隔离）
-- 凭证：`client_secret` 优先环境变量 `DINGTALK_CLIENT_SECRET`
-- 行为 patch：`meituan_assistant.py`（忙时锁、引用回复）；`tools.py`（ETA、`format_dingtalk_group_quote_reply`）
-- 仅保留**单实例** gateway，避免多进程争抢 Stream
-
-## 外部依赖
-
-- LLM：AGICTO（`DEV_AGI_API_KEY`、`DEV_AGI_URL`，参考 `at/DEV_AGI进行LLM请求.py`）
-- MySQL：`operationsdb`（`MYSQL_*`）
-- 本地模型：`bge-m3`、`bge-reranker-base`（路径在 `config.toml`）
+- `prompt.yaml` / `language.yaml`；开发备忘 `prompt.md`
+- 钉钉：`group_user_isolation` 群聊按人隔离；`DINGTALK_CLIENT_SECRET` 优先；**单实例** gateway（`gateway_port` 默认 18790）
 
 ## 测试与启动
 
-- 测试：`tests/`；标记 `integration`、`langgraph`；LangGraph 套件 `test_langgraph_search_*.py`；集成用例 `tests/langgraph_search_integration_cases.py`
-- 启动 Web：`python agent/meituan_assistant.py --mode web --no-rerank-warmup --skip-sql-warmup`
-- 启动钉钉 Gateway：`python agent/meituan_assistant.py --mode gateway --no-rerank-warmup --skip-sql-warmup`
-- 默认 Web：`http://127.0.0.1:7860`；Gateway 健康检查：`http://127.0.0.1:18790/health`
+- 单元：`pytest -m "not integration"`
+- RAG 集成：`tests/test_rag_qa_integration.py`；6 月导入回归：`tests/test_june_data_integration.py`
+- LangGraph：`tests/test_langgraph_search_*.py`；标记 `integration`、`langgraph`
+- Web：`python agent/meituan_assistant.py --mode web --no-rerank-warmup --skip-sql-warmup`（默认 `http://127.0.0.1:7860`）
+- Gateway：同上 `--mode gateway`；健康检查 `http://127.0.0.1:18790/health`
+
+## 外部依赖
+
+LLM：AGICTO（`DEV_AGI_API_KEY`、`DEV_AGI_URL`）。MySQL：`MYSQL_*` → `operationsdb`。本地模型：`bge-m3`、`bge-reranker-base`（`config.toml`）。
