@@ -107,6 +107,34 @@ def build_channels_config(nb_cfg: dict[str, Any]) -> dict[str, Any] | None:
     return result or None
 
 
+def build_mcp_servers_config(nb_cfg: dict[str, Any]) -> dict[str, Any]:
+    """从 config.toml [nanobot_agent.mcp_servers.*] 生成 nanobot tools.mcpServers 段"""
+    raw = nb_cfg.get("mcp_servers") or {}
+    result: dict[str, Any] = {}
+    for name, srv in raw.items():
+        if not isinstance(srv, dict):
+            continue
+        command = str(srv.get("command", "")).strip()
+        if not command:
+            continue
+        env = {str(k): str(v) for k, v in (srv.get("env") or {}).items()}
+        api_key_env = str(srv.get("api_key_env", "AMAP_MAPS_API_KEY"))
+        api_key = os.getenv(api_key_env) or str(srv.get("api_key", "")).strip()
+        if api_key:
+            env["AMAP_MAPS_API_KEY"] = api_key
+        entry: dict[str, Any] = {
+            "command": command,
+            "args": [str(a) for a in (srv.get("args") or [])],
+            "env": env,
+        }
+        if srv.get("type"):
+            entry["type"] = str(srv["type"])
+        if srv.get("enabled_tools"):
+            entry["enabledTools"] = list(srv["enabled_tools"])
+        result[str(name)] = entry
+    return result
+
+
 def write_workspace_files(workspace: Path) -> None:
     """写入 nanobot workspace 引导文件"""
     workspace.mkdir(parents=True, exist_ok=True)
@@ -154,6 +182,9 @@ def build_nanobot_config_dict() -> dict[str, Any]:
             "restrictToWorkspace": bool(nb_cfg.get("restrict_to_workspace", True)),
         },
     }
+    mcp_servers = build_mcp_servers_config(nb_cfg)
+    if mcp_servers:
+        config["tools"]["mcpServers"] = mcp_servers
     channels = build_channels_config(nb_cfg)
     if channels:
         config["channels"] = channels

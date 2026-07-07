@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""6 月 MySQL 订单库与 RAG 向量库导入/回归 TDD 测试"""
+"""6 月 MySQL 订单库与 RAG 向量库导入/回归 TDD 测试
+
+统一 TDD 入口已合并至 test_data_import_tdd.py；本文件保留向后兼容。
+"""
 
 from __future__ import annotations
 

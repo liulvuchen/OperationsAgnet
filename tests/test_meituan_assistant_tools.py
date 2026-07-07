@@ -88,6 +88,10 @@ class TestNanobotConfigBridge:
         assert dt["enabled"] is True
         assert dt["clientId"]
         assert dt["allowFrom"]
+        amap = cfg["tools"]["mcpServers"]["amap-maps"]
+        assert amap["command"] == "npx"
+        assert "@amap/amap-maps-mcp-server" in amap["args"]
+        assert amap["env"]["AMAP_MAPS_API_KEY"]
 
     def test_build_system_prompt_contains_routing(self):
         from nanobot_config import build_system_prompt

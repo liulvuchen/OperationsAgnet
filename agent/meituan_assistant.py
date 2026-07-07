@@ -99,6 +99,8 @@ TOOL_LABELS: dict[str, str] = {
 
 
 def _tool_label(name: str) -> str:
+    if name.startswith("mcp_amap-maps_"):
+        return "高德地图 MCP"
     return TOOL_LABELS.get(name, name)
 
 

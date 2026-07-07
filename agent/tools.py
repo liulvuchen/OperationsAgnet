@@ -115,7 +115,7 @@ def _dingtalk_busy_eta_config() -> dict[str, int]:
             out[str(key)] = max(5, int(value))
         except (TypeError, ValueError):
             continue
-    return out or {"default": 60, "agentic_search": 90, "search_native_rag": 45, "query_operations_db": 50, "simple": 30}
+    return out or {"default": 60, "agentic_search": 90, "search_native_rag": 45, "query_operations_db": 50, "simple": 30, "amap_mcp": 45}
 
 
 def estimate_dingtalk_query_seconds(question: str) -> int:
@@ -126,6 +126,9 @@ def estimate_dingtalk_query_seconds(question: str) -> int:
         return cfg.get("default", 60)
     sql_hints = ("订单", "退款", "售后", "统计", "销售额", "销量", "数量", "订单号", "SKU")
     rag_hints = ("曝光", "流量", "动销", "类目", "报表", "趋势", "转化", "入店")
+    map_hints = ("地图", "路线", "天气", "导航", "步行", "骑行", "驾车", "公交", "地铁", "POI", "地址", "攻略", "一日游")
+    if any(h in q for h in map_hints) and not any(h in q for h in sql_hints + rag_hints):
+        return cfg.get("amap_mcp", cfg.get("default", 60))
     if any(h in q for h in sql_hints):
         return cfg.get("agentic_search", cfg.get("default", 60))
     if any(h in q for h in rag_hints):
@@ -146,12 +149,16 @@ def _refine_dingtalk_eta_from_checkpoint(estimated_total_sec: int, checkpoint: d
         tool_name = str(fn.get("name") or "").strip()
         if tool_name and tool_name in cfg:
             return cfg[tool_name]
+        if tool_name and tool_name.startswith("mcp_amap-maps_"):
+            return cfg.get("amap_mcp", cfg.get("default", 60))
     assistant_msg = checkpoint.get("assistant_message") or {}
     for call in assistant_msg.get("tool_calls") or []:
         fn = call.get("function") or {}
         tool_name = str(fn.get("name") or "").strip()
         if tool_name and tool_name in cfg:
             return cfg[tool_name]
+        if tool_name and tool_name.startswith("mcp_amap-maps_"):
+            return cfg.get("amap_mcp", cfg.get("default", 60))
     return estimated_total_sec
 
 

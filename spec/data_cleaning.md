@@ -1,6 +1,6 @@
 # data_cleaning 模块行为规格说明
 
-> 美团运营报表数据清洗方案设计文档，用于后续 `data/read_*.py` 实现与变更对照。  
+> 美团运营报表数据清洗方案设计文档，用于后续 [`data/read_*.py`](../data/read_common.py) 实现与变更对照。  
 > 涉及技术栈：pandas、openpyxl（商品列表 XLSX）、UTF-8/GBK 编码兼容、原子写盘。  
 > **本文档仅描述方案，不包含代码实现。**
 
@@ -10,9 +10,9 @@
 
 | 项目 | 说明 |
 | --- | --- |
-| 公共源文件 | `data/read_common.py` |
-| 业务脚本 | `data/read_product_list.py`、`data/read_category_sales.py`、`data/read_review_data.py`、`data/read_store_finance_detail.py`、`data/read_store_transaction_detail.py`、`data/read_traffic_channel_detail.py`、`data/read_store_traffic_detail.py`、`data/read_order_product_data.py`、`data/read_after_sales_order_data.py` |
-| 业务目标 | 对 `美团/` 文件夹内导出的 CSV / XLSX 原始报表进行**标准化清洗**，为 RAG 建库（`data/rag/rag_qa.py`）与 MySQL 导入（`data/import_order_data_to_mysql.py`）提供干净数据源 |
+| 公共源文件 | [`data/read_common.py`](../data/read_common.py) |
+| 业务脚本 | [`read_product_list.py`](../data/read_product_list.py)、[`read_category_sales.py`](../data/read_category_sales.py)、[`read_review_data.py`](../data/read_review_data.py)、[`read_store_finance_detail.py`](../data/read_store_finance_detail.py)、[`read_store_transaction_detail.py`](../data/read_store_transaction_detail.py)、[`read_traffic_channel_detail.py`](../data/read_traffic_channel_detail.py)、[`read_store_traffic_detail.py`](../data/read_store_traffic_detail.py)、[`read_order_product_data.py`](../data/read_order_product_data.py)、[`read_after_sales_order_data.py`](../data/read_after_sales_order_data.py) |
+| 业务目标 | 对 `美团/` 文件夹内导出的 CSV / XLSX 原始报表进行**标准化清洗**，为 RAG 建库（[`data/rag/rag_qa.py`](../data/rag/rag_qa.py)）与 MySQL 导入（[`data/import_order_data_to_mysql.py`](../data/import_order_data_to_mysql.py)）提供干净数据源 |
 | 核心模式 | **公共工具复用 + 按目录批量扫描 + 幂等清洗 + 原地覆盖写回** |
 | 数据来源 | 本地 `美团/` 目录下的原始导出文件 |
 | 交互形式 | **命令行 CLI**（各脚本独立 `python data/read_xxx.py` 入口） |
@@ -33,14 +33,14 @@ flowchart LR
     Save --> Downstream[RAG 建库 / MySQL 导入]
 ```
 
-**模块边界**：本模块**仅**清洗本地文件并原地覆盖，不连接数据库、不生成向量、不调用 LLM。订单 MySQL 导入由 `data/import_order_data_to_mysql.py` 单独负责，复用订单类清洗函数。
+**模块边界**：本模块**仅**清洗本地文件并原地覆盖，不连接数据库、不生成向量、不调用 LLM。订单 MySQL 导入由 [`data/import_order_data_to_mysql.py`](../data/import_order_data_to_mysql.py) 单独负责，复用订单类清洗函数。
 
 **下游消费者**：
 
 | 下游模块 | 使用的清洗函数 / 工具 |
 | --- | --- |
-| `import_order_data_to_mysql.py` | `read_csv_file`、`detect_source_encoding`、`clean_order_product_data`、`clean_after_sales_order_data` |
-| `rag_qa.py` | 消费清洗后的 CSV / MD / XLSX（`美团/订单数据/**` excluded） |
+| [`import_order_data_to_mysql.py`](../data/import_order_data_to_mysql.py) | `read_csv_file`、`detect_source_encoding`、`clean_order_product_data`、`clean_after_sales_order_data` |
+| [`rag_qa.py`](../data/rag/rag_qa.py) | 消费清洗后的 CSV / MD / XLSX（`美团/订单数据/**` excluded） |
 
 ### 1.2 脚本类型划分
 
@@ -75,15 +75,15 @@ flowchart TB
 
 | 脚本 | 扫描目录 | 文件类型 | 输出 |
 | --- | --- | --- | --- |
-| `read_product_list.py` | `美团/商品列表.xlsx` | XLSX | 原地覆盖 XLSX |
-| `read_category_sales.py` | `美团/商品数据/商品分类销售/` | CSV | 同目录 `.md` |
-| `read_review_data.py` | `美团/服务数据/评价数据/` | CSV | 原地覆盖 CSV |
-| `read_store_finance_detail.py` | `美团/交易数据/门店财务明细/` | CSV | 原地覆盖 CSV |
-| `read_store_transaction_detail.py` | `美团/交易数据/门店成交明细/` | CSV | 原地覆盖 CSV |
-| `read_traffic_channel_detail.py` | `美团/流量数据/流量渠道明细/` | CSV | 原地覆盖 CSV |
-| `read_store_traffic_detail.py` | `美团/流量数据/门店流量明细/` | CSV | 原地覆盖 CSV |
-| `read_order_product_data.py` | `美团/订单数据/商品数据/` | CSV | 原地覆盖 CSV |
-| `read_after_sales_order_data.py` | `美团/订单数据/售后订单数据/` | CSV | 原地覆盖 CSV |
+| [`read_product_list.py`](../data/read_product_list.py) | `美团/商品列表.xlsx` | XLSX | 原地覆盖 XLSX |
+| [`read_category_sales.py`](../data/read_category_sales.py) | `美团/商品数据/商品分类销售/` | CSV | 同目录 `.md`，成功后删除源 CSV |
+| [`read_review_data.py`](../data/read_review_data.py) | `美团/服务数据/评价数据/` | CSV | 原地覆盖 CSV |
+| [`read_store_finance_detail.py`](../data/read_store_finance_detail.py) | `美团/交易数据/门店财务明细/` | CSV | 原地覆盖 CSV |
+| [`read_store_transaction_detail.py`](../data/read_store_transaction_detail.py) | `美团/交易数据/门店成交明细/` | CSV | 原地覆盖 CSV |
+| [`read_traffic_channel_detail.py`](../data/read_traffic_channel_detail.py) | `美团/流量数据/流量渠道明细/` | CSV | 原地覆盖 CSV |
+| [`read_store_traffic_detail.py`](../data/read_store_traffic_detail.py) | `美团/流量数据/门店流量明细/` | CSV | 原地覆盖 CSV |
+| [`read_order_product_data.py`](../data/read_order_product_data.py) | `美团/订单数据/商品数据/` | CSV | 原地覆盖 CSV |
+| [`read_after_sales_order_data.py`](../data/read_after_sales_order_data.py) | `美团/订单数据/售后订单数据/` | CSV | 原地覆盖 CSV |
 
 ### 2.2 批量扫描规则
 
@@ -92,7 +92,7 @@ flowchart TB
 | 匹配方式 | `Path.glob("*.csv")`，仅当前目录，不递归子目录 |
 | 排序 | 按文件名升序 |
 | 空目录 | 打印「未找到 CSV 文件」并退出 |
-| XLSX | 仅 `read_product_list.py` 处理单文件 |
+| XLSX | 仅 [`read_product_list.py`](../data/read_product_list.py) 处理单文件 |
 | 项目根 | `PROJECT_ROOT = Path(__file__).parent.parent`（即 `OperationsAgnet/`） |
 
 ### 2.3 门店元数据
@@ -168,6 +168,8 @@ flowchart TB
 
 ### 3.5 商品列表 XLSX 特殊规则
 
+脚本：[`read_product_list.py`](../data/read_product_list.py)
+
 | 步骤 | 说明 |
 | --- | --- |
 | 数据起始行检测 | `detect_data_start_index`（见下表） |
@@ -187,7 +189,9 @@ flowchart TB
 
 ### 3.6 商品分类销售 CSV → MD 转换
 
-**目的**：生成层次化 Markdown，供 `rag_qa` MD 切片（§3.4 rag_qa spec）使用。
+脚本：[`read_category_sales.py`](../data/read_category_sales.py)
+
+**目的**：生成层次化 Markdown，供 [`rag_qa.py`](../data/rag/rag_qa.py) MD 切片（§3.4 [`rag_qa.md`](rag_qa.md) spec）使用。
 
 **输入列**（必需）：
 
@@ -223,7 +227,7 @@ flowchart TB
 
 **写文件**：`write_text(..., encoding="utf-8")` 直接覆盖（无 tmp 原子写）。
 
-**说明**：商品分类**写 MD 不洗 CSV**；rag_qa 切片读 MD，保留 CSV 原始导出备查。
+**说明**：商品分类**写 MD 不洗 CSV**；MD 导出成功后**删除源 CSV**，避免 rag_qa 重复索引；rag_qa 切片仅读 MD。
 
 ### 3.7 脏数据检测（needs_save 辅助）
 
@@ -304,7 +308,7 @@ sequenceDiagram
 
 ### 5.1 报表 CSV 通用流水线
 
-适用：`read_review_data.py`、`read_store_finance_detail.py`、`read_store_transaction_detail.py`、`read_traffic_channel_detail.py`、`read_store_traffic_detail.py`
+适用：[`read_review_data.py`](../data/read_review_data.py)、[`read_store_finance_detail.py`](../data/read_store_finance_detail.py)、[`read_store_transaction_detail.py`](../data/read_store_transaction_detail.py)、[`read_traffic_channel_detail.py`](../data/read_traffic_channel_detail.py)、[`read_store_traffic_detail.py`](../data/read_store_traffic_detail.py)
 
 ```mermaid
 flowchart TB
@@ -322,13 +326,15 @@ flowchart TB
 
 | 脚本 | 日期列 |
 | --- | --- |
-| `read_review_data.py` | `评价提交日期` |
-| `read_store_finance_detail.py` | `开始时间`, `结束时间` |
-| `read_store_transaction_detail.py` | `开始日期`, `结束日期` |
-| `read_traffic_channel_detail.py` | `日期` |
-| `read_store_traffic_detail.py` | `日期` |
+| [`read_review_data.py`](../data/read_review_data.py) | `评价提交日期` |
+| [`read_store_finance_detail.py`](../data/read_store_finance_detail.py) | `开始时间`, `结束时间` |
+| [`read_store_transaction_detail.py`](../data/read_store_transaction_detail.py) | `开始日期`, `结束日期` |
+| [`read_traffic_channel_detail.py`](../data/read_traffic_channel_detail.py) | `日期` |
+| [`read_store_traffic_detail.py`](../data/read_store_traffic_detail.py) | `日期` |
 
 ### 5.2 订单商品数据流水线
+
+脚本：[`read_order_product_data.py`](../data/read_order_product_data.py)
 
 ```mermaid
 flowchart TB
@@ -343,6 +349,8 @@ flowchart TB
 
 ### 5.3 售后订单数据流水线
 
+脚本：[`read_after_sales_order_data.py`](../data/read_after_sales_order_data.py)
+
 ```mermaid
 flowchart TB
     A[run_csv_batch] --> B[read_csv_file]
@@ -355,6 +363,8 @@ flowchart TB
 
 ### 5.4 商品分类销售 MD 导出流水线
 
+脚本：[`read_category_sales.py`](../data/read_category_sales.py)
+
 ```mermaid
 flowchart TB
     A[扫描 CSV_DIR] --> B[read_csv_file]
@@ -362,9 +372,12 @@ flowchart TB
     C --> D[parse_category_name]
     D --> E[export_category_sales_md]
     E --> F[write_text UTF-8]
+    F --> G[unlink 删除源 CSV]
 ```
 
 ### 5.5 商品列表 XLSX 流水线
+
+脚本：[`read_product_list.py`](../data/read_product_list.py)
 
 ```mermaid
 flowchart TB
@@ -377,7 +390,7 @@ flowchart TB
 
 ### 5.6 各脚本算法明细
 
-#### 5.6.1 售后订单 — `read_after_sales_order_data.py`
+#### 5.6.1 售后订单 — [`read_after_sales_order_data.py`](../data/read_after_sales_order_data.py)
 
 | 项目 | 值 |
 | --- | --- |
@@ -392,7 +405,7 @@ flowchart TB
 
 **needs_save**：源编码非 UTF-8 / 存在待删相同列 / 仍含 `\t`
 
-#### 5.6.2 订单商品 — `read_order_product_data.py`
+#### 5.6.2 订单商品 — [`read_order_product_data.py`](../data/read_order_product_data.py)
 
 | 项目 | 值 |
 | --- | --- |
@@ -430,17 +443,17 @@ run_csv_batch(
 
 ### 6.1 命令一览
 
-| 命令 | 功能 |
-| --- | --- |
-| `python data/read_product_list.py` | 清洗商品列表 XLSX 并打印前 20 行 |
-| `python data/read_category_sales.py` | 批量 CSV → MD 导出 |
-| `python data/read_review_data.py` | 批量清洗评价数据 CSV |
-| `python data/read_store_finance_detail.py` | 批量清洗门店财务明细 CSV |
-| `python data/read_store_transaction_detail.py` | 批量清洗门店成交明细 CSV |
-| `python data/read_traffic_channel_detail.py` | 批量清洗流量渠道明细 CSV |
-| `python data/read_store_traffic_detail.py` | 批量清洗门店流量明细 CSV |
-| `python data/read_order_product_data.py` | 批量清洗订单商品数据 CSV |
-| `python data/read_after_sales_order_data.py` | 批量清洗售后订单数据 CSV |
+| 命令 | 脚本 | 功能 |
+| --- | --- | --- |
+| `python data/read_product_list.py` | [`read_product_list.py`](../data/read_product_list.py) | 清洗商品列表 XLSX 并打印前 20 行 |
+| `python data/read_category_sales.py` | [`read_category_sales.py`](../data/read_category_sales.py) | 批量 CSV → MD 导出，成功后删除源 CSV |
+| `python data/read_review_data.py` | [`read_review_data.py`](../data/read_review_data.py) | 批量清洗评价数据 CSV |
+| `python data/read_store_finance_detail.py` | [`read_store_finance_detail.py`](../data/read_store_finance_detail.py) | 批量清洗门店财务明细 CSV |
+| `python data/read_store_transaction_detail.py` | [`read_store_transaction_detail.py`](../data/read_store_transaction_detail.py) | 批量清洗门店成交明细 CSV |
+| `python data/read_traffic_channel_detail.py` | [`read_traffic_channel_detail.py`](../data/read_traffic_channel_detail.py) | 批量清洗流量渠道明细 CSV |
+| `python data/read_store_traffic_detail.py` | [`read_store_traffic_detail.py`](../data/read_store_traffic_detail.py) | 批量清洗门店流量明细 CSV |
+| `python data/read_order_product_data.py` | [`read_order_product_data.py`](../data/read_order_product_data.py) | 批量清洗订单商品数据 CSV |
+| `python data/read_after_sales_order_data.py` | [`read_after_sales_order_data.py`](../data/read_after_sales_order_data.py) | 批量清洗售后订单数据 CSV |
 
 ### 6.2 控制台输出约定
 
@@ -469,7 +482,7 @@ CSV: {文件名}
 **商品分类销售**：
 
 ```
-CSV: {csv名}
+CSV: {csv名}（已删除）
 MD:  {md名}
 数据行: {n} | 一级类目: {n1} | 二级类目: {n2}
 ...
@@ -513,7 +526,7 @@ CSV: 20260401-20260430-....csv
 
 模块按职责划分为 4 个业务域。
 
-### 7.1 公共工具域（`read_common.py`）
+### 7.1 公共工具域（[`read_common.py`](../data/read_common.py)）
 
 | 方法 | 职责 |
 | --- | --- |
@@ -536,7 +549,7 @@ CSV: 20260401-20260430-....csv
 
 **常量**：`PROJECT_ROOT`、`KEEP_SAME_COLUMNS`
 
-### 7.2 商品列表域（`read_product_list.py`）
+### 7.2 商品列表域（[`read_product_list.py`](../data/read_product_list.py)）
 
 | 方法 | 职责 |
 | --- | --- |
@@ -544,7 +557,7 @@ CSV: 20260401-20260430-....csv
 | `clean_product_list()` | 完整清洗并写回 |
 | `main()` | CLI 入口 + 前 20 行预览 |
 
-### 7.3 商品分类销售域（`read_category_sales.py`）
+### 7.3 商品分类销售域（[`read_category_sales.py`](../data/read_category_sales.py)）
 
 | 方法 | 职责 |
 | --- | --- |
@@ -563,13 +576,13 @@ CSV: 20260401-20260430-....csv
 
 | 脚本 | clean_fn | needs_save_fn |
 | --- | --- | --- |
-| `read_review_data.py` | `clean_date_column_report(DATE_COLUMNS)` | `make_date_clean_needs_save(DATE_COLUMNS)` |
-| `read_store_finance_detail.py` | 同上 | 同上 |
-| `read_store_transaction_detail.py` | 同上 | 同上 |
-| `read_traffic_channel_detail.py` | 同上 | 同上 |
-| `read_store_traffic_detail.py` | 同上 | 同上 |
-| `read_order_product_data.py` | `clean_order_product_data` | 自定义 `needs_save` |
-| `read_after_sales_order_data.py` | `clean_after_sales_order_data` | 自定义 `needs_save` |
+| [`read_review_data.py`](../data/read_review_data.py) | `clean_date_column_report(DATE_COLUMNS)` | `make_date_clean_needs_save(DATE_COLUMNS)` |
+| [`read_store_finance_detail.py`](../data/read_store_finance_detail.py) | 同上 | 同上 |
+| [`read_store_transaction_detail.py`](../data/read_store_transaction_detail.py) | 同上 | 同上 |
+| [`read_traffic_channel_detail.py`](../data/read_traffic_channel_detail.py) | 同上 | 同上 |
+| [`read_store_traffic_detail.py`](../data/read_store_traffic_detail.py) | 同上 | 同上 |
+| [`read_order_product_data.py`](../data/read_order_product_data.py) | `clean_order_product_data` | 自定义 `needs_save` |
+| [`read_after_sales_order_data.py`](../data/read_after_sales_order_data.py) | `clean_after_sales_order_data` | 自定义 `needs_save` |
 
 ### 7.5 方法调用关系
 
@@ -620,15 +633,20 @@ flowchart TB
 
 | 下游模块 | 使用的清洗产出 | 关系 |
 | --- | --- | --- |
-| `data/rag/rag_qa.py` | 清洗后 CSV/XLSX/MD（排除 `美团/订单数据`） | RAG 建库直接扫描 `美团/` |
-| `data/import_order_data_to_mysql.py` | 订单商品/售后 CSV | **导入时调用** `clean_order_product_data`、`clean_after_sales_order_data`，与清洗脚本逻辑一致 |
-| `spec/数据.md` | 商品列表字段说明 | 商品列表清洗后的字段文档 |
+| [`data/rag/rag_qa.py`](../data/rag/rag_qa.py) | 清洗后 CSV/XLSX/MD（排除 `美团/订单数据`） | RAG 建库直接扫描 `美团/` |
+| [`data/import_order_data_to_mysql.py`](../data/import_order_data_to_mysql.py) | 订单商品/售后 CSV | **导入时调用** `clean_order_product_data`、`clean_after_sales_order_data`，与清洗脚本逻辑一致 |
+| [`spec/数据.md`](数据.md) | 商品列表字段说明 | 商品列表清洗后的字段文档 |
 
 **推荐执行顺序**（首次或原始文件更新后）：
 
-1. 运行各 `read_*.py` 完成清洗 / MD 导出
-2. `python data/rag/rag_qa.py build` 建库
-3. `python data/import_order_data_to_mysql.py` 导入订单（若需要 SQL 查询）
+**方式 A — 一键全流程（推荐）**：见 §13 [`run_data_cleaning.py`](../data/run_data_cleaning.py)，清洗 → 建库 → MySQL 导入 → TDD 验证一次完成。
+
+**方式 B — 分步手动**：
+
+1. 运行各 [`read_*.py`](../data/read_common.py)（见 §6.1）完成清洗 / MD 导出
+2. `python data/rag/rag_qa.py build` 建库（[`rag_qa.py`](../data/rag/rag_qa.py)）
+3. `python data/import_order_data_to_mysql.py` 导入订单（[`import_order_data_to_mysql.py`](../data/import_order_data_to_mysql.py)）
+4. 执行 TDD 验证套件（见 §14）
 
 ---
 
@@ -652,11 +670,11 @@ flowchart TB
 | 风险 | 说明 | 建议 |
 | --- | --- | --- |
 | 就地覆盖无备份 | 清洗直接写回原文件 | 首次全量跑前备份 `美团/` |
-| Excel 无原子写 | `read_product_list` 直接 `to_excel` | 关闭 Excel 后执行 |
+| Excel 无原子写 | [`read_product_list.py`](../data/read_product_list.py) 直接 `to_excel` | 关闭 Excel 后执行 |
 | MD 无原子写 | `write_text` 直接覆盖 | 同上 |
 | 全相同列误删 | 报表类会删恒定列（如单店店铺名） | 若需保留，扩展 `keep_same_columns` |
 | 运行路径依赖 | `from read_common import` 需 `data/` 在 sys.path | 从项目根执行 `python data/read_xxx.py` |
-| 问题订单未独立脚本 | `clean_problem_order_data` 仍在 `import_order_data_to_mysql.py` | 后续可迁入 common |
+| 问题订单未独立脚本 | `clean_problem_order_data` 仍在 [`import_order_data_to_mysql.py`](../data/import_order_data_to_mysql.py) | 后续可迁入 common |
 
 ---
 
@@ -664,7 +682,7 @@ flowchart TB
 
 | 决策 | 理由 |
 | --- | --- |
-| 公共逻辑集中到 `read_common.py` | 9 个脚本共享列扫描、编码、写盘逻辑，避免重复 |
+| 公共逻辑集中到 [`read_common.py`](../data/read_common.py) | 9 个脚本共享列扫描、编码、写盘逻辑，避免重复 |
 | 原子写盘（.tmp → replace） | 防止中途失败导致原文件损坏 |
 | 幂等 needs_save 判定 | 重复运行不反复写盘，降低 IO 与文件锁冲突 |
 | 订单店铺列强制保留 | 多门店扩展预留；MySQL 导入需要门店维度 |
@@ -674,9 +692,11 @@ flowchart TB
 | 薄封装脚本模式 | 报表类仅差日期列名，lambda + 工厂函数即可 |
 | 输出统一 UTF-8 | 与 rag_qa 建库、现代工具链一致；GBK 源文件自动转码 |
 | 订单类不删全空列 | 与历史清洗行为一致，避免误删稀疏列 |
-| 商品分类写 MD 不洗 CSV | rag_qa 切片读 MD；保留 CSV 原始导出备查 |
+| 商品分类写 MD 后删 CSV | rag_qa 切片读 MD；删除源 CSV 避免重复索引 |
 | clean 函数返回三元组 | 兼容 `import_order_data_to_mysql.apply_clean` 取 `result[0]` |
 | 5 个报表脚本极简 main | 差异仅在 `DATE_COLUMNS`，逻辑全委托 common |
+| 统一入口 + TDD 门禁 | 新数据导入必须跑通新用例且老用例不退化，避免 silent regression |
+| TDD 用例按月份分文件 | `{month}_data_cases.py` 模板化，与 6 月样板一致，便于复制扩展 |
 
 ---
 
@@ -695,30 +715,255 @@ flowchart TB
 
 ## 12. 相关文件索引
 
-```text
-OperationsAgnet/
-├── data/
-│   ├── read_common.py                 # 公共工具（本规格 §3、§4）
-│   ├── read_after_sales_order_data.py # 售后订单
-│   ├── read_order_product_data.py     # 订单商品
-│   ├── read_store_traffic_detail.py   # 门店流量
-│   ├── read_traffic_channel_detail.py # 流量渠道
-│   ├── read_store_transaction_detail.py
-│   ├── read_store_finance_detail.py
-│   ├── read_review_data.py            # 评价数据
-│   ├── read_category_sales.py         # CSV → MD
-│   ├── read_product_list.py           # 商品列表 Excel
-│   └── import_order_data_to_mysql.py  # 下游：MySQL 导入
-├── 美团/                              # 原始与清洗后数据
-└── spec/
-    ├── data_cleaning.md               # 本文件
-    ├── 数据.md                        # 商品列表字段说明
-    └── rag_qa.md                      # RAG 建库（消费清洗后文件）
-```
+| 文件 | 说明 |
+| --- | --- |
+| [`data/read_common.py`](../data/read_common.py) | 公共工具（本规格 §3、§4） |
+| [`data/read_after_sales_order_data.py`](../data/read_after_sales_order_data.py) | 售后订单 CSV 清洗 |
+| [`data/read_order_product_data.py`](../data/read_order_product_data.py) | 订单商品 CSV 清洗 |
+| [`data/read_store_traffic_detail.py`](../data/read_store_traffic_detail.py) | 门店流量明细 CSV 清洗 |
+| [`data/read_traffic_channel_detail.py`](../data/read_traffic_channel_detail.py) | 流量渠道明细 CSV 清洗 |
+| [`data/read_store_transaction_detail.py`](../data/read_store_transaction_detail.py) | 门店成交明细 CSV 清洗 |
+| [`data/read_store_finance_detail.py`](../data/read_store_finance_detail.py) | 门店财务明细 CSV 清洗 |
+| [`data/read_review_data.py`](../data/read_review_data.py) | 评价数据 CSV 清洗 |
+| [`data/read_category_sales.py`](../data/read_category_sales.py) | 商品分类销售 CSV → MD |
+| [`data/read_product_list.py`](../data/read_product_list.py) | 商品列表 Excel 清洗 |
+| [`data/import_order_data_to_mysql.py`](../data/import_order_data_to_mysql.py) | 下游：MySQL 导入 |
+| [`data/rag/rag_qa.py`](../data/rag/rag_qa.py) | 下游：RAG 建库 |
+| `美团/` | 原始与清洗后数据 |
+| [`spec/data_cleaning.md`](data_cleaning.md) | 本文件 |
+| [`spec/数据.md`](数据.md) | 商品列表字段说明 |
+| [`spec/rag_qa.md`](rag_qa.md) | RAG 建库规格 |
+| [`data/run_data_cleaning.py`](../data/run_data_cleaning.py) | 统一入口：清洗 + 建库 + 导入 + TDD（§13） |
+| [`tests/june_data_cases.py`](../tests/june_data_cases.py) | 6 月 TDD 用例常量（§14 参考模板） |
+| [`tests/data_import_tdd_registry.py`](../tests/data_import_tdd_registry.py) | TDD 月份用例注册表（§14） |
+| [`tests/test_data_import_tdd.py`](../tests/test_data_import_tdd.py) | TDD 统一验证入口（§14） |
+| [`tests/rag_integration_helpers.py`](../tests/rag_integration_helpers.py) | RAG/MySQL 断言公共工具 |
 
 ---
 
-## 13. 变更记录
+## 13. 统一入口脚本（`run_data_cleaning.py`）
+
+> **状态**：已实现。从项目根执行 `python data/run_data_cleaning.py`。
+
+### 13.1 定位
+
+| 项目 | 说明 |
+| --- | --- |
+| 脚本 | [`data/run_data_cleaning.py`](../data/run_data_cleaning.py) |
+| 目标 | 新增/更新 `美团/` 数据后，**一条命令**完成清洗、下游导入与 TDD 验证 |
+| 边界 | 仍只处理 §2.1 已登记的 9 类数据源；未知目录需先新增 `read_*.py` 并注册 |
+
+### 13.2 编排流程
+
+```mermaid
+flowchart TB
+    Start[run_data_cleaning.py] --> Clean[阶段1: 9 个 read_*.py 清洗/MD]
+    Clean --> RAG[阶段2: rag_qa.py build]
+    RAG --> MySQL[阶段3: import_order_data_to_mysql.py]
+    MySQL --> TDD[阶段4: pytest TDD 套件 §14]
+    TDD -->|全绿| Done[完成]
+    TDD -->|失败| Fail[中止并输出失败用例]
+```
+
+**阶段 1 — 数据清洗**（顺序固定，与 §2.1 一致）：
+
+| 序号 | 脚本 | 说明 |
+| --- | --- | --- |
+| 1 | [`read_product_list.py`](../data/read_product_list.py) | 商品列表 XLSX |
+| 2 | [`read_category_sales.py`](../data/read_category_sales.py) | 商品分类 CSV → MD |
+| 3 | [`read_review_data.py`](../data/read_review_data.py) | 评价数据 |
+| 4 | [`read_store_finance_detail.py`](../data/read_store_finance_detail.py) | 门店财务明细 |
+| 5 | [`read_store_transaction_detail.py`](../data/read_store_transaction_detail.py) | 门店成交明细 |
+| 6 | [`read_traffic_channel_detail.py`](../data/read_traffic_channel_detail.py) | 流量渠道明细 |
+| 7 | [`read_store_traffic_detail.py`](../data/read_store_traffic_detail.py) | 门店流量明细 |
+| 8 | [`read_order_product_data.py`](../data/read_order_product_data.py) | 订单商品 |
+| 9 | [`read_after_sales_order_data.py`](../data/read_after_sales_order_data.py) | 售后订单 |
+
+任一子脚本抛异常时：**中止后续阶段**，不执行建库/导入/TDD（避免脏数据写入下游）。
+
+**阶段 2 — RAG 建库**：调用 [`rag_qa.py`](../data/rag/rag_qa.py) `build`（全量或按 `--stages` 增量，与现有 CLI 一致）。
+
+**阶段 3 — MySQL 导入**：调用 [`import_order_data_to_mysql.py`](../data/import_order_data_to_mysql.py) 批量导入订单类 CSV。
+
+**阶段 4 — TDD 验证**：自动执行 §14 定义的 pytest 套件；**全部通过**方视为本次导入成功。
+
+### 13.3 CLI 设计
+
+```bash
+# 全流程（默认）
+python data/run_data_cleaning.py
+
+# 仅清洗，不建库/不导入/不跑测试
+python data/run_data_cleaning.py --clean-only
+
+# 跳过清洗，仅建库 + 导入 + TDD（清洗已完成时）
+python data/run_data_cleaning.py --skip-clean
+
+# 指定 TDD 月份 token（如 202607）；默认跑全部已登记月份套件
+python data/run_data_cleaning.py --tdd-month 202607
+
+# 仅跑 TDD（清洗/建库/导入均已完成时）
+python data/run_data_cleaning.py --tdd-only --tdd-month 202607
+```
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--clean-only` | false | 只执行阶段 1 |
+| `--skip-clean` | false | 跳过阶段 1 |
+| `--skip-rag` | false | 跳过 RAG build |
+| `--skip-mysql` | false | 跳过 MySQL 导入 |
+| `--skip-tdd` | false | 跳过 TDD（调试用，**生产导入不建议**） |
+| `--tdd-month` | 全部 | 文件名日期 token，如 `202607` |
+| `--tdd-only` | false | 仅执行阶段 4 |
+
+### 13.4 控制台输出约定
+
+```
+========== 阶段 1/4: 数据清洗 ==========
+[1/9] read_product_list.py ... OK
+[2/9] read_category_sales.py ... OK
+...
+========== 阶段 2/4: RAG 建库 ==========
+...
+========== 阶段 3/4: MySQL 导入 ==========
+...
+========== 阶段 4/4: TDD 验证 ==========
+pytest tests/test_data_import_tdd.py -k 202607 ... PASSED (12/12)
+全部完成。
+```
+
+任一阶段失败时打印 `阶段 N 失败，已中止`，并以非零 exit code 退出。
+
+---
+
+## 14. TDD 验证方案（红 → 绿 → 重构）
+
+> 新增月份或新批次 `美团/` 数据时，**先写测试、再跑流水线、再修代码**，确保新数据导入成功且历史数据未被破坏。  
+> **参考实现**：[`tests/test_june_data_integration.py`](../tests/test_june_data_integration.py) + [`tests/june_data_cases.py`](../tests/june_data_cases.py)（6 月 202606 样板）。
+
+### 14.1 TDD 循环
+
+```mermaid
+flowchart LR
+    Red[红: 写新月份用例\npytest 预期 FAIL] --> Green[绿: run_data_cleaning\n新用例 PASS]
+    Green --> Refactor[重构: 修复清洗/切片/SQL\n老用例仍 PASS]
+    Refactor --> Red
+```
+
+| 阶段 | 动作 | 通过标准 |
+| --- | --- | --- |
+| **红（Red）** | 在 `tests/{month}_data_cases.py` 新增 token、路径 pattern、search 问题；扩展 `test_data_import_tdd.py` | 未导入前运行 pytest，**新数据相关用例 FAIL**（证明测试有效） |
+| **绿（Green）** | 将新 CSV/XLSX 放入 `美团/` 对应目录，执行 `run_data_cleaning.py` | **新数据用例全部 PASS** |
+| **重构（Refactor）** | 若绿阶段仍有失败，定位 `read_*.py` / `rag_qa` / `import_order` 并修复后重跑 | 新用例 PASS，且 **PRIOR 老数据回归用例仍 PASS** |
+
+**原则**：老数据回归用例（`PRIOR_MONTH_TOKENS`）与新版块完整性用例，**每次导入都必须跑**；仅新月份块可增量追加。
+
+### 14.2 测试分层
+
+| 层级 | ID | pytest 标记 | 验证目标 | 参考用例 |
+| --- | --- | --- | --- | --- |
+| A | 索引完整性 | 无 / 快速 | Faiss / metadata / LanceDB 计数一致；chunk_id 无重复 | `test_rag_storage_counts_consistent` |
+| B | **新数据导入** | `@pytest.mark.integration`（MySQL 部分） | 新月份源文件已 indexed；chunk 数 > 0；MySQL 行数 > 0；`data_import_log` 有 success | `test_rag_june_*`、`test_mysql_june_*` |
+| C | **老数据回归** | `@pytest.mark.integration` | 历史月份 token 源文件仍在索引中；MySQL 历史 `order_date` / `source_file` 行数 > 0 | `test_rag_prior_month_*`、`test_mysql_prior_month_*` |
+| D | 检索回归 | `@pytest.mark.integration` | 新月份 search 命中预期源；**历史种子问题**仍能命中旧源文件 | `test_june_search_cases`、`test_april_seed_still_works` |
+
+**执行策略**：
+
+```bash
+# 快速层（无需 LLM rerank，秒级）— 每次导入必跑
+pytest tests/test_data_import_tdd.py -m "not integration" -k "202607 or storage"
+
+# 全链路层（需已 build 索引、MySQL、bge 模型）— 导入后必跑
+pytest tests/test_data_import_tdd.py -m integration -k "202607"
+```
+
+TDD 失败时 `run_data_cleaning.py` **整体视为失败**，即使清洗/建库/导入步骤本身未抛异常。
+
+### 14.3 新月份用例模板（`{month}_data_cases.py`）
+
+以 6 月样板抽象，新增月份（如 7 月 `202607`）需定义：
+
+| 常量 | 示例（6 月） | 说明 |
+| --- | --- | --- |
+| `{MONTH}_FILE_TOKEN` | `"202606"` | 文件名日期前缀 `YYYYMM` |
+| `{MONTH}_DATE_RANGE` | `"20260601-20260630"` | 完整日期区间 |
+| `{MONTH}_ORDER_DATE_START/END` | `2026-06-01` ~ `2026-06-30` | MySQL `order_date` 范围 |
+| `{MONTH}_RAG_SOURCE_PATTERNS` | `[["商品销售","202606"], ...]` | 七类 RAG 源路径 AND 匹配 |
+| `{MONTH}_SEARCH_CASES` | 见 [`june_data_cases.py`](../tests/june_data_cases.py) | 至少 1 条全链路 search |
+| `PRIOR_MONTH_TOKENS` | `["202604","202605"]` | **老数据**文件名 token 列表 |
+| `PRIOR_MYSQL_DATE_RANGES` | 4 月、5 月日期区间 | MySQL 历史行数断言 |
+| `{PRIOR}_SEED_REGRESSION_CASE` | 4 月胶带胶水 | 历史检索不被新数据破坏 |
+
+**新数据导入成功 — 最低断言清单**（层级 B）：
+
+1. RAG：`{MONTH}_RAG_SOURCE_PATTERNS` 每类路径至少 1 个 chunk
+2. RAG：含 `{MONTH}_FILE_TOKEN` 的 metadata 非空
+3. MySQL（若有订单 CSV）：`order_product_item` 在 `{MONTH}_ORDER_DATE_*` 内行数 > 0
+4. MySQL：`data_import_log` 存在含 `{MONTH}_FILE_TOKEN` 的 `status='success'` 记录
+5. MySQL：新文件 `source_file` 的 `order_date` 不越界到其它月份
+
+**老数据不受影响 — 最低断言清单**（层级 C + D）：
+
+1. RAG：每个 `PRIOR_MONTH_TOKENS` 在 metadata 中仍有源文件且 chunk > 0
+2. RAG：同文件内无异常 text 重复（[`assert_no_duplicate_text_in_files`](../tests/rag_integration_helpers.py)）
+3. MySQL：每个 `PRIOR_MYSQL_DATE_RANGES` 区间行数 > 0
+4. MySQL：每个 `PRIOR_MONTH_TOKENS` 的 `source_file` 记录数 > 0
+5. Search：至少 1 条 `PRIOR_SEED_REGRESSION_CASE` 仍命中历史源文件（如 4 月类目问题）
+
+### 14.4 测试文件规划
+
+| 文件 | 职责 |
+| --- | --- |
+| [`tests/rag_integration_helpers.py`](../tests/rag_integration_helpers.py) | 公共断言：`assert_search_case`、`filter_metadata_by_token` 等 |
+| [`tests/june_data_cases.py`](../tests/june_data_cases.py) | 6 月常量（**模板**） |
+| `tests/{month}_data_cases.py` | 各月份常量（新增月份时复制模板） |
+| [`tests/test_june_data_integration.py`](../tests/test_june_data_integration.py) | 6 月集成测试（**模板**） |
+| `tests/test_data_import_tdd.py` | **统一入口**：参数化加载各 `{month}_data_cases`，供 `run_data_cleaning.py` 调用 |
+
+`test_data_import_tdd.py` 实现后，`run_data_cleaning.py` 阶段 4 等价于：
+
+```bash
+pytest tests/test_data_import_tdd.py -m "not integration" --tb=short -q
+pytest tests/test_data_import_tdd.py -m integration --tb=short -q
+```
+
+可按 `--tdd-month` 过滤 `-k 202607`。
+
+### 14.5 新增月份操作清单（TDD 工作流）
+
+以导入 **202607** 为例：
+
+1. **红**：复制 `june_data_cases.py` → `july_data_cases.py`，改 token / 日期 / pattern / search 问题；在 `test_data_import_tdd.py` 注册 7 月模块
+2. 运行 `pytest tests/test_data_import_tdd.py -k 202607` → 新用例 **FAIL**（预期）
+3. 将 7 月原始文件放入 `美团/` 对应子目录
+4. **绿**：`python data/run_data_cleaning.py --tdd-month 202607`
+5. 确认：7 月用例 **PASS**，4–6 月 PRIOR 用例 **PASS**
+6. **重构**（若失败）：按失败层级回溯 — 清洗脚本 → MD 结构 → `rag_qa build` → MySQL 导入 → 重跑直至全绿
+
+### 14.6 与 pytest 标记的关系
+
+| 标记 | 定义位置 | TDD 中的用途 |
+| --- | --- | --- |
+| （无） | — | 层级 A：索引结构、计数一致性，**不依赖 LLM** |
+| `integration` | [`pytest.ini`](../pytest.ini) | 层级 B/C/D：MySQL 连接、RAG search 全链路 |
+| `langgraph` | [`pytest.ini`](../pytest.ini) | 不在 data_cleaning TDD 范围内 |
+
+日常 CI 可先跑 `pytest -m "not integration"` 做快速回归；完整导入验收必须包含 `-m integration`。
+
+### 14.7 失败诊断指引
+
+| 失败用例类型 | 优先排查 |
+| --- | --- |
+| 新月份 RAG 源文件不存在 | 清洗是否成功；`rag_qa build` 是否扫描到路径；商品分类 CSV 是否已转 MD |
+| 新月份 chunk 为 0 | MD/CSV 内容是否为空；切片规则是否匹配 heading |
+| MySQL 新月份行数为 0 | 订单 CSV 是否在 `美团/订单数据/`；`import_order_data_to_mysql` 日志 |
+| 老月份 chunk / 行数为 0 | **严重**：是否误删/覆盖历史文件；build 是否全量重建丢数据 |
+| 老月份 search 失败 | 新 chunk 是否挤占 rerank；父块/heading 是否被新 MD 破坏 |
+| 同文件 text 重复 | 重复 build 或 CSV+MD 双索引（商品分类应只留 MD） |
+
+---
+
+## 15. 变更记录
 
 | 日期 | 说明 |
 | --- | --- |
@@ -727,7 +972,10 @@ OperationsAgnet/
 | 2026-06-29 | CSV 写出统一 UTF-8 + 临时文件原子替换 + needs_save 跳过 |
 | 2026-06-29 | `import_order_data_to_mysql` 改为从 `read_common` 导入编码/读取工具 |
 | 2026-06-29 | 合并原 `data_clean.md` 独有章节（rag_qa 对照、算法明细、风险、文件索引） |
+| 2026-07-07 | 各脚本名增加可点击跳转链接；商品分类销售 MD 导出后删除源 CSV |
+| 2026-07-07 | §13 统一入口 `run_data_cleaning.py` 规格；§14 TDD 红-绿-重构验证方案（新数据导入 + 老数据回归） |
+| 2026-07-07 | 实现 `run_data_cleaning.py`、`test_data_import_tdd.py`、`data_import_tdd_registry.py` |
 
 ---
 
-*文档版本：与 `data/read_common.py` 及 9 个 `data/read_*.py` 当前实现同步。*
+*文档版本：与 [`data/read_common.py`](../data/read_common.py) 及 §12 所列 9 个 `read_*.py`、`run_data_cleaning.py` 当前实现同步。*

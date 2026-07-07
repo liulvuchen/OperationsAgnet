@@ -1,5 +1,5 @@
 ﻿# -*- coding: utf-8 -*-
-"""读取美团商品分类热销榜 CSV，批量导出层次化 Markdown 供切片使用"""
+"""读取美团商品分类热销榜 CSV，批量导出层次化 Markdown 供切片使用，成功后删除源 CSV"""
 
 import re
 from pathlib import Path
@@ -110,8 +110,9 @@ def process_csv_file(csv_path: Path) -> dict[str, int]:
     date_range = extract_date_range(csv_path)
     df = read_csv_file(csv_path)
     stats = export_category_sales_md(df, md_path, date_range)
+    csv_path.unlink()
 
-    print(f"\nCSV: {csv_path.name}")
+    print(f"\nCSV: {csv_path.name}（已删除）")
     print(f"MD:  {md_path.name}")
     print(f"数据行: {len(df)} | 一级类目: {stats['level1_count']} | 二级类目: {stats['level2_count']}")
     return stats
