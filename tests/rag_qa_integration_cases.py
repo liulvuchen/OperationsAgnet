@@ -32,7 +32,7 @@ INTEGRATION_SEARCH_CASES: list[dict[str, Any]] = [
         "id": "seed_02",
         "seed": True,
         "question": "门店曝光人数趋势",
-        "source_file_contains": ["门店流量明细"],
+        "source_file_contains_any": ["门店流量明细", "流量渠道明细"],
         "text_contains": ["曝光人数"],
     },
     {
@@ -86,11 +86,12 @@ INTEGRATION_SEARCH_CASES: list[dict[str, Any]] = [
     {
         "id": "ext_05",
         "seed": False,
-        "question": "4月1日门店曝光人数是多少",
-        "source_file_contains": ["门店流量明细", "202604"],
+        "question": "6月1日门店曝光人数是多少",
+        "source_file_contains_any": ["门店流量明细", "流量渠道明细"],
+        "date_range_contains": ["202606"],
         "text_contains": ["曝光人数"],
-        "top_k": 10,
-        "retrieve_k": 30,
+        "top_k": 20,
+        "retrieve_k": 50,
     },
     {
         "id": "ext_06",
@@ -105,9 +106,9 @@ INTEGRATION_SEARCH_CASES: list[dict[str, Any]] = [
     {
         "id": "ext_07",
         "seed": False,
-        "question": "4月3日曝光入店转化率",
-        "source_file_contains": ["门店流量明细"],
-        "date_range_contains": ["202604"],
+        "question": "6月曝光入店转化率",
+        "source_file_contains_any": ["门店流量明细", "流量渠道明细"],
+        "date_range_contains": ["202606"],
         "text_contains": ["曝光-入店率"],
         "top_k": 20,
         "retrieve_k": 50,

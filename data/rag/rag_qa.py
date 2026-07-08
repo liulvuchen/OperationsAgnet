@@ -1013,9 +1013,7 @@ def save_persistence(
         pickle.dump(bm25_data, f)
     with paths["stores"].open("wb") as f:
         pickle.dump(stores, f)
-    build_meta = _load_build_meta(paths)
-    build_meta["build_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    build_meta["total_chunks"] = len(page_info)
+    build_meta = _sync_build_meta_from_index(paths)
     _save_build_meta(build_meta, paths)
     global _persistence_cache
     _persistence_cache = None
@@ -1217,6 +1215,59 @@ def _collect_all_chunks(incremental: bool) -> list[ChunkRecord]:
     for c in all_chunks:
         inject_store_metadata(c, store)
     return all_chunks
+
+
+def _count_chunks_by_stage(
+    page_info: list[dict[str, Any]],
+    metadata: dict[str, dict[str, Any]],
+) -> dict[str, int]:
+    """按 build_stages 最长前缀匹配统计各阶段 chunk 数"""
+    stages = sorted(get_build_stages(), key=len, reverse=True)
+    counts: dict[str, int] = {s: 0 for s in stages}
+    unassigned = 0
+    for info in page_info:
+        src = metadata.get(info["chunk_id"], {}).get("source_file", "")
+        matched = False
+        for stage in stages:
+            if _source_matches_stage(src, stage):
+                counts[stage] += 1
+                matched = True
+                break
+        if not matched:
+            unassigned += 1
+    result = {k: v for k, v in counts.items() if v > 0}
+    if unassigned:
+        result["_unassigned"] = unassigned
+    return result
+
+
+def _sync_build_meta_from_index(
+    paths: dict[str, Path] | None = None,
+    build_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """从 Faiss page_info 回填 total_chunks 与 stage_chunk_counts，避免阶段计数漂移"""
+    paths = paths or _faiss_paths()
+    meta = dict(build_meta if build_meta is not None else _load_build_meta(paths))
+    if not paths["index"].exists():
+        meta["total_chunks"] = 0
+        meta["stage_chunk_counts"] = {}
+        return meta
+    persistence = _load_persistence_for_build(paths)
+    if persistence is None:
+        return meta
+    page_info = persistence["page_info"]
+    metadata = persistence["metadata"]
+    meta["total_chunks"] = len(page_info)
+    meta["stage_chunk_counts"] = _count_chunks_by_stage(page_info, metadata)
+    return meta
+
+
+def sync_build_meta(paths: dict[str, Path] | None = None) -> dict[str, Any]:
+    """同步 build_meta.json 与当前索引（CLI 可调用）"""
+    paths = paths or _faiss_paths()
+    meta = _sync_build_meta_from_index(paths)
+    _save_build_meta(meta, paths)
+    return meta
 
 
 def _load_build_meta(paths: dict[str, Path] | None = None) -> dict[str, Any]:
@@ -1451,10 +1502,7 @@ def _mark_stage_completed(
     if stage_prefix not in completed:
         completed.append(stage_prefix)
     build_meta["completed_stages"] = completed
-    counts = dict(build_meta.get("stage_chunk_counts", {}))
-    counts[stage_prefix] = chunk_count
-    build_meta["stage_chunk_counts"] = counts
-    build_meta["total_chunks"] = sum(counts.values())
+    build_meta = _sync_build_meta_from_index(paths, build_meta)
     _save_build_meta(build_meta, paths)
 
 
@@ -1571,11 +1619,8 @@ def delete_index_stage(stage_prefix: str) -> int:
 
     build_meta = _load_build_meta(paths)
     completed = [s for s in build_meta.get("completed_stages", []) if s != stage_prefix]
-    counts = dict(build_meta.get("stage_chunk_counts", {}))
-    counts.pop(stage_prefix, None)
     build_meta["completed_stages"] = completed
-    build_meta["stage_chunk_counts"] = counts
-    build_meta["total_chunks"] = sum(counts.values())
+    build_meta = _sync_build_meta_from_index(paths, build_meta)
     _save_build_meta(build_meta, paths)
 
     msg = f"已清理阶段 {stage_prefix}：删除 {removed} 条 chunk，剩余 {build_meta['total_chunks']} 条"
@@ -1915,7 +1960,7 @@ def ask_llm(question: str, context: str) -> str:
         raise ValueError("缺少 DEV_AGI_API_KEY 或 DEV_AGI_URL 环境变量（参考 at/DEV_AGI进行LLM请求.py）")
 
     cfg = get_rag_qa_config()
-    model = cfg.get("llm_model", "qwen3.6-plus")
+    model = cfg.get("llm_model", "qwen3.7-plus")
     prompts = load_prompts().get("rag_qa", {})
     user_template = prompts.get("user_prompt_template", "{context}\n{question}")
     user_content = user_template.format(context=context, question=question)
@@ -2202,6 +2247,8 @@ def run_cli(argv: list[str] | None = None) -> None:
 
     sub.add_parser("stats", help="索引统计")
 
+    sub.add_parser("sync-meta", help="从当前索引同步 build_meta.json")
+
     search_parser = sub.add_parser("search", help="仅检索调试")
     search_parser.add_argument("question", type=str)
     search_parser.add_argument("--top-k", type=int, default=None)
@@ -2276,6 +2323,12 @@ def run_cli(argv: list[str] | None = None) -> None:
                 print(f"错误: {exc}")
     elif args.command == "stats":
         print_stats()
+    elif args.command == "sync-meta":
+        meta = sync_build_meta()
+        print(
+            f"build_meta 已同步: total_chunks={meta['total_chunks']}, "
+            f"stages={len(meta.get('stage_chunk_counts', {}))}"
+        )
     elif args.command == "delete-stage":
         delete_index_stage(args.stage)
     elif args.command == "search":

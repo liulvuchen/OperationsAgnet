@@ -31,6 +31,7 @@ if sys.platform == "win32":
 
 import asyncio
 import importlib.util
+import re
 import time
 from dataclasses import dataclass
 from functools import lru_cache
@@ -118,6 +119,164 @@ def _dingtalk_busy_eta_config() -> dict[str, int]:
     return out or {"default": 60, "agentic_search": 90, "search_native_rag": 45, "query_operations_db": 50, "simple": 30, "amap_mcp": 45}
 
 
+# 地图类问题意图识别（须调用高德 MCP）
+_MAP_QUERY_HINTS = (
+    "地图",
+    "路线",
+    "导航",
+    "步行",
+    "骑行",
+    "驾车",
+    "公交",
+    "地铁",
+    "POI",
+    "地址",
+    "周边",
+    "附近",
+    "店铺",
+    "便利店",
+    "怎么走",
+    "多久",
+    "距离",
+    "景点",
+    "旅游",
+    "攻略",
+    "一日游",
+    "竞品",
+    "坐标",
+    "公里",
+    "位置",
+    "在哪里",
+    "在什么地方",
+    "在哪边",
+    "什么地方",
+    "换乘",
+    "打车",
+    "配送路线",
+    "到店",
+    "外滩",
+    "豫园",
+    "迪士尼",
+)
+_WEATHER_ONLY_HINTS = (
+    "天气",
+    "降雨",
+    "下雨",
+    "带伞",
+    "温度",
+    "风力",
+    "降温",
+    "高温",
+    "预报",
+)
+_ADDRESS_PATTERN = re.compile(
+    r"(?:\d+号|[\u4e00-\u9fff]{1,12}(?:路|街|巷|弄|公路|大道))"
+)
+
+AMAP_MCP_NUDGE = (
+    "【系统约束】本题涉及地图/位置/POI/路线/周边店铺，你必须在本轮先调用高德地图 MCP"
+    "（mcp_amap-maps_*，如 maps_geo、maps_around_search、maps_text_search、"
+    "maps_direction_* 等）获取真实数据后再回答，禁止凭记忆编造地址、店名或路线。"
+)
+AMAP_MCP_RETRY_MESSAGE = (
+    "【系统约束】你上一轮未调用高德地图 MCP 就回答了地图类问题。"
+    "请立即调用 mcp_amap-maps_* 查询真实 POI/路线后再重新回答用户，禁止编造。"
+)
+OPS_NO_AMAP_NUDGE = (
+    "【系统约束】本题仅查运营报表/服务/评价/流量/类目等数据，未涉及地理位置、"
+    "POI、周边、路线或导航，禁止调用高德地图 MCP（mcp_amap-maps_*），"
+    "只调用 agentic_search 获取证据后再回答。"
+)
+MAX_AMAP_ENFORCE_RETRIES = 1
+
+
+def requires_amap_mcp(question: str) -> bool:
+    """判断用户问题是否须在本轮调用高德地图 MCP"""
+    q = question.strip()
+    if not q:
+        return False
+    has_map_hint = any(h in q for h in _MAP_QUERY_HINTS)
+    has_address = bool(_ADDRESS_PATTERN.search(q))
+    if not has_map_hint and not has_address:
+        return False
+    has_weather = any(h in q for h in _WEATHER_ONLY_HINTS)
+    if has_weather and not has_map_hint and not has_address:
+        return False
+    return True
+
+
+def forbids_amap_mcp(question: str) -> bool:
+    """纯运营/RAG 问题且无地图意图时，禁止调用高德 MCP"""
+    if requires_amap_mcp(question):
+        return False
+    q = question.strip()
+    if not q:
+        return False
+    ops_hints = (
+        "报表",
+        "服务",
+        "评价",
+        "流量",
+        "类目",
+        "SKU",
+        "销售额",
+        "订单",
+        "曝光",
+        "转化",
+        "动销",
+        "退款",
+        "售后",
+        "热销",
+        "成交",
+        "客单价",
+        "访客",
+        "入店",
+        "差评",
+        "好评",
+        "配送",
+        "问题订单",
+        "商品销售",
+        "门店成交",
+    )
+    return any(h in q for h in ops_hints)
+
+
+def augment_message_for_amap(question: str) -> str:
+    """为地图类问题追加高德 MCP 强制调用提示"""
+    q = question.strip()
+    if AMAP_MCP_NUDGE in q:
+        return q
+    return f"{q}\n\n{AMAP_MCP_NUDGE}"
+
+
+def augment_message_ops_no_amap(question: str) -> str:
+    """纯运营报表问题追加禁止高德 MCP 提示"""
+    q = question.strip()
+    if OPS_NO_AMAP_NUDGE in q:
+        return q
+    return f"{q}\n\n{OPS_NO_AMAP_NUDGE}"
+
+
+def build_amap_retry_message() -> str:
+    """地图类问题未调 MCP 时的会话内重试提示"""
+    return AMAP_MCP_RETRY_MESSAGE
+
+
+def amap_tool_was_used(tool_names: list[str], tools: list[Any] | None = None) -> bool:
+    """检查本轮是否已调用高德 MCP 工具"""
+    names = [str(n) for n in tool_names]
+    if tools:
+        for tool in tools:
+            name = str(getattr(tool, "name", tool))
+            if name.startswith("mcp_amap-maps_"):
+                return True
+    for name in names:
+        if name.startswith("mcp_amap-maps_"):
+            return True
+    blob = "\n".join(names).lower()
+    return "mcp_amap" in blob or "amap-maps" in blob
+
+
 def estimate_dingtalk_query_seconds(question: str) -> int:
     """根据问题内容估算当前问题总查询耗时（秒）"""
     cfg = _dingtalk_busy_eta_config()
@@ -126,8 +285,7 @@ def estimate_dingtalk_query_seconds(question: str) -> int:
         return cfg.get("default", 60)
     sql_hints = ("订单", "退款", "售后", "统计", "销售额", "销量", "数量", "订单号", "SKU")
     rag_hints = ("曝光", "流量", "动销", "类目", "报表", "趋势", "转化", "入店")
-    map_hints = ("地图", "路线", "天气", "导航", "步行", "骑行", "驾车", "公交", "地铁", "POI", "地址", "攻略", "一日游")
-    if any(h in q for h in map_hints) and not any(h in q for h in sql_hints + rag_hints):
+    if requires_amap_mcp(q) and not any(h in q for h in sql_hints + rag_hints):
         return cfg.get("amap_mcp", cfg.get("default", 60))
     if any(h in q for h in sql_hints):
         return cfg.get("agentic_search", cfg.get("default", 60))
@@ -259,18 +417,27 @@ def should_apply_dingtalk_quote_reply(metadata: dict[str, Any] | None) -> bool:
     return True
 
 
+def format_user_visible_reply(body: str) -> str:
+    """过滤用户可见回复中的 COT/工具/SQL 泄露（cot_protocol.C1 / agent.C4）"""
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT))
+    from harness.verify.cot_agent import sanitize_user_reply
+
+    return sanitize_user_reply(body)
+
+
 def format_dingtalk_group_quote_reply(sender_name: str, question: str, body: str) -> str:
     """钉钉群聊引用回复：上方为提问人+原问题，下方为机器人正文"""
     prompts = load_operations_agent_prompts()
     sender = sender_name.strip() or "用户"
     q = question.strip()
     if not q:
-        return body.strip()
+        return format_user_visible_reply(body.strip())
     header_tpl = str(prompts.get("dingtalk_group_quote_header") or "{sender_name}({sender_name}):").strip()
     quote_tpl = str(prompts.get("dingtalk_group_quote_line") or "> {question}").strip()
     header = header_tpl.format(sender_name=sender, question=q)
     quote = quote_tpl.format(sender_name=sender, question=q)
-    return f"{header}\n{quote}\n\n{body.strip()}"
+    return f"{header}\n{quote}\n\n{format_user_visible_reply(body.strip())}"
 
 
 def wrap_dingtalk_outbound_content(
@@ -283,14 +450,14 @@ def wrap_dingtalk_outbound_content(
 ) -> str:
     """群聊出站消息统一套用引用回复；单聊保持原样"""
     if not is_dingtalk_group_chat(chat_id):
-        return body
+        return format_user_visible_reply(body)
     if not should_apply_dingtalk_quote_reply(metadata):
-        return body
+        return format_user_visible_reply(body)
     meta = metadata or {}
     sender = sender_name.strip() or str(meta.get("sender_name") or "").strip()
     q = question.strip() or str(meta.get("dingtalk_quote_question") or "").strip()
     if not sender or not q:
-        return body
+        return format_user_visible_reply(body)
     return format_dingtalk_group_quote_reply(sender, q, body)
 
 
@@ -430,10 +597,15 @@ def build_operations_tools() -> list[Tool]:
     ]
 
 
-def register_operations_tools(registry: Any) -> list[str]:
-    """向 nanobot ToolRegistry 注册业务工具"""
+def register_operations_tools(registry: Any, *, agent_mode: bool = True) -> list[str]:
+    """向 nanobot ToolRegistry 注册业务工具
+
+    agent_mode=True（默认）时仅注册 agentic_search，避免 LLM 绕过跨源编排直连底层工具。
+    agent_mode=False 时注册全部三工具，供调试与单元测试直连后端。
+    """
+    tools = [AgenticSearchTool()] if agent_mode else build_operations_tools()
     names: list[str] = []
-    for tool in build_operations_tools():
+    for tool in tools:
         registry.register(tool)
         names.append(tool.name)
     return names

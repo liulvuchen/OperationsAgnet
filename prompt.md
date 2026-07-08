@@ -54,7 +54,7 @@ db_name = "operationsdb"，你帮我在本地数据库创建表，并且测试�
     "n_results_documentation": 3, # 最多召回几条业务文档
     "n_results_sql": 2          # 最多召回几条历史SQL样例
 
-26.编写python代码，代码文件保存到@data/sql文件夹内，使用vanna框架，向量库用 LanceDB，LLM 用 AGICTO接口，使用qwen3.6-plus模型，调用LLM模型，参考@at/DEV_AGI进行LLM请求.py；
+26.编写python代码，代码文件保存到@data/sql文件夹内，使用vanna框架，向量库用 LanceDB，LLM 用 AGICTO接口，使用qwen3.7-plus模型，调用LLM模型，参考@at/DEV_AGI进行LLM请求.py；
 embedding嵌入，使用D:\dev\models\BAAI文件夹内的bge-m3模型；
 初始化 Vanna 实例：
  n_results_ddl = 2 ，
@@ -66,7 +66,7 @@ db_host = "127.0.0.1:3306"
 db_name = "operationsdb"，
 参考@at/sql_vanna.py；
 27.@data/sql/sql_vanna.py 启动 Vanna Web 界面
-28.当前没有使用LLM生成sql语句，你可以参考下@at/sql_vanna.py ，但是里面的模型调用，请参考@at/DEV_AGI进行LLM请求.py ，并且使用qwen3.6-plus模型。
+28.当前没有使用LLM生成sql语句，你可以参考下@at/sql_vanna.py ，但是里面的模型调用，请参考@at/DEV_AGI进行LLM请求.py ，并且使用qwen3.7-plus模型。
 29.@data/sql/sql_vanna.py 代码里面的prompt需要优化下，设置角色、背景等，让LLM幻觉更少
 30.帮我把向量库内旧版文档记录（共 8 条）删除
 31.把@data/sql/sql_vanna.py 内的prompt内容，统一放到prompt.yaml内，以后涉及到prompt都要放在项目根目录下,用于提示词的管理；
@@ -149,7 +149,12 @@ db_name = "operationsdb"，
 43.在上诉方案内，再新增一个TDD方案，新的数据清洗完成后，会自动进行TDD（红-绿-重构）测试代码验证：1.会新增测试方案，验证新的数据导入成功；2.看下之前的老数据是否正常，避免新数据导入有问题，影响老数据。
 44.这个方案ok，你帮我进行下一步的实现；
 45.你查看@agent/meituan_assistant.py 文件，写一份spec文档：agent.md，参考@spec/agentic_search.md 文件。agent.md文档内必须包含用户业务流程图，业务流程图方便我以后查看，用户问题过来后，进行意图识别，然后去走哪些流程。
-46.用户在提问时，会LLM进行意图识别，如果是地图类（地理位置、骑行、步行、交通有关）、天气类，就直接使用高德地图MCP。并且跟运营类相关的信息，如果涉及到天气、地图类的，都调用高德地图MCP；
+46.扫描 @spec 文件夹内所有的.md文件，把.md文件进行优化，请参考@at/spec模板.md；
+47.更新 @spec 文件内的所有.md文件（除@spec/Harness改造方案.md 之外），更新@README.md文件，顺便把什么场景下跑 Harness，使用什么命令跑，也归档到对应的spec文档内。
+48.帮我检查下向量库、数据库是否有冗余数据、重复数据；
+49.运行 python harness/run.py --all；
+50.你扫描整个项目，进行更换LLM模型，把 llm_model = "qwen3.6-plus" 改为 qwen3.7-plus；
+51.你看下@tests/agent_integration_cases.py 文件，生成spec文件：agent_test.md，这个文件内要有测试用例表格，请参考@at/spec模板.md 
 
 # MCP服务
 1.@agent 文件夹内，nanobot agent新增高德地图MCP，stdio：{
@@ -166,9 +171,25 @@ db_name = "operationsdb"，
     }
   }
 } ==========》 MCP新增好后，进行测试，做上海一天旅游攻略。
+2.用户在提问时，会LLM进行意图识别，如果是地图类（地理位置、骑行、步行、交通有关）使用高德地图MCP；如果是纯天气类，使用 weather skill（read_file + exec curl）；运营类若涉及天气/地图，分别调用 weather skill 或高德 MCP；
 
+# Skill
+1.我想安装 openclaw skills install @steipete/weather，到nanobot，要怎么进行设置;
+2.修改下，纯天气类的必须走weather skill
 
+# Harness
+1.帮我梳理下方案，给出置信度，你可以在我这个方案上进行优化，至少给出3个方案，每个方案都要有置信度。Harness改造方案：扫描@spec 文件内所有的.md文件，根据最新修改的内容，去修改相应代码（符合Harness的 Lint代码级规则），代码修改好后，你帮我看下@tests 文件内的测试脚本是否覆盖所有场景，如果没有覆盖的话，你按照TDD（红-绿-重构）方案补充新的测试脚本，测试脚本ok的情况下，编写Harness Verify验证器，请参考@at/Harness验证.py ，并且进行验证。编写项目级的结构检查器，请参考@at/Harness约束.py 。整个方案使用Guides（引导器） + Sensors 传感器，两者结合 = 先引导提高首次成功率，再检测兜底，形成闭环，- **引导器：** AGENTS.md 告诉 Agent 项目结构、Spec.md 定义约束、Prompt提示词模板引导 Qwen 按格式分析。
+- **传感器：** 代码级Lint 检查报告结构、Linter 检查项目结构、pytest 运行所有测试。**Inform 告知：Agent 该做什么 => Constrain 约束：Agent 不能做什么 => Verify 验证：Agent 做得对不对!!!**
 
+# 集成测试用例
+1.有针对agent的集成测试的TDD方案吗？；
+
+2.当前方案测试用例太少，高德MCP以seed_map_01为种子测试用例，丰富到10条测试用例，比如上海宝山区沪太公路6369号周边有什么店铺、上海一日游之类的问题；weather skill以seed_weather_01为种子测试用例，丰富到10条测试用例，比如杭州今天天气，未来5天南昌的天气，明天会有7级大风，上海明天天气在下午3点会下雨，记得带雨伞等；agentic_search 数据库以seed_ops_02为种子测试用例，丰富到20条测试用例，比如4月23日与4月24日的订单数比对，5月份与6月份销售额是多少等问题；agentic_search 向量库以seed_ops_01为种子测试用例，丰富到20条测试用例，比如4月份的门店成交数据比5月份多了多少，6月份的评价分析等；agentic_search 数据库+向量库混合查询以 「4月胶带胶水类目销售额以及4月份的订单数量，计算得到平均每天单价是多少」为种子测试用例，丰富到20条测试用例；运营问题以agentic_search+高德 MCP，当前店铺位置是否有其他同类性店铺，有的话，竞争压力大，单量肯定会少，单价有一定概率降低等，丰富到10条测试用例；运营问题以agentic_search+高德 MCP+当时的天气（使用高德 MCP自己的天气技能），下雨天、店铺周边店铺多，也有影响单价、单量，丰富到10条测试用例；运营问题以agentic_search+weather skill，无高德 MCP使用时，可以单独使用weather skill技能，下雨天，单量可能会多，单价可能会低，丰富到10条测试用例。运营问题以ext_neg_01为种子问题，丰富到10条测试用例。
+
+3.进行集成测试，如果有Bug，不用通知我，直接进行修复，直到集成测试全部为绿（通过），最后再运行 python harness/run.py --all；
+4.继续执行 Agent 110 条 live 集成 + 新一轮「全量 integration 跑到全绿」，如果有Bug，不用通知我，直接进行修复，直到集成测试全部为绿（通过），最后再运行 python harness/run.py --all；
+5.当前集成测试跑到哪里了；
+6.你重新从as_sql套件开始进行集成测试，因为我修改了map类 相关问题，所以要重新从as_sql套件开始测试，如果有Bug，不用通知我，直接进行修复，直到集成测试全部为绿（通过），最后再运行 python harness/run.py --all；
 
 
 

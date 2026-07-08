@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -12,6 +14,7 @@ import numpy as np
 import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+AGENT_DIR = PROJECT_ROOT / "agent"
 RAG_QA_PATH = PROJECT_ROOT / "data" / "rag" / "rag_qa.py"
 IMPORT_ORDER_PATH = PROJECT_ROOT / "data" / "import_order_data_to_mysql.py"
 
@@ -38,6 +41,60 @@ def _load_import_order_module():
     if data_dir not in sys.path:
         sys.path.insert(0, data_dir)
     return _load_module_from_path("import_order_data_to_mysql", IMPORT_ORDER_PATH)
+
+
+def _ensure_agent_dir() -> None:
+    agent_dir = str(AGENT_DIR)
+    if agent_dir not in sys.path:
+        sys.path.insert(0, agent_dir)
+
+
+def _warmup_agent_backends() -> None:
+    """预加载 embedding / rerank / SQL 后端，避免每个用例冷启动"""
+    _ensure_agent_dir()
+    from tools import warmup_backends
+
+    warmup_backends(include_rerank=True, warmup_sql=True)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def integration_backend_warmup(request: pytest.FixtureRequest) -> None:
+    """续跑批量 pytest 会话启动时预加载后端（同进程内后续用例复用）"""
+    if os.environ.get("INTEGRATION_RESUME_TRACK") != "1":
+        return
+    has_integration = any(
+        item.get_closest_marker("integration") is not None
+        for item in request.session.items
+    )
+    if has_integration:
+        _warmup_agent_backends()
+
+
+@pytest.fixture(scope="session")
+def agent_integration_bot() -> Any:
+    """Agent 集成测试共享 nanobot（会话级单例）"""
+    _warmup_agent_backends()
+    _ensure_agent_dir()
+    from meituan_assistant import create_nanobot
+
+    bot = create_nanobot()
+    yield bot
+    asyncio.run(bot.aclose())
+
+
+def pytest_runtest_logreport(report: pytest.TestReport) -> None:
+    """续跑模式下逐条回写 integration_progress.json"""
+    if report.when != "call":
+        return
+    if os.environ.get("INTEGRATION_RESUME_TRACK") != "1":
+        return
+    from agent_integration_helpers import record_integration_test_result
+
+    if report.passed:
+        record_integration_test_result(report.nodeid, "passed")
+    elif report.failed:
+        tail = str(getattr(report, "longrepr", "") or "")[-4000:]
+        record_integration_test_result(report.nodeid, "failed", output_tail=tail)
 
 
 @pytest.fixture(scope="session")
@@ -76,14 +133,12 @@ def mysql_conn(import_order_module):
 
 @pytest.fixture(autouse=True)
 def reset_rag_qa_caches(rag_qa):
-    """每个用例前清空配置与持久化缓存"""
+    """每个用例前清空配置与持久化缓存（保留 embedding/rerank 单例，避免 Windows 下重复加载崩溃）"""
     rag_qa._config_cache = None
     rag_qa._config_mtime = 0.0
     rag_qa._prompts_cache = None
     rag_qa._prompts_mtime = 0.0
     rag_qa._persistence_cache = None
-    rag_qa.get_embedding_model.cache_clear()
-    rag_qa.get_rerank_model.cache_clear()
     yield
 
 

@@ -23,7 +23,7 @@
 | Python | 3.11 及以上（nanobot-ai 要求 3.11+；代码使用 3.10+ 类型注解）                                           |
 | MySQL  | 5.7+ / 8.0，本地或远程均可，需创建 `operationsdb` 数据库                                               |
 | 本地模型   | `bge-m3`（Embedding）、`bge-reranker-base`（Rerank），路径在 `config.toml` 中配置                   |
-| LLM 接口 | AGICTO OpenAI 兼容接口（模型默认 `qwen3.6-plus`）                                                 |
+| LLM 接口 | AGICTO OpenAI 兼容接口（模型默认 `qwen3.7-plus`）                                                 |
 | 可选 GPU | Faiss GPU 加速（`config.toml` 中 `use_faiss_gpu = true`）；无 GPU 时可改为 `false` 并使用 `faiss-cpu` |
 
 
@@ -144,6 +144,8 @@ python data/sql/sql_vanna.py train
 
 ### 6. 启动主助手（推荐入口）
 
+> **Harness 门禁**：启动 Web / Gateway / CLI **不强制**先跑 Harness。改代码、改配置、导入数据或发布前，建议执行 `python harness/run.py --all`（详见下文 [Harness 质量门禁](#harness-质量门禁)）。
+
 ```powershell
 # 命令行模式
 python agent/meituan_assistant.py --mode cli
@@ -232,9 +234,17 @@ OperationsAgnet/
 │   ├── sql_vanna.md
 │   ├── agentic_search.md
 │   ├── cot_protocol.md             # COT 推理协议终稿（主 Agent + 结构化改写）
+│   ├── agent.md
 │   ├── data_cleaning.md
-│   └── 数据.md
-├── tests/                          # 单元测试与集成测试（含 6 月导入回归 test_june_data_integration.py）
+│   ├── 数据.md
+│   ├── harness_system.md           # Harness 全局规格（Inform/Constrain/Verify）
+│   └── Harness改造方案.md          # Harness 方案背景（非运行时规格）
+├── harness/                        # Harness 门禁（Inform → Constrain → Verify）
+│   ├── registry.yaml               # 43 条 C 约束注册表
+│   ├── constrain.py                # 项目结构 Lint
+│   ├── run.py                      # 统一门禁入口
+│   └── verify/                     # 各领域 Validator
+├── tests/                          # 单元/集成测试（含 test_harness_*、6 月导入回归）
 ├── config.toml                     # 运行时配置（数据库、模型路径、检索参数等）
 ├── prompt.yaml                     # 提示词配置（RAG / SQL / Agent / Agentic Search）
 ├── language.yaml                   # Vanna Web 界面中文文案
@@ -325,6 +335,23 @@ OperationsAgnet/
 
 ### `tests/` — 测试
 
+#### Harness 质量门禁
+
+项目采用 **Guides + Sensors** 闭环（Inform → Constrain → Verify），入口为 [`harness/run.py`](harness/run.py)。全局规格见 [`spec/harness_system.md`](spec/harness_system.md)；约束注册见 [`harness/registry.yaml`](harness/registry.yaml)；各模块细则见对应 `spec/*.md` 的 **Harness 门禁** 小节。
+
+| 场景 | 是否必跑 | 命令 |
+| --- | --- | --- |
+| 日常启动 Web / Gateway / CLI | **否** | 直接 `python agent/meituan_assistant.py --mode web\|gateway` |
+| 修改 agent / rag / sql / prompt / spec 后 | **建议** | `python harness/run.py --all` |
+| 数据清洗、建库、MySQL 导入后 | **建议** | `python harness/run.py --all`；全链路再加 `--integration` |
+| 提交 PR / 上线前 | **建议** | `python harness/run.py --all --integration` |
+| 仅快速自检（秒级结构检查） | 可选 | `python harness/run.py --lint` |
+| 仅 Harness 约束测试（~15 秒） | 可选 | `python harness/run.py --verify` |
+
+`--all` 包含：Constrain Lint（`harness/constrain.py`）→ Harness Verify 测试（`tests/test_harness_*.py`）→ 全项目单元 pytest（`-m "not integration"`）。
+
+#### pytest 命令
+
 ```powershell
 # 运行全部测试
 pytest
@@ -354,6 +381,7 @@ pytest -m integration
 | `test_june_data_integration.py` | 6 月 MySQL + RAG 导入与历史回归（15 条） |
 | `june_data_cases.py` / `rag_integration_helpers.py` | 6 月用例常量与共享断言 |
 | `test_meituan_assistant_tools.py` | nanobot 配置、SOUL、钉钉文案 |
+| `test_harness_*.py` | Harness C 约束 Verify（与 `harness/registry.yaml` 对齐） |
 
 ---
 
@@ -438,6 +466,7 @@ meituan_assistant.py (nanobot AgentLoop)
 - **规格分离**：`spec/agentic_search.md` 编排行为，`spec/cot_protocol.md` COT 终稿与端到端协作流程
 - **数据分离**：`美团/` 报表走 RAG 向量库；订单 CSV 导入 MySQL 后走 SQL 查询
 - **向量库分离**：`data/rag/lancedb_data` 与 `data/sql/lancedb_data` 相互独立
+- **Harness 门禁**：全局规格 [`spec/harness_system.md`](spec/harness_system.md)；`harness/registry.yaml` 注册 43 条 C 约束；`python harness/run.py --all` 为开发/发布前质量检查（启动服务不强制）
 
 ---
 

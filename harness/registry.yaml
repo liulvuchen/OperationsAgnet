@@ -1,0 +1,348 @@
+# Harness 约束注册表：Inform（告知 Agent 该做什么）
+# 每条 C 约束对应 spec、实现、测试与 lint 规则
+
+constraints:
+  - id: rag_qa.C1
+    spec: spec/rag_qa.md
+    title: 扫描排除
+    priority: P0
+    impl: data/rag/rag_qa.py
+    lint_rule: scan_exclude_order_data
+    test_class: TestRagQa_C1_ScanExclude
+
+  - id: rag_qa.C2
+    spec: spec/rag_qa.md
+    title: 检索仅本地
+    priority: P1
+    impl: data/rag/rag_qa.py
+    lint_rule: null
+    test_class: TestRagQa_C2_LocalRetrieval
+
+  - id: rag_qa.C3
+    spec: spec/rag_qa.md
+    title: 混合检索
+    priority: P1
+    impl: data/rag/rag_qa.py
+    lint_rule: null
+    test_class: TestRagQa_C3_HybridSearch
+
+  - id: rag_qa.C4
+    spec: spec/rag_qa.md
+    title: MD父块召回
+    priority: P1
+    impl: data/rag/rag_qa.py
+    lint_rule: null
+    test_class: TestRagQa_C4_ParentRecall
+
+  - id: rag_qa.C5
+    spec: spec/rag_qa.md
+    title: 门店元数据
+    priority: P0
+    impl: data/rag/rag_qa.py
+    lint_rule: null
+    test_class: TestRagQa_C5_StoreMetadata
+
+  - id: rag_qa.C6
+    spec: spec/rag_qa.md
+    title: 集成测试
+    priority: P1
+    impl: tests/test_rag_qa_integration.py
+    lint_rule: null
+    test_class: TestRagQa_C6_IntegrationGate
+    integration: true
+
+  - id: sql_vanna.C1
+    spec: spec/sql_vanna.md
+    title: 表白名单
+    priority: P0
+    impl: data/sql/sql_vanna.py
+    lint_rule: business_table_whitelist
+    test_class: TestSqlVanna_C1_TableWhitelist
+
+  - id: sql_vanna.C2
+    spec: spec/sql_vanna.md
+    title: 只读查询
+    priority: P0
+    impl: data/sql/sql_vanna.py
+    lint_rule: readonly_sql
+    test_class: TestSqlVanna_C2_Readonly
+
+  - id: sql_vanna.C3
+    spec: spec/sql_vanna.md
+    title: 订单号联查
+    priority: P1
+    impl: data/sql/sql_vanna.py
+    lint_rule: null
+    test_class: TestSqlVanna_C3_OrderJoin
+
+  - id: sql_vanna.C4
+    spec: spec/sql_vanna.md
+    title: 紧凑Prompt
+    priority: P1
+    impl: data/sql/sql_vanna.py
+    lint_rule: no_langchain_agent
+    test_class: TestSqlVanna_C4_CompactPrompt
+
+  - id: sql_vanna.C5
+    spec: spec/sql_vanna.md
+    title: 凭证
+    priority: P1
+    impl: data/sql/sql_vanna.py
+    lint_rule: null
+    test_class: TestSqlVanna_C5_Credentials
+
+  - id: sql_vanna.C6
+    spec: spec/sql_vanna.md
+    title: allow_llm_see_data
+    priority: P0
+    impl: data/sql/sql_vanna.py
+    lint_rule: null
+    test_class: TestSqlVanna_C6_AllowLlmSeeData
+
+  - id: agentic_search.C1
+    spec: spec/agentic_search.md
+    title: 双轨分离
+    priority: P0
+    impl: agent/agentic_search.py
+    lint_rule: null
+    test_class: TestAgenticSearch_C1_DualTrack
+
+  - id: agentic_search.C2
+    spec: spec/agentic_search.md
+    title: 意图非空
+    priority: P0
+    impl: agent/agentic_search.py
+    lint_rule: null
+    test_class: TestAgenticSearch_C2_IntentNonEmpty
+
+  - id: agentic_search.C3
+    spec: spec/agentic_search.md
+    title: 实体保留
+    priority: P1
+    impl: agent/agentic_search.py
+    lint_rule: null
+    test_class: TestAgenticSearch_C3_EntityPreserve
+
+  - id: agentic_search.C4
+    spec: spec/agentic_search.md
+    title: 模块边界
+    priority: P0
+    impl: agent/agentic_search.py
+    lint_rule: no_direct_faiss_mysql
+    test_class: TestAgenticSearch_C4_ModuleBoundary
+
+  - id: agentic_search.C5
+    spec: spec/agentic_search.md
+    title: SQS防假通过
+    priority: P1
+    impl: tests/langgraph_search_quality.py
+    lint_rule: null
+    test_class: TestAgenticSearch_C5_SqsAntiFake
+
+  - id: agentic_search.C6
+    spec: spec/agentic_search.md
+    title: Trace可追溯
+    priority: P1
+    impl: agent/agentic_search.py
+    lint_rule: null
+    test_class: TestAgenticSearch_C6_Trace
+
+  - id: cot_protocol.C1
+    spec: spec/cot_protocol.md
+    title: COT不可外露
+    priority: P0
+    impl: agent/tools.py
+    lint_rule: null
+    test_class: TestCotProtocol_C1_NoCotLeak
+
+  - id: cot_protocol.C2
+    spec: spec/cot_protocol.md
+    title: 先工具后成文
+    priority: P1
+    impl: prompt.yaml
+    lint_rule: null
+    test_class: TestCotProtocol_C2_ToolBeforeAnswer
+
+  - id: cot_protocol.C3
+    spec: spec/cot_protocol.md
+    title: Step顺序
+    priority: P1
+    impl: prompt.yaml
+    lint_rule: null
+    test_class: TestCotProtocol_C3_StepOrder
+
+  - id: cot_protocol.C4
+    spec: spec/cot_protocol.md
+    title: 工具路由
+    priority: P1
+    impl: prompt.yaml
+    lint_rule: null
+    test_class: TestCotProtocol_C4_ToolRouting
+
+  - id: cot_protocol.C5
+    spec: spec/cot_protocol.md
+    title: 结构化改写JSON
+    priority: P0
+    impl: agent/agentic_search.py
+    lint_rule: null
+    test_class: TestCotProtocol_C5_StructuredJson
+
+  - id: cot_protocol.C6
+    spec: spec/cot_protocol.md
+    title: 占位符替换
+    priority: P0
+    impl: agent/nanobot_config.py
+    lint_rule: null
+    test_class: TestCotProtocol_C6_PlaceholderReplace
+
+  - id: agent.C1
+    spec: spec/agent.md
+    title: 运营查数必经agentic_search
+    priority: P1
+    impl: agent/tools.py
+    lint_rule: null
+    test_class: TestAgent_C1_AgenticSearchRequired
+
+  - id: agent.C2
+    spec: spec/agent.md
+    title: 工具路由
+    priority: P1
+    impl: agent/tools.py
+    lint_rule: null
+    test_class: TestAgent_C2_ToolRouting
+
+  - id: agent.C3
+    spec: spec/agent.md
+    title: 反幻觉
+    priority: P1
+    impl: prompt.yaml
+    lint_rule: null
+    test_class: TestAgent_C3_AntiHallucination
+
+  - id: agent.C4
+    spec: spec/agent.md
+    title: COT不可外露
+    priority: P0
+    impl: agent/tools.py
+    lint_rule: null
+    test_class: TestAgent_C4_NoCotLeak
+
+  - id: agent.C5
+    spec: spec/agent.md
+    title: 温暖事务风
+    priority: P0
+    impl: prompt.yaml
+    lint_rule: null
+    test_class: TestAgent_C5_WarmTone
+
+  - id: agent.C6
+    spec: spec/agent.md
+    title: 钉钉单实例
+    priority: P2
+    impl: agent/tools.py
+    lint_rule: null
+    test_class: TestAgent_C6_DingtalkSingleInstance
+
+  - id: agent.C7
+    spec: spec/agent.md
+    title: SOUL同步
+    priority: P1
+    impl: agent/nanobot_config.py
+    lint_rule: null
+    test_class: TestAgent_C7_SoulSync
+
+  - id: agent.C8
+    spec: spec/agent.md
+    title: Agent集成用例门禁
+    priority: P1
+    impl: tests/agent_integration_cases.py
+    lint_rule: null
+    test_class: TestAgent_C8_IntegrationGate
+
+  - id: data_cleaning.C1
+    spec: spec/data_cleaning.md
+    title: 编码统一
+    priority: P1
+    impl: data/read_common.py
+    lint_rule: null
+    test_class: TestDataCleaning_C1_Encoding
+
+  - id: data_cleaning.C2
+    spec: spec/data_cleaning.md
+    title: 原子写盘
+    priority: P0
+    impl: data/read_common.py
+    lint_rule: null
+    test_class: TestDataCleaning_C2_AtomicWrite
+
+  - id: data_cleaning.C3
+    spec: spec/data_cleaning.md
+    title: 幂等
+    priority: P1
+    impl: data/read_common.py
+    lint_rule: null
+    test_class: TestDataCleaning_C3_Idempotent
+
+  - id: data_cleaning.C4
+    spec: spec/data_cleaning.md
+    title: 类目CSV转MD
+    priority: P1
+    impl: data/read_category_sales.py
+    lint_rule: null
+    test_class: TestDataCleaning_C4_CategoryCsvToMd
+
+  - id: data_cleaning.C5
+    spec: spec/data_cleaning.md
+    title: 订单数据隔离
+    priority: P0
+    impl: data/run_data_cleaning.py
+    lint_rule: scan_exclude_order_data
+    test_class: TestDataCleaning_C5_OrderIsolation
+
+  - id: data_cleaning.C6
+    spec: spec/data_cleaning.md
+    title: TDD门禁
+    priority: P0
+    impl: data/run_data_cleaning.py
+    lint_rule: null
+    test_class: TestDataCleaning_C6_TddGate
+
+  - id: data_model.C1
+    spec: spec/数据.md
+    title: 表白名单
+    priority: P0
+    impl: config.toml
+    lint_rule: business_table_whitelist
+    test_class: TestDataModel_C1_TableWhitelist
+
+  - id: data_model.C2
+    spec: spec/数据.md
+    title: 订单号JOIN
+    priority: P1
+    impl: prompt.yaml
+    lint_rule: null
+    test_class: TestDataModel_C2_OrderJoin
+
+  - id: data_model.C3
+    spec: spec/数据.md
+    title: RAG与SQL分工
+    priority: P1
+    impl: agent/tools.py
+    lint_rule: null
+    test_class: TestDataModel_C3_RagSqlSplit
+
+  - id: data_model.C4
+    spec: spec/数据.md
+    title: 导入幂等
+    priority: P1
+    impl: data/import_order_data_to_mysql.py
+    lint_rule: null
+    test_class: TestDataModel_C4_ImportIdempotent
+
+  - id: data_model.C5
+    spec: spec/数据.md
+    title: 订单CSV不进RAG
+    priority: P0
+    impl: data/rag/rag_qa.py
+    lint_rule: scan_exclude_order_data
+    test_class: TestDataModel_C5_OrderNotInRag

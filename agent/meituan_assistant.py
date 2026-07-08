@@ -745,65 +745,98 @@ async def stream_agent_turn(
     )
 
     builder = builder or ExecutionTraceBuilder(message)
-    trace_hook = _make_trace_hook(builder)
-    content_parts: list[str] = []
+    need_amap = agent_tools.requires_amap_mcp(message)
+    forbid_amap = agent_tools.forbids_amap_mcp(message)
+    if need_amap:
+        await bot._loop._connect_mcp()
+
+    if need_amap:
+        pass_message = agent_tools.augment_message_for_amap(message)
+    elif forbid_amap:
+        pass_message = agent_tools.augment_message_ops_no_amap(message)
+    else:
+        pass_message = message
+    amap_retries = 0
     final_content = ""
-    tool_started_at: dict[str, float] = {}
 
-    async for event in bot.stream(message, session_key=session_key, hooks=[trace_hook]):
-        if event.type == STREAM_EVENT_TEXT_DELTA:
-            content_parts.append(event.delta)
-            if content_parts and builder.status == "running":
-                builder.set_current_step("正在生成最终回答...")
-        elif event.type == STREAM_EVENT_REASONING_DELTA:
-            if builder.status == "running" and not builder.tools:
-                builder.set_current_step("正在理解问题并规划检索方案...")
-        elif event.type == STREAM_EVENT_TOOL_STARTED:
-            name = event.name or "unknown"
-            tool_id = event.tool_call_id or name
-            tool_started_at[tool_id] = time.perf_counter()
-            builder.start_tool(tool_id, name, event.arguments or {})
-            builder.set_current_step(f"正在调用：{_tool_label(name)}...")
-        elif event.type == STREAM_EVENT_TOOL_COMPLETED:
-            name = event.name or "unknown"
-            tool_id = event.tool_call_id or name
-            t0 = tool_started_at.pop(tool_id, None)
-            elapsed_ms = (time.perf_counter() - t0) * 1000 if t0 is not None else None
-            if name == "agentic_search":
-                builder.mark_tool_completed(tool_id, name, elapsed_ms=elapsed_ms)
-            else:
-                metadata = event.metadata or {}
-                detail = str(metadata.get("detail") or "")
-                builder.finish_tool(tool_id, name, detail, elapsed_ms=elapsed_ms)
-            builder.set_current_step(f"已完成：{_tool_label(name)}，正在整理结果...")
-        elif event.type == STREAM_EVENT_TOOL_FAILED:
-            name = event.name or "unknown"
-            tool_id = event.tool_call_id or name
-            t0 = tool_started_at.pop(tool_id, None)
-            elapsed_ms = (time.perf_counter() - t0) * 1000 if t0 is not None else None
-            builder.finish_tool(
-                tool_id,
-                name,
-                "",
-                elapsed_ms=elapsed_ms,
-                error=event.error or "工具执行失败",
-            )
-            builder.set_current_step(f"调用失败：{_tool_label(name)}")
-        elif event.type == STREAM_EVENT_RUN_COMPLETED and event.result is not None:
-            final_content = event.result.content or "".join(content_parts)
-            builder.set_tools_used(event.result.tools_used or [])
-            builder.ingest_agentic_trace_from_messages(event.result.messages)
-            builder.finalize_running_tools()
-            builder.mark_done()
-        elif event.type == STREAM_EVENT_RUN_FAILED:
-            builder.finalize_running_tools()
-            builder.mark_failed(event.error or "nanobot 运行失败")
-            raise RuntimeError(event.error or "nanobot 运行失败")
+    while True:
+        trace_hook = _make_trace_hook(builder)
+        content_parts: list[str] = []
+        turn_final_content = ""
+        tool_started_at: dict[str, float] = {}
+        if need_amap and amap_retries > 0:
+            builder.status = "running"
+            builder.current_step = "正在重新调用高德地图 MCP..."
 
-        yield "".join(content_parts), builder.render_html()
+        async for event in bot.stream(
+            pass_message, session_key=session_key, hooks=[trace_hook]
+        ):
+            if event.type == STREAM_EVENT_TEXT_DELTA:
+                content_parts.append(event.delta)
+                if content_parts and builder.status == "running":
+                    builder.set_current_step("正在生成最终回答...")
+            elif event.type == STREAM_EVENT_REASONING_DELTA:
+                if builder.status == "running" and not builder.tools:
+                    builder.set_current_step("正在理解问题并规划检索方案...")
+            elif event.type == STREAM_EVENT_TOOL_STARTED:
+                name = event.name or "unknown"
+                tool_id = event.tool_call_id or name
+                tool_started_at[tool_id] = time.perf_counter()
+                builder.start_tool(tool_id, name, event.arguments or {})
+                builder.set_current_step(f"正在调用：{_tool_label(name)}...")
+            elif event.type == STREAM_EVENT_TOOL_COMPLETED:
+                name = event.name or "unknown"
+                tool_id = event.tool_call_id or name
+                t0 = tool_started_at.pop(tool_id, None)
+                elapsed_ms = (time.perf_counter() - t0) * 1000 if t0 is not None else None
+                if name == "agentic_search":
+                    builder.mark_tool_completed(tool_id, name, elapsed_ms=elapsed_ms)
+                else:
+                    metadata = event.metadata or {}
+                    detail = str(metadata.get("detail") or "")
+                    builder.finish_tool(tool_id, name, detail, elapsed_ms=elapsed_ms)
+                builder.set_current_step(f"已完成：{_tool_label(name)}，正在整理结果...")
+            elif event.type == STREAM_EVENT_TOOL_FAILED:
+                name = event.name or "unknown"
+                tool_id = event.tool_call_id or name
+                t0 = tool_started_at.pop(tool_id, None)
+                elapsed_ms = (time.perf_counter() - t0) * 1000 if t0 is not None else None
+                builder.finish_tool(
+                    tool_id,
+                    name,
+                    "",
+                    elapsed_ms=elapsed_ms,
+                    error=event.error or "工具执行失败",
+                )
+                builder.set_current_step(f"调用失败：{_tool_label(name)}")
+            elif event.type == STREAM_EVENT_RUN_COMPLETED and event.result is not None:
+                turn_final_content = event.result.content or "".join(content_parts)
+                builder.set_tools_used(event.result.tools_used or [])
+                builder.ingest_agentic_trace_from_messages(event.result.messages)
+                builder.finalize_running_tools()
+                builder.mark_done()
+            elif event.type == STREAM_EVENT_RUN_FAILED:
+                builder.finalize_running_tools()
+                builder.mark_failed(event.error or "nanobot 运行失败")
+                raise RuntimeError(event.error or "nanobot 运行失败")
 
-    if not final_content:
-        final_content = "".join(content_parts)
+            yield "".join(content_parts), builder.render_html()
+
+        if not turn_final_content:
+            turn_final_content = "".join(content_parts)
+        final_content = turn_final_content
+
+        if (
+            not need_amap
+            or agent_tools.amap_tool_was_used(builder.tools_used_names, builder.tools)
+            or amap_retries >= agent_tools.MAX_AMAP_ENFORCE_RETRIES
+        ):
+            break
+
+        amap_retries += 1
+        pass_message = agent_tools.build_amap_retry_message()
+
+    final_content = agent_tools.format_user_visible_reply(final_content)
     builder.finalize_running_tools()
     builder.mark_done()
     yield final_content, builder.render_html()

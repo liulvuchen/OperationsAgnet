@@ -70,7 +70,7 @@ max_context_tokens = 6000
 parent_recall_enabled = true
 # LLM（AGICTO 接口）；凭证从环境变量读取，与 at/DEV_AGI进行LLM请求.py 一致
 # DEV_AGI_API_KEY、DEV_AGI_URL
-llm_model = "qwen3.6-plus"
+llm_model = "qwen3.7-plus"
 xlsx_header_row = 1
 xlsx_data_start_row = 3
 

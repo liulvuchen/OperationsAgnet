@@ -81,7 +81,7 @@ class TestNanobotConfigBridge:
         cfg = build_nanobot_config_dict()
         assert "providers" in cfg
         assert "modelPresets" in cfg
-        assert cfg["modelPresets"]["primary"]["model"] == "qwen3.6-plus"
+        assert cfg["modelPresets"]["primary"]["model"] == "qwen3.7-plus"
         assert cfg["agents"]["defaults"]["dream"]["enabled"] is True
         assert "channels" in cfg
         dt = cfg["channels"]["dingtalk"]

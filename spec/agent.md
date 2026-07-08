@@ -1,52 +1,44 @@
-# agent 模块行为规格说明
+# agent -- 规格文档 (Specification)
 
-> 美团运营 AI 助手主 Agent 编排方案，用于 `agent/meituan_assistant.py` 实现与变更对照。  
-> 涉及技术栈：**nanobot**、Gradio、钉钉 Stream Gateway、AGICTO LLM、MCP（高德地图）。  
-> **本文档描述主 Agent 层；检索编排见 `spec/agentic_search.md`，COT 见 `spec/cot_protocol.md`。**
+> 本文档是项目的「一等公民」。所有实现代码都是本规格的可执行表达。  
+> 修改本文档时必须同步更新 [`agent/meituan_assistant.py`](../agent/meituan_assistant.py)、[`prompt.yaml`](../prompt.yaml) 与测试。
 
----
+## 功能目标
 
-## 1. 模块定位
+统一承接 **CLI / Gradio Web / 钉钉 Gateway** 用户问题，经 **意图识别与工具路由** 调用运营检索、weather skill 或高德 MCP，输出温暖事务风回答。
 
 | 项目 | 说明 |
 | --- | --- |
 | 主入口 | [`agent/meituan_assistant.py`](../agent/meituan_assistant.py) |
-| 配置桥接 | [`agent/nanobot_config.py`](../agent/nanobot_config.py) → `agent/nanobot_config.json`、`agent/nanobot_workspace/SOUL.md` |
+| 配置桥接 | [`agent/nanobot_config.py`](../agent/nanobot_config.py) → `nanobot_config.json`、`SOUL.md` |
 | 业务工具 | [`agent/tools.py`](../agent/tools.py) → `agentic_search`、`search_native_rag`、`query_operations_db` |
-| 检索编排 | [`agent/agentic_search.py`](../agent/agentic_search.py)（规格 [`spec/agentic_search.md`](agentic_search.md)） |
-| 业务目标 | 统一承接 **CLI / Gradio Web / 钉钉 Gateway** 用户问题，经 **意图识别与工具路由** 调用运营检索或 MCP，输出温暖事务风回答 |
-| 核心模式 | **nanobot AgentLoop + 自定义 ToolRegistry + 流式 Trace UI + 钉钉会话治理** |
-| 配置 | [`config.toml`](../config.toml) → `[nanobot_agent]`、`[rag_qa]`、`[agentic_search]` |
-| 提示词 | [`prompt.yaml`](../prompt.yaml) → `operations_agent.*`；运行时写入 SOUL.md |
+| 核心模式 | **nanobot AgentLoop + ToolRegistry + 流式 Trace + 钉钉会话治理** |
+| 关联规格 | 检索 [`agentic_search.md`](agentic_search.md)；COT [`cot_protocol.md`](cot_protocol.md) |
 
-### 1.1 核心数据流
+**模块边界**：主 Agent 不直接读写向量库 / MySQL / 美团 CSV；运营查数经 `tools.py` 委托下游模块。
 
-```mermaid
-flowchart TB
-    User[用户提问] --> Channel{接入通道}
-    Channel -->|CLI| Loop[nanobot AgentLoop]
-    Channel -->|Web Gradio| Loop
-    Channel -->|钉钉 Gateway| DingPre{钉钉前置}
-    DingPre -->|忙时| Busy[忙时回复 ETA]
-    DingPre -->|正常| Loop
-    Loop --> MCPConn[_connect_mcp<br/>高德等 MCP]
-    Loop --> COT[主 Agent COT Step 1～6<br/>SOUL.md / cot_protocol]
-    COT --> Route{Step 4 工具路由}
-    Route -->|运营/订单| AS[agentic_search]
-    Route -->|调试 fallback| RAG[search_native_rag]
-    Route -->|调试 fallback| SQL[query_operations_db]
-    Route -->|地图/POI| Amap[MCP amap-maps]
-    Route -->|通用联网| Web[web_search 等内置工具]
-    AS --> Graph[LangGraph 见 agentic_search.md]
-    Graph --> Evidence[证据 + Trace]
-    Evidence --> COT78[Step 7～8 校验与成文]
-    Amap --> COT78
-    Web --> COT78
-    COT78 --> Out[用户可见回复]
-    Loop --> Trace[ExecutionTraceBuilder<br/>Gradio 执行过程面板]
+## 系统架构
+
 ```
-
-**模块边界**：主 Agent **不**直接读写向量库 / MySQL / 美团 CSV；运营查数经 `tools.py` 委托 `agentic_search` / RAG / SQL 模块。配置生成、SOUL 注入、Gradio/钉钉适配在本模块完成。
+用户提问
+      |
+      v
+接入通道（CLI / Web / 钉钉）
+      |
+      v
+nanobot AgentLoop + COT Step 1～6
+      |
+      +-- 运营/订单 --> agentic_search --> LangGraph
+      +-- 纯天气 -----> weather skill（read_file + exec）
+      +-- 纯地图 -----> 高德 MCP（mcp_amap-maps_*）
+      +-- 调试 fallback -> search_native_rag / query_operations_db
+      |
+      v
+Step 7～8 证据校验 --> 温暖事务风回复
+      |
+      v
+Gradio Trace / 钉钉消息
+```
 
 ---
 
@@ -69,10 +61,12 @@ flowchart TB
 
     S1 --> LLM1[nanobot 多轮对话<br/>LLM + 工具列表]
     LLM1 --> Intent[内部 COT Step 1～3<br/>问题还原 / 时间 / 实体]
-    Intent --> Geo{是否地图/天气/路线<br/>或运营+地图混合?}
+    Intent --> Geo{Step 1 主题类型?}
 
-    Geo -->|纯地图/天气/POI/路线| AmapOnly[高德 MCP only]
-    Geo -->|运营 + 地图/天气| OpsPlusAmap[agentic_search<br/>+ 高德 MCP]
+    Geo -->|纯天气| WeatherOnly[weather skill<br/>read_file + exec curl]
+    Geo -->|纯地图/POI/路线| AmapOnly[高德 MCP only]
+    Geo -->|运营 + 天气| OpsPlusWeather[agentic_search<br/>+ weather skill]
+    Geo -->|运营 + 地图| OpsPlusAmap[agentic_search<br/>+ 高德 MCP]
     Geo -->|仅运营/订单| Ops
     Geo -->|闲聊/代码调试| General
 
@@ -83,8 +77,11 @@ flowchart TB
         Exec --> V7[Step 7 证据校验]
     end
 
+    OpsPlusWeather --> TAS
+    OpsPlusWeather --> WeatherOnly
     OpsPlusAmap --> TAS
     OpsPlusAmap --> AmapOnly
+    WeatherOnly --> V7
     AmapOnly --> V7
 
     subgraph General [其他]
@@ -105,18 +102,20 @@ flowchart TB
 | 层级 | 执行位置 | 输入 | 输出 | 规格 |
 | --- | --- | --- | --- | --- |
 | L0 通道 | `meituan_assistant` / nanobot Gateway | 原始消息、channel、chat_id | CLI/Web 直进；钉钉可能忙时拦截 | §5 |
-| L1 主题类型 | 主 Agent COT **Step 1** | 用户自然语言 | `[报表指标 / 订单明细 / … / 地图位置 / 天气 / 地图+运营混合]` + 是否「需高德 MCP」 | [`spec/cot_protocol.md`](cot_protocol.md) §2 |
+| L1 主题类型 | 主 Agent COT **Step 1** | 用户自然语言 | `[报表指标 / 订单明细 / … / 地图位置 / 天气 / 地图+运营混合]` + 是否「需 weather skill」或「需高德 MCP」 | [`spec/cot_protocol.md`](cot_protocol.md) §2 |
 | L2 时间与实体 | COT **Step 2～3** | 问题中的月/日/SKU/订单号/类目 | ISO 日期范围、实体清单、诉求类型 | `prompt.yaml` → `date_time_rules` |
-| L3 工具路由 | COT **Step 4** | 主题 + 是否需地图/天气 | 纯地图天气 → **仅高德 MCP**；运营 → `agentic_search`；混合 → **两者同轮** | `prompt.yaml` → `system_prompt` §高德 MCP 路由 |
+| L3 工具路由 | COT **Step 4** | 主题 + 是否需天气/地图 | 纯天气 → **weather skill**；纯地图/路线 → **仅高德 MCP**；运营 → `agentic_search`；混合 → **对应工具同轮** | `prompt.yaml` → `system_prompt` §weather skill / 高德 MCP 路由 |
 | L4 检索意图 | `agentic_search` 内 | 交给 AS 的一句话 query | `rag` / `sql` / `mixed`（规则 + LLM 仲裁） | [`spec/agentic_search.md`](agentic_search.md) §2.2 |
 | L5 成文 | COT **Step 7～8** | 工具返回证据 | 用户可见正文（无 COT/工具名/SQL） | `response_guidelines` |
 
 **硬约束**：
 
-1. **纯地图/天气/路线/POI** → 只调高德 MCP，**禁止** `web_search` / `web_fetch`。
-2. 涉及报表、SKU、类目、订单、流量等 → **本轮必须**调用 `agentic_search`。
-3. **运营 + 地图/天气** → 同一轮 **agentic_search + 高德 MCP** 均需调用。
-4. COT 仅内部使用，**禁止**出现在用户可见回复中。
+1. **纯天气** → 只按 **weather skill**（`read_file` skill + `exec curl`），**禁止** `maps_weather` / `web_search` / `web_fetch`。
+2. **纯地图/路线/POI** → 只调高德 MCP，**禁止** `web_search` / `web_fetch`。
+3. 涉及报表、SKU、类目、订单、流量等 → **本轮必须**调用 `agentic_search`。
+4. **运营 + 天气** → 同一轮 **agentic_search + weather skill** 均需调用。
+5. **运营 + 地图** → 同一轮 **agentic_search + 高德 MCP** 均需调用。
+6. COT 仅内部使用，**禁止**出现在用户可见回复中。
 
 ### 2.3 运营问题分支（主路径详图）
 
@@ -142,23 +141,36 @@ flowchart LR
 
 LangGraph 节点、SQS、normalize 等细节见 [`spec/agentic_search.md`](agentic_search.md) §2～§7。
 
-### 2.4 地图/天气分支（高德 MCP）
+### 2.4 天气与地图分支（weather skill / 高德 MCP）
+
+#### 2.4.1 纯天气（weather skill）
+
+```mermaid
+flowchart TB
+    Q[用户问题] --> Detect{Step 1 是否纯天气?}
+    Detect -->|否| MapRoute[见 §2.4.2 或运营路径 §2.3]
+    Detect -->|是| Skill[read_file skills/weather/SKILL.md]
+    Skill --> Curl[exec curl wttr.in / Open-Meteo]
+    Curl --> Answer[Step 7～8 成文]
+```
+
+Skill 路径：`agent/nanobot_workspace/skills/weather/SKILL.md`（ClawHub `@steipete/weather` 安装后需拍平到此目录）。
+
+#### 2.4.2 纯地图/交通（高德 MCP）
 
 ```mermaid
 flowchart TB
     Q[用户问题] --> Detect{Step 1 是否需高德 MCP?}
     Detect -->|否| OpsRoute[走运营主路径 §2.3]
-    Detect -->|是| Pure{是否纯地图/天气<br/>无运营数字诉求?}
+    Detect -->|是| Pure{是否纯地图/路线<br/>无运营数字诉求?}
     Pure -->|是| MCP[仅 mcp_amap-maps_*]
     Pure -->|否| Both[agentic_search + MCP 同轮]
     MCP --> Tools{MCP 能力选型}
     Tools --> POI[maps_text_search / maps_around_search]
     Tools --> Route[maps_direction_walking / driving / transit / bicycling]
-    Tools --> Weather[maps_weather]
     Tools --> Geo[maps_geo / maps_regeocode]
     POI --> Answer[Step 7～8 成文]
     Route --> Answer
-    Weather --> Answer
     Geo --> Answer
     Both --> AS[agentic_search] --> Answer
     Both --> MCP
@@ -166,12 +178,12 @@ flowchart TB
 
 | 用户意图示例 | Step 1 类型 | 工具 | 说明 |
 | --- | --- | --- | --- |
+| 上海今天天气 | 天气 | **仅** weather skill | `read_file` + `exec curl`（wttr.in） |
 | 上海一日游攻略 | 地图位置 | **仅**高德 MCP | POI + 步行/公交路线 |
-| 上海今天天气 | 天气 | **仅**高德 MCP | `maps_weather` |
 | 从豫园到外滩怎么走 | 地图位置 | **仅**高德 MCP | 步行/公交规划 |
-| 雨天对 4 月门店流量有影响吗 | 地图+运营混合 | AS + 高德 MCP | 流量用 AS，天气用 MCP |
+| 雨天对 4 月门店流量有影响吗 | 天气+运营混合 | AS + weather skill | 流量用 AS，天气用 skill |
 | 门店到某客户地址配送多久 | 地图+运营混合 | AS + 高德 MCP | 可选 AS 查单，MCP 算路线 |
-| 4 月胶带胶水销售额 | 报表指标 | **仅** agentic_search | 不涉及地图则不调用 MCP |
+| 4 月胶带胶水销售额 | 报表指标 | **仅** agentic_search | 不涉及地图/天气则不调用 MCP/skill |
 
 MCP 工具名前缀：`mcp_amap-maps_`。配置见 [`config.toml`](../config.toml) → `[nanobot_agent.mcp_servers.amap-maps]`。
 
@@ -179,13 +191,14 @@ MCP 工具名前缀：`mcp_amap-maps_`。配置见 [`config.toml`](../config.tom
 
 | 条件 | 必须调用的工具 | 禁止 |
 | --- | --- | --- |
+| 天气预报、实况天气、未来几天天气 | **weather skill**（read_file + exec curl） | `maps_weather` / web_search 查天气 |
 | 地理位置、POI、地址、路线、骑行/步行/公交、距离 | **高德 MCP** | web_search 查地点/路线 |
-| 天气预报、实况天气 | **高德 MCP** `maps_weather` | web_search 查天气 |
 | 旅游攻略、一日游（景点+交通） | **高德 MCP** | 凭记忆编造地址 |
 | 报表、类目、SKU、流量、评价、财务 | **agentic_search** | web_search 查报表 |
 | 订单号、退款、售后、聚合统计 | **agentic_search** | read_file 读 CSV |
 | 报表 + 订单混合 | **agentic_search**（mixed） | — |
-| **运营 + 地图/天气** | **agentic_search + 高德 MCP** | 只调其一就报全量结论 |
+| **运营 + 天气** | **agentic_search + weather skill** | 只调其一就报全量结论 |
+| **运营 + 地图** | **agentic_search + 高德 MCP** | 只调其一就报全量结论 |
 | 运营数字但未调工具 | — | 直接编造 |
 
 ---
@@ -449,35 +462,143 @@ stateDiagram-v2
 
 | 限制 | 说明 |
 | --- | --- |
-| 联网搜索国内不稳定 | 地图类问题应优先 MCP 高德，见 §2.4 |
+| 联网搜索国内不稳定 | 地图类问题应优先高德 MCP；纯天气应走 weather skill，见 §2.4 |
 | Web 与 Gateway 共用 SOUL | 钉钉不单独改 COT，仅出站格式不同 |
 | `nanobot_config.json` 为生成物 | 修改 MCP/通道请改 `config.toml` 后重启 |
 | Gateway 单实例 | 同端口仅一个 gateway 进程（`gateway_port` 默认 18790） |
 
 ---
 
-## 10. 测试
+## 10. 测试与 Agent 集成 TDD
 
-| 测试 | 路径 | 说明 |
+### 10.1 测试分层
+
+| 层级 | 路径 | 说明 |
 | --- | --- | --- |
 | 工具层单元 | [`tests/test_meituan_assistant_tools.py`](../tests/test_meituan_assistant_tools.py) | 工具 schema、nanobot 配置结构 |
-| 高德 MCP smoke | [`tests/test_amap_mcp.py`](../tests/test_amap_mcp.py) | MCP 连通 + 上海攻略（`integration`） |
-| Agentic Search | `tests/test_langgraph_search_*.py` | 见 [`spec/agentic_search.md`](agentic_search.md) §10 |
+| Harness Verify | [`tests/test_harness_verify_agent.py`](../tests/test_harness_verify_agent.py) | agent + cot_protocol C 约束；`agent.C8` 用例表门禁 |
+| **Agent 集成 TDD** | [`tests/test_meituan_assistant_integration.py`](../tests/test_meituan_assistant_integration.py) | **120 条**全链路（`run_agent_stream`） |
+| 用例表 | [`tests/agent_integration_cases.py`](../tests/agent_integration_cases.py) | 9 套件 seed/ext 定义 |
+| 断言 helper | [`tests/agent_integration_helpers.py`](../tests/agent_integration_helpers.py) | 工具路由、COT 泄露、skip 条件 |
+| 高德 MCP smoke | [`tests/test_amap_mcp.py`](../tests/test_amap_mcp.py) | 与 `map_03` 对齐的一日游 smoke |
+| Agentic Search | `tests/test_langgraph_search_*.py` | 见 [`spec/agentic_search.md`](agentic_search.md) §10（直调编排，非 Agent 层） |
 | 数据导入 TDD | [`tests/test_data_import_tdd.py`](../tests/test_data_import_tdd.py) | 索引/MySQL 回归 |
 
+**Harness 门禁**：改编 agent 相关代码后建议 `python harness/run.py --all`；启动 Web/Gateway **不强制**。详见 §Harness 门禁。
+
+### 10.2 Agent 集成用例规模（120 条）
+
+| 套件 | 条数 | 种子 | 期望工具链 |
+| --- | --- | --- | --- |
+| `map_only` | 10 | seed_map_01 | 高德 MCP（禁止 AS） |
+| `weather_only` | 10 | seed_weather_01 | weather skill（禁止 AS/高德） |
+| `as_sql` | 20 | seed_ops_02 | agentic_search → SQL |
+| `as_rag` | 20 | seed_ops_01 | agentic_search → RAG |
+| `as_mixed` | 20 | seed_mixed_01 | agentic_search → mixed |
+| `as_map` | 10 | — | AS + 高德 MCP |
+| `as_map_weather` | 10 | — | AS + 高德 MCP + 高德天气 |
+| `as_weather` | 10 | — | AS + weather skill |
+| `ext_neg` | 10 | ext_neg_01 | 反幻觉 / 禁泄露 |
+
+与 Agentic Search 集成的区别：本方案经 **nanobot COT 选工具**，断言 `ExecutionTraceBuilder.tools` 与出站 `format_user_visible_reply`。
+
+### 10.3 断言规则
+
+1. **工具路由**：`required_tools` / `forbidden_tools` 对照 tool 名与 tool_log 中文标签
+2. **出站质量**：无 Step/COT/SQL/表名泄露（复用 `harness/verify/cot_agent.py`）；温暖事务风
+3. **Skip**：缺 `DEV_AGI_*`、RAG 索引（`as_rag`/`as_mixed` 等）、MySQL（`as_sql`/`as_mixed`）时 `pytest.skip`
+4. **负向 `ext_neg`**：validator 单元 + 可选 live；不得在未查工具时编造数字/POI/天气
+
+### 10.4 TDD 迭代顺序
+
+1. 红：用例表 120 条 + registry 结构测试 + 负向 validator
+2. 绿 Iter A：`map_only` + `weather_only`（10+10）
+3. 绿 Iter B：`as_rag` + `as_sql`（20+20）
+4. 绿 Iter C：`as_mixed`（20）
+5. 绿 Iter D：`as_map` / `as_map_weather` / `as_weather`（30）
+6. 绿 Iter E：`ext_neg` live（10）
+7. Harness：`agent.C8` + `python harness/run.py --all --integration`
+
+### 10.5 命令
+
 ```bash
-# 单元（不含 integration）
+# 用例表结构 + 负向 validator（无需 LLM）
+python -m pytest tests/test_meituan_assistant_integration.py -m "not integration" -q
+
+# 全量 Agent 集成（110 条 live + 负向 live，耗时长）
+python -m pytest tests/test_meituan_assistant_integration.py -m integration -v
+
+# 按套件
+python -m pytest tests/test_meituan_assistant_integration.py -m "integration and agent_map" -v
+python -m pytest tests/test_meituan_assistant_integration.py -m "integration and agent_ops" -v
+python -m pytest tests/test_meituan_assistant_integration.py -m agent_neg -v
+
+# 工具层单元
 python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 
-# 高德 MCP 全链路（需 LLM + npx + 网络）
+# 高德 MCP smoke（map_03 对齐）
 python -m pytest tests/test_amap_mcp.py -m integration
-# 或
-python tests/test_amap_mcp.py
 ```
 
 ---
 
-## 11. 相关文件索引
+## 11. 约束条件 (Constraints)
+
+### C1: 运营查数必经 agentic_search
+- 涉及报表、SKU、类目、订单、流量时，每轮必须调用 `agentic_search`，不得仅凭会话记忆回答
+
+### C2: 工具路由
+- 纯天气 → weather skill；纯地图/路线 → 高德 MCP；运营+天气 → AS + weather skill；运营+地图 → AS + 高德 MCP
+
+### C3: 反幻觉
+- 禁止在未调用工具前编造数字、订单号、商品、地址、路线或天气
+
+### C4: COT 不可外露
+- 链式思考仅内部使用，用户可见回复禁止出现 Step/COT/工具名/SQL/表名
+
+### C5: 温暖事务风
+- 所有面向用户回复须符合 `response_guidelines`，禁止公文式「根据数据库查询结果」开头
+
+### C6: 钉钉单实例
+- 同会话忙时立即 ETA 回复，不进入 Agent 队列；Gateway 同端口单实例
+
+### C7: SOUL 同步
+- 修改 `prompt.yaml` 后须 `prepare_nanobot_runtime()` 刷新 `SOUL.md`
+
+---
+
+## Harness 门禁（Guides + Sensors）
+
+> 全局 Harness 规格：[`spec/harness_system.md`](harness_system.md)。全局注册表：[`harness/registry.yaml`](../harness/registry.yaml)。方案背景：[`spec/Harness改造方案.md`](Harness改造方案.md)。
+
+### 本模块约束（Inform）
+
+| 约束 ID | 标题 | Harness 测试类 |
+| --- | --- | --- |
+| `agent.C1`～`C7` | 运营查数、工具路由、反幻觉、COT 不可外露、温暖事务风、钉钉单实例、SOUL 同步 | `tests/test_harness_verify_agent.py` |
+| `agent.C8` | Agent 集成用例表 120 条 + 集成测试文件存在 | `TestAgent_C8_IntegrationGate` |
+
+运行时 Constrain：[`agent/tools.py`](../agent/tools.py) `format_user_visible_reply()` 过滤 COT/工具/SQL 泄露；[`agent/meituan_assistant.py`](../agent/meituan_assistant.py) 最终回复经 sanitize。
+
+### 何时跑 Harness
+
+| 场景 | 命令 |
+| --- | --- |
+| 修改 `meituan_assistant.py` / `tools.py` / `nanobot_config.py` / `prompt.yaml`（operations_agent）后 | `python harness/run.py --all` |
+| 修改钉钉文案或 SOUL 生成逻辑后 | 同上；改 prompt 后另须 `prepare_nanobot_runtime()` |
+| 日常启动 Web / Gateway / CLI | **不强制**跑 Harness |
+
+### 命令速查
+
+```bash
+python harness/run.py --all                    # Constrain + Harness Verify + 单元 pytest
+python harness/run.py --verify                 # 含 test_harness_verify_agent.py
+python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
+```
+
+---
+
+## 12. 相关文件索引
 
 | 文件 | 说明 |
 | --- | --- |
@@ -492,15 +613,21 @@ python tests/test_amap_mcp.py
 | [`spec/agent.md`](agent.md) | 本文件 |
 | [`spec/agentic_search.md`](agentic_search.md) | 检索编排 |
 | [`spec/cot_protocol.md`](cot_protocol.md) | COT Step 1～8 / C1～C6 |
+| [`spec/agent_test.md`](agent_test.md) | Agent 集成 120 条用例表 |
+| [`spec/harness_system.md`](harness_system.md) | Harness 全局门禁规格 |
 
 ---
 
-## 12. 变更记录
+## 13. 变更记录
 
 | 日期 | 说明 |
 | --- | --- |
 | 2026-07-07 | 初版：主 Agent 规格；用户业务流程图（通道 → COT 意图 → 工具分支）；Gradio Trace、钉钉、MCP 高德 |
 | 2026-07-07 | 意图路由：纯地图/天气 → 仅高德 MCP；运营+地图/天气 → agentic_search 与 MCP 同轮；禁止 web_search 替代 |
+| 2026-07-07 | 纯天气改走 weather skill（read_file + exec curl）；纯地图仍走高德 MCP；运营+天气与运营+地图拆分双工具路由 |
+| 2026-07-08 | §Harness 门禁：启动服务不强制跑 Harness；改代码/配置后建议 `python harness/run.py --all` |
+| 2026-07-08 | §10 Agent 集成 TDD：120 条用例（9 套件）；`agent_integration_cases.py` / `test_meituan_assistant_integration.py`；`agent.C8` |
+| 2026-07-09 | §Harness 门禁交叉引用 [`spec/harness_system.md`](harness_system.md) |
 
 ---
 

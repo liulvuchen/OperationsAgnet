@@ -1,49 +1,53 @@
-# agentic_search 模块行为规格说明
+# agentic_search -- 规格文档 (Specification)
 
-> 美团运营 Agentic Search 编排方案，用于 `agent/agentic_search.py` 实现与变更对照。  
-> 涉及技术栈：**LangGraph**、nanobot、`data/rag/rag_qa.py`、`data/sql/sql_vanna.py`、AGICTO LLM。  
-> **本文档描述编排层方案；RAG/SQL 底层能力见 `spec/rag_qa.md`、`spec/sql_vanna.md`。**
+> 本文档是项目的「一等公民」。所有实现代码都是本规格的可执行表达。  
+> 修改本文档时必须同步更新 [`agent/agentic_search.py`](../agent/agentic_search.py)、[`prompt.yaml`](../prompt.yaml) 与测试。
 
----
+## 功能目标
 
-## 1. 模块定位
+对用户自然语言问题完成 **结构化改写 → 意图校验 → 双引擎检索（RAG + SQL）→ 评估重试 → 跨源融合**，返回证据与 Trace 供主 Agent Step 7～8 成文。
 
 | 项目 | 说明 |
 | --- | --- |
-| 源文件 | `agent/agentic_search.py` |
-| 工具注册 | `agent/tools.py` → `agentic_search` |
-| 助手入口 | `agent/meituan_assistant.py` |
-| 业务目标 | 对用户自然语言问题完成 **结构化改写 → 意图校验 → 双引擎检索 → 评估重试 → 跨源融合** |
+| 源文件 | [`agent/agentic_search.py`](../agent/agentic_search.py) |
+| 工具注册 | [`agent/tools.py`](../agent/tools.py) → `agentic_search` |
 | 核心模式 | **LangGraph 状态图 + 结构化双轨改写（rag_query / sql_query）** |
-| 配置 | `config.toml` → `[agentic_search]`、`[nanobot_agent]` |
-| 提示词 | `prompt.yaml` → `agentic_search`（结构化改写 / 扩展 / 精炼）；主 Agent COT 见 `prompt.yaml` → `operations_agent.cot_protocol` |
-| COT 规格 | `spec/cot_protocol.md`（终稿：主 Agent Step 1～8 + 结构化改写 C1～C6） |
-
-### 1.1 核心数据流
-
-```mermaid
-flowchart TB
-    User[用户问题] --> Assistant[nanobot AgentLoop]
-    Assistant --> Tool[agentic_search 工具]
-    Tool --> Graph[LangGraph 编排]
-    Graph --> Pre[preprocess]
-    Pre --> SR[structured_rewrite<br/>COT C1～C6 → JSON]
-    SR --> CI[confirm_intent 规则仲裁]
-    CI --> NR[normalize_rewrite 补全]
-    NR --> BS[build_subtasks 双轨]
-    BS --> Exec[execute RAG/SQL 并行]
-    Exec --> Fin[finalize fuse + Trace]
-    Fin --> Assistant
-    Assistant --> Answer[最终回答<br/>主 Agent Step 7～8]
-```
+| 配置 | [`config.toml`](../config.toml) → `[agentic_search]` |
+| COT 规格 | [`spec/cot_protocol.md`](cot_protocol.md) §3 |
 
 **模块边界**：编排层不修改向量库与 MySQL；仅调用 `rag_qa.search()` 与 `sql_vanna.query_database()`。
 
-### 1.2 与主 Agent COT 协作
+## 系统架构
+
+```
+用户问题（经主 Agent 转发）
+      |
+      v
+  preprocess
+      |
+      v
+  structured_rewrite（COT C1～C6 --> JSON）
+      |
+      v
+  confirm_intent --> normalize_rewrite --> build_subtasks
+      |
+      v
+  execute（RAG / SQL 并行子任务）
+      |
+      v
+  finalize（证据融合 + Search Trace）
+      |
+      v
+  返回主 Agent（Step 7～8 成文）
+```
+
+---
+
+## 1. 与主 Agent 协作
 
 主 Agent 在调用本工具前完成 **Step 1～6**（听懂问题、定时间、决定调 `agentic_search`）；工具内完成 **C1～C6** 结构化改写与双引擎检索；主 Agent 收到证据后执行 **Step 7～8** 输出温暖事务风正文。
 
-端到端流程图与终稿全文见 **`spec/cot_protocol.md` §1.1**。
+端到端流程图与终稿全文见 **`spec/cot_protocol.md` §1**。
 
 ---
 
@@ -394,6 +398,58 @@ python -m pytest tests/ -v
 
 ---
 
+## 约束条件 (Constraints)
+
+### C1: 双轨分离
+- `mixed` 意图时 `rag_query` 与 `sql_query` 必须分离，不得合并为一句模糊问句，且不得相同
+
+### C2: 意图非空
+- `intent_hint=rag` → `rag_query` 非空；`sql` → `sql_query` 非空；`mixed` → 两者均非空
+
+### C3: 实体保留
+- 完整订单号（15～20 位）、SKU、条码、类目名、指标名须保留在改写结果中
+
+### C4: 模块边界
+- 编排层不得直接读写 Faiss/LanceDB/MySQL；仅通过 `rag_qa` / `sql_vanna` 接口
+
+### C5: SQS 防假通过
+- 集成测试须三层断言（结构化改写、子任务、证据内容），见 §10.6
+
+### C6: Trace 可追溯
+- `cot_summary`、`answer_hints` 须写入 Search Trace，便于 Gradio 执行过程面板展示
+
+---
+
+## Harness 门禁（Guides + Sensors）
+
+> 全局 Harness 规格：[`spec/harness_system.md`](harness_system.md)。全局注册表：[`harness/registry.yaml`](../harness/registry.yaml)。
+
+### 本模块约束（Inform）
+
+| 约束 ID | 标题 | Harness 测试类 |
+| --- | --- | --- |
+| `agentic_search.C1`～`C6` | 双轨分离、意图非空、实体保留、模块边界、SQS 防假通过、Trace 可追溯 | `tests/test_harness_verify_as.py` |
+
+Constrain Lint：[`harness/constrain.py`](../harness/constrain.py) 检查 `agentic_search.py` 不得直接 import `faiss` / `lancedb` / `pymysql`（C4）。
+
+### 何时跑 Harness
+
+| 场景 | 命令 |
+| --- | --- |
+| 修改 `agentic_search.py` / LangGraph 图 / 结构化改写 prompt 后 | `python harness/run.py --all` |
+| 仅验证编排约束 | `python -m pytest tests/test_harness_verify_as.py tests/test_langgraph_search_*.py -m "not integration" -q` |
+| Agentic Search 全链路（需 LLM + 索引 + MySQL） | `python -m pytest tests/test_langgraph_search_integration.py -m integration` |
+| 日常启动 Web / Gateway | **不强制**跑 Harness |
+
+### 命令速查
+
+```bash
+python harness/run.py --all
+python harness/run.py --all --integration   # 含 test_langgraph_search_integration
+```
+
+---
+
 ## 11. 入口与通道
 
 | 命令 | 说明 |
@@ -417,3 +473,4 @@ Gateway 与 CLI/Web 共用同一套 `agentic_search` 编排；主 Agent 系统�
 | 2026-06-30 | **第三版**：normalize 后处理、规则精调、SQS 防假通过、负向 TDD |
 | 2026-07-03 | **COT 终稿**：结构化改写 C1～C6 + `cot_summary`/`answer_hints`；规格见 `spec/cot_protocol.md`；主 Agent Step 1～8 经 `operations_agent.cot_protocol` 注入 SOUL.md |
 | 2026-07-05 | **数据导入 TDD**：`test_june_data_integration.py`（6 月 MySQL + RAG + 历史回归）；§10.7；共享 helper `rag_integration_helpers.py` |
+| 2026-07-08 | §Harness 门禁：C1～C6 注册于 registry；改编排代码后建议 `python harness/run.py --all` |

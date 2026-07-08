@@ -32,6 +32,9 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+from harness.verify.sql_vanna import assert_readonly_sql  # noqa: E402
 LANCEDB_PATH = Path(__file__).resolve().parent / "lancedb_data"
 CONFIG_TOML_PATH = PROJECT_ROOT / "config.toml"
 PROMPT_YAML_PATH = PROJECT_ROOT / "prompt.yaml"
@@ -44,7 +47,7 @@ N_RESULTS_SQL = 2
 MAX_SQL_FEW_SHOT = 2
 
 # LLM 配置（AGICTO 接口）
-LLM_MODEL = "qwen3.6-plus"
+LLM_MODEL = "qwen3.7-plus"
 LLM_TEMPERATURE = 0.2
 EMBEDDING_MODEL_DEFAULT = r"D:\dev\models\BAAI\bge-m3"
 EMBEDDING_DIM = 1024
@@ -742,6 +745,7 @@ def connect_vanna_to_mysql(
 
     def run_sql_mysql(sql: str) -> pd.DataFrame | None:
         try:
+            assert_readonly_sql(sql)
             conn.ping(reconnect=True)
             with conn.cursor() as cs:
                 cs.execute(sql)

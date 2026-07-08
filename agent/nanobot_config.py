@@ -150,7 +150,7 @@ def build_nanobot_config_dict() -> dict[str, Any]:
 
     api_key = os.getenv("DEV_AGI_API_KEY") or rag_cfg.get("dev_agi_api_key") or "${DEV_AGI_API_KEY}"
     base_url = os.getenv("DEV_AGI_URL") or rag_cfg.get("dev_agi_url") or "${DEV_AGI_URL}"
-    model = rag_cfg.get("llm_model", "qwen3.6-plus")
+    model = rag_cfg.get("llm_model", "qwen3.7-plus")
     workspace = _resolve_workspace_path(nb_cfg)
 
     config: dict[str, Any] = {

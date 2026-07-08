@@ -43,6 +43,7 @@ MySQL 表：`order_product_item`、`order_after_sales`、`order_problem`、`data
 
 ## 测试与启动
 
+- Harness：`python harness/run.py --all`（改代码/导入后建议；**启动 Web/Gateway 不强制**）。全局规格 [`spec/harness_system.md`](spec/harness_system.md)；场景与命令见 [`README.md`](README.md#harness-质量门禁) 与各 `spec/*.md` §Harness 门禁
 - 单元：`pytest -m "not integration"`
 - RAG 集成：`tests/test_rag_qa_integration.py`；6 月导入回归：`tests/test_june_data_integration.py`
 - LangGraph：`tests/test_langgraph_search_*.py`；标记 `integration`、`langgraph`

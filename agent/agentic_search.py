@@ -272,7 +272,7 @@ def _get_llm_credentials() -> tuple[str, str]:
 
 def _get_llm_model() -> str:
     cfg = load_config().get("rag_qa", {})
-    return str(cfg.get("llm_model", "qwen3.6-plus"))
+    return str(cfg.get("llm_model", "qwen3.7-plus"))
 
 
 def call_llm(system: str, user: str) -> str:

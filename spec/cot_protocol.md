@@ -1,13 +1,11 @@
-# COT 推理协议终稿（二 + 三组合）
+# COT 推理协议 -- 规格文档 (Specification)
 
-> 美团运营 AI 助手链式思考（Chain-of-Thought）提示词规格，用于 `prompt.yaml` 实现与变更对照。  
-> **主 Agent 编排**：`agent/meituan_assistant.py` → nanobot `SOUL.md`（`agent/nanobot_config.py` → `build_system_prompt()`）  
-> **结构化改写**：`agent/agentic_search.py` → `structured_rewrite_query()`  
-> **运行时提示词源**：`prompt.yaml` → `operations_agent.cot_protocol`、`agentic_search.rewrite_structured_*`
+> 本文档是项目的「一等公民」。所有实现代码都是本规格的可执行表达。  
+> 修改本文档时必须同步更新 [`prompt.yaml`](../prompt.yaml)、[`agent/nanobot_config.py`](../agent/nanobot_config.py) 与 [`spec/agentic_search.md`](agentic_search.md)。
 
----
+## 功能目标
 
-## 1. 组合说明
+定义美团运营 AI 助手**内部链式思考（COT）**协议：主 Agent 在调用工具与成文前完成 Step 1～8；`agentic_search` 在双轨检索前完成 C1～C6 结构化改写。COT **禁止**出现在用户可见回复中。
 
 | 版本 | 作用域 | prompt.yaml 键 | 步骤 |
 | --- | --- | --- | --- |
@@ -15,20 +13,37 @@
 | **三** | agentic_search 结构化改写 | `agentic_search.rewrite_structured_prompt` | C1～C6 + JSON |
 | **三附** | 结构化改写用户消息 | `agentic_search.rewrite_structured_user_template` | 触发 COT 后仅 JSON |
 
-**硬约束（全局）**：
+**实现入口**：主 Agent → [`agent/meituan_assistant.py`](../agent/meituan_assistant.py) / `SOUL.md`；结构化改写 → [`agent/agentic_search.py`](../agent/agentic_search.py) → `structured_rewrite_query()`。
 
-1. COT 全过程仅内部使用，**禁止**出现在用户可见回复、钉钉消息、Gradio 正文中。
-2. 主 Agent 需查数时：完成 Step 1～6（或 agentic_search C1～C6）后**先调用工具**，不得先向用户编造数字。
-3. 主 Agent 系统提示 `system_prompt` 第 8 条须引用本协议：`推理过程须遵循 cot_protocol（链式思考仅内部使用，禁止出现在用户可见回复中）`。
+## 系统架构
 
-**占位符**（组装时由代码替换，见 `nanobot_config.build_system_prompt()` / `agentic_search._format_prompt_template()`）：
+```
+用户提问
+      |
+      v
+主 Agent Step 1～6（问题还原 / 时间 / 实体 / 工具路由 / 执行计划）
+      |
+      v
+agentic_search 工具
+      |
+      v
+内部 COT C1～C6 --> StructuredRewrite JSON
+      |
+      v
+RAG / SQL 双轨检索 --> 证据 + Trace
+      |
+      v
+主 Agent Step 7～8（证据校验 --> 温暖事务风正文）
+      |
+      v
+用户（CLI / Gradio / 钉钉）
+```
 
-| 占位符 | 含义 |
-| --- | --- |
-| `{current_date}` | 当天 ISO 日期，如 `2026-07-03` |
-| `{current_year}` | 当前年份，如 `2026` |
+**占位符**（代码组装时替换）：`{current_date}` 当天 ISO 日期；`{current_year}` 当前年份。
 
-### 1.1 端到端协作流程（二 + 三如何配合）
+---
+
+## 1. 端到端协作流程
 
 ```mermaid
 flowchart TB
@@ -65,7 +80,8 @@ flowchart TB
 Step 1 问题还原
 - 用一句话复述用户问题（含隐含前提）。
 - 标注主题类型：[报表指标 / 订单明细 / 售后退款 / 流量转化 / 混合 / 地图位置 / 天气 / 地图+运营混合]。
-- 若涉及地理位置、POI、地址、步行/骑行/驾车/公交、路线、距离、天气预报 → 标记「需高德 MCP」。
+- 若涉及天气预报、实况天气 → 标记「需 weather skill」。
+- 若涉及地理位置、POI、地址、步行/骑行/驾车/公交、路线、距离 → 标记「需高德 MCP」。
 
 Step 2 时间与范围
 - 提取绝对日期、月份、区间、「本月/上周」等相对表达。
@@ -78,11 +94,13 @@ Step 3 实体与指标
 - 区分诉求：汇总 / 趋势 / 明细 / 对比 / 混合多指标。
 
 Step 4 工具路由
-- 纯地图/天气/路线/POI/旅游攻略（不涉及报表或订单数字）→ 本轮只调用高德地图 MCP（mcp_amap-maps_*），禁止 web_search / web_fetch。
+- 纯天气（不涉及报表或订单数字）→ 本轮只按 weather skill 执行（read_file skill + exec curl），禁止 web_search / web_fetch / 高德 maps_weather。
+- 纯地图/路线/POI/旅游攻略（不涉及报表或订单数字）→ 本轮只调用高德地图 MCP（mcp_amap-maps_*），禁止 web_search / web_fetch。
 - 运营与订单问题：本轮必须调用 agentic_search（即使历史会话出现过类似数字）。
-- 运营 + 地图/天气混合 → 同一轮必须同时调用 agentic_search 与高德地图 MCP。
+- 运营 + 天气混合 → 同一轮必须同时调用 agentic_search 与 weather skill。
+- 运营 + 地图混合 → 同一轮必须同时调用 agentic_search 与高德地图 MCP。
 - 仅当 agentic_search 不可用或调试底层检索时，才考虑 search_native_rag / query_operations_db。
-- 禁止用 read_file、exec、web_search、web_fetch 查运营报表、订单库、地点、路线或天气。
+- 禁止用 read_file、exec、web_search、web_fetch 查运营报表、订单库、地点、路线；纯天气 weather skill 工作流除外。
 
 Step 5 证据要求（反幻觉）
 - 明确哪些结论必须有工具返回支撑。
@@ -90,7 +108,8 @@ Step 5 证据要求（反幻觉）
 
 Step 6 执行计划
 - 若需运营数据：写出拟交给 agentic_search 的一句话查询（保留时间/类目/SKU/订单号）。
-- 若需地图/天气：写出拟调用的高德 MCP 能力（POI 关键词+城市、起终点、maps_weather 城市等）。
+- 若需天气：read_file skills/weather/SKILL.md，写出拟执行的 curl 命令（城市/格式/forecast 参数）。
+- 若需地图/路线：写出拟调用的高德 MCP 能力（POI 关键词+城市、起终点等）。
 - 若口径不清（类目层级、是否含退款），先按最可能口径查询，再在回复中说明假设。
 
 Step 7 工具结果校验
@@ -106,7 +125,7 @@ Step 8 用户正文起草
 - 查不到时：「关于您问的…，我这边核对后暂未找到对应记录，建议您…」
 
 === 执行顺序（硬约束）===
-1. 完成 Step 1～6 后：纯地图/天气 → 立即调用高德 MCP；需运营数据 → 立即调用 agentic_search；混合 → 两者均需调用，不得先编造。
+1. 完成 Step 1～6 后：纯天气 → 立即按 weather skill 执行；纯地图/路线 → 立即调用高德 MCP；需运营数据 → 立即调用 agentic_search；混合 → 对应工具均需调用，不得先编造。
 2. 收到全部工具结果后 → 执行 Step 7～8，再输出用户可见回复。
 3. COT 全过程仅内部使用；用户只能看到 Step 8 的正文。
 ```
@@ -233,7 +252,54 @@ C6. 若信息不足，最保守的查询写法是什么？风险点是什么？
 
 ---
 
-## 5. 变更与对照
+## 约束条件 (Constraints)
+
+以下约束直接对应测试与提示词校验：
+
+### C1: COT 不可外露
+- COT 全过程仅内部使用，**禁止**出现在用户可见回复、钉钉消息、Gradio 正文中
+- `system_prompt` 须引用：`推理过程须遵循 cot_protocol`
+
+### C2: 先工具后成文
+- 完成 Step 1～6（或 C1～C6）后**必须先调用工具**，不得先向用户编造数字
+
+### C3: Step 顺序
+- 主 Agent 须按 Step 1→8 顺序思考，每步 1～2 句，不得跳步
+
+### C4: 工具路由
+- 纯天气 → weather skill；纯地图/路线 → 高德 MCP；运营 → `agentic_search`；混合 → 对应工具同轮均需调用
+
+### C5: 结构化改写 JSON
+- `intent_hint=rag` 时 `rag_query` 不得为空；`sql` 时 `sql_query` 不得为空；`mixed` 时两者均不得为空且不得相同
+
+### C6: 占位符替换
+- `{current_date}`、`{current_year}` 须在运行时由代码替换，不得硬编码过期日期
+
+---
+
+## Harness 门禁（Guides + Sensors）
+
+> 全局 Harness 规格：[`spec/harness_system.md`](harness_system.md)。全局注册表：[`harness/registry.yaml`](../harness/registry.yaml)。
+
+### 本模块约束（Inform）
+
+| 约束 ID | 标题 | Harness 测试类 |
+| --- | --- | --- |
+| `cot_protocol.C1`～`C6` | COT 不可外露、先工具后成文、Step 顺序、工具路由、结构化 JSON、占位符替换 | `tests/test_harness_verify_agent.py`（`TestCotProtocol_*`） |
+
+与 [`spec/agent.md`](agent.md) C4/C5 及 [`harness/verify/cot_agent.py`](../harness/verify/cot_agent.py) 联动：用户可见回复经 `sanitize_user_reply` 过滤 Step/COT/工具名。
+
+### 何时跑 Harness
+
+| 场景 | 命令 |
+| --- | --- |
+| 修改 `prompt.yaml` → `operations_agent.cot_protocol` 或 `agentic_search.rewrite_structured_*` 后 | `python harness/run.py --all`；并 `prepare_nanobot_runtime()` 刷新 SOUL |
+| 修改 COT Step 1～8 或结构化改写 C1～C6 规则后 | 同上 + `python -m pytest tests/test_harness_verify_agent.py -q` |
+| 日常启动助手 | **不强制**跑 Harness |
+
+---
+
+## 5. 实现对照
 
 | 文件 | 职责 |
 | --- | --- |
@@ -250,4 +316,6 @@ C6. 若信息不足，最保守的查询写法是什么？风险点是什么？
 | 日期 | 说明 |
 | --- | --- |
 | 2026-07-03 | **COT 终稿**：主 Agent Step 1～8（Version 二）+ 结构化改写 C1～C6 与 `cot_summary` / `answer_hints`（Version 三）；与 `prompt.yaml` 实现对齐 |
-| 2026-07-07 | Step 1/4/6：地图/天气意图与高德 MCP 路由；运营+地图/天气同轮双工具；禁止 web_search 替代 MCP |
+| 2026-07-07 | Step 1/4/6：地图意图与高德 MCP 路由；运营+地图同轮双工具；禁止 web_search 替代 MCP |
+| 2026-07-07 | 纯天气改走 weather skill；运营+天气与运营+地图拆分；禁止 maps_weather 替代 skill |
+| 2026-07-08 | §Harness 门禁：COT 约束与 test_harness_verify_agent 对齐 |

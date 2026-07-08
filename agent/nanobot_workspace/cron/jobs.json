@@ -25,14 +25,21 @@
         "originMetadata": {}
       },
       "state": {
-        "nextRunAtMs": 1783071286934,
-        "lastRunAtMs": null,
-        "lastStatus": null,
+        "nextRunAtMs": 1783078620881,
+        "lastRunAtMs": 1783071286951,
+        "lastStatus": "ok",
         "lastError": null,
-        "runHistory": []
+        "runHistory": [
+          {
+            "runAtMs": 1783071286951,
+            "status": "ok",
+            "durationMs": 133930,
+            "error": null
+          }
+        ]
       },
       "createdAtMs": 1783064086900,
-      "updatedAtMs": 1783064086900,
+      "updatedAtMs": 1783071420881,
       "deleteAfterRun": false
     },
     {
@@ -59,14 +66,45 @@
         "originMetadata": {}
       },
       "state": {
-        "nextRunAtMs": 1783065886934,
-        "lastRunAtMs": null,
-        "lastStatus": null,
+        "nextRunAtMs": 1783075020899,
+        "lastRunAtMs": 1783073220896,
+        "lastStatus": "ok",
         "lastError": null,
-        "runHistory": []
+        "runHistory": [
+          {
+            "runAtMs": 1783065886942,
+            "status": "ok",
+            "durationMs": 2,
+            "error": null
+          },
+          {
+            "runAtMs": 1783067686974,
+            "status": "ok",
+            "durationMs": 3,
+            "error": null
+          },
+          {
+            "runAtMs": 1783069487000,
+            "status": "ok",
+            "durationMs": 4,
+            "error": null
+          },
+          {
+            "runAtMs": 1783071420894,
+            "status": "ok",
+            "durationMs": 0,
+            "error": null
+          },
+          {
+            "runAtMs": 1783073220896,
+            "status": "ok",
+            "durationMs": 3,
+            "error": null
+          }
+        ]
       },
       "createdAtMs": 1783064086915,
-      "updatedAtMs": 1783064086915,
+      "updatedAtMs": 1783073220899,
       "deleteAfterRun": false
     }
   ]

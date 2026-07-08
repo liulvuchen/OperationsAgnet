@@ -409,7 +409,7 @@ flowchart TB
       <tr><td>数据库</td><td>operationsdb (MySQL)</td><td>db_host/db_name 常量</td><td>训练读 DDL；Vanna run_sql 执行 SELECT；Agent toolkit 查 schema+执行</td></tr>
       <tr><td>向量库</td><td>LanceDB</td><td><code>data/sql/lancedb_data/</code></td><td>训练写入；Web 问答 RAG 读取；进程间持久化</td></tr>
       <tr><td>全局常量</td><td>db_user/password/host/name</td><td>L39-43</td><td>硬编码；password 为空字符串</td></tr>
-      <tr><td>全局常量</td><td>LLM_MODEL / EMBEDDING_MODEL</td><td>L51-53</td><td>qwen3.6-plus；bge-m3 绝对路径</td></tr>
+      <tr><td>全局常量</td><td>LLM_MODEL / EMBEDDING_MODEL</td><td>L51-53</td><td>qwen3.7-plus；bge-m3 绝对路径</td></tr>
       <tr><td>全局常量</td><td>N_RESULTS_*</td><td>L46-48</td><td>DDL=2, Doc=5, SQL=5</td></tr>
       <tr><td>环境变量</td><td>DEV_AGI_API_KEY / DEV_AGI_URL</td><td>build_agicto_client, build_sql_agent</td><td>无默认值；缺失时客户端行为未校验</td></tr>
       <tr><td>缓存</td><td>lru_cache(maxsize=1)</td><td>prompt/language/本地化 JS HTML</td><td>进程生命周期内不刷新；改 yaml 需重启</td></tr>
@@ -445,7 +445,7 @@ flowchart TB
     B2["build_agent_query_prompt"]
     B3["sql_agent.invoke"]
     B4["SQLDatabaseToolkit<br/>SQLAlchemy 连接"]
-    B5["ChatOpenAI qwen3.6-plus"]
+    B5["ChatOpenAI qwen3.7-plus"]
     B1 --> B2 --> B3 --> B4 --> B5
   end
 
@@ -475,7 +475,7 @@ flowchart TB
       <tr><td>Schema 来源</td><td>LanceDB DDL 向量 + prompt 文档</td><td>SQLDatabase 实时 introspect</td><td>SQLDatabase 实时 introspect</td></tr>
       <tr><td>Prompt 规则</td><td><code>get_sql_prompt</code> + <code>sql_response_guidelines</code></td><td><code>build_agent_query_prompt</code> + <code>SQL_PREFIX</code></td><td>硬编码英文 SQL 模板</td></tr>
       <tr><td>数据库</td><td>operationsdb @ localhost</td><td>operationsdb @ localhost</td><td>life_insurance @ 阿里云 RDS</td></tr>
-      <tr><td>模型</td><td>qwen3.6-plus</td><td>qwen3.6-plus</td><td>qwen-plus</td></tr>
+      <tr><td>模型</td><td>qwen3.7-plus</td><td>qwen3.7-plus</td><td>qwen-plus</td></tr>
       <tr><td>MySQL 驱动</td><td>pymysql 长连接</td><td>SQLAlchemy pymysql URI</td><td>SQLAlchemy pymysql URI</td></tr>
       <tr><td>训练数据</td><td>使用 LanceDB</td><td><strong>不使用</strong> LanceDB 召回</td><td>无向量库</td></tr>
       <tr><td>密码处理</td><td>pymysql 显式空密码</td><td>URI 省略密码段</td><td>URI 含密码</td></tr>

@@ -1,45 +1,42 @@
-# rag_qa 模块行为规格说明
+# rag_qa -- 规格文档 (Specification)
 
-> 美团运营知识库 RAG 问答方案设计文档，用于后续 `data/rag/rag_qa.py` 实现与变更对照。  
-> 涉及技术栈：本地 bge-m3（SentenceTransformer）、bge-reranker（CrossEncoder）、BM25、Faiss（支持 GPU）、LanceDB、AGICTO LLM 接口（qwen3.6-plus）。  
-> **本文档仅描述方案，不包含代码实现。**
+> 本文档是项目的「一等公民」。所有实现代码都是本规格的可执行表达。  
+> 修改本文档时必须同步更新 [`data/rag/rag_qa.py`](../data/rag/rag_qa.py)、[`config.toml`](../config.toml) 与 TDD 测试。
 
----
+## 功能目标
 
-## 1. 模块定位
+对 `美团/` 文件夹内运营报表（CSV / XLSX / MD）提供**自然语言 → 混合检索 → Rerank → LLM 生成答案**能力，作为 Agentic Search 的 RAG 子引擎。
 
+| 项目 | 说明 |
+| --- | --- |
+| 源文件 | [`data/rag/rag_qa.py`](../data/rag/rag_qa.py) |
+| 核心模式 | **扫描 + 层次切片 + bge-m3 + BM25/Faiss 混合检索 + bge-reranker + 父块召回** |
+| 配置 | [`config.toml`](../config.toml) → `[rag_qa]`；提示词 [`prompt.yaml`](../prompt.yaml) |
+| 交互形式 | CLI（build / search / ask / chat）及 Agent 工具 `search_native_rag` |
 
-| 项目    | 说明                                                                               |
-| ----- | -------------------------------------------------------------------------------- |
-| 计划源文件 | `data/rag/rag_qa.py`                                                             |
-| 业务目标  | 对 `美团/` 文件夹内运营报表类文件（CSV / XLSX / MD）提供**自然语言 → 向量召回 → LLM 生成答案**能力               |
-| 核心模式  | **文件扫描 + 层次切片 + bge-m3 向量化 + BM25/Faiss 混合检索 + bge-reranker 重排 + 父块召回 + CLI 问答** |
-| 数据来源  | 仅向量库召回的已索引 chunk，无其他查询通道                                                         |
-| 交互形式  | **命令行 CLI**（单次问答 / 交互式多轮）                                                        |
-| 配置外置  | 运行时配置 → `config.yaml`（`rag_qa` 节点）；业务提示词 → `prompt.yaml`（`rag_qa` 节点）            |
+**模块边界**：仅从本地向量库召回已索引 chunk，不连接 MySQL、不生成 SQL。
 
+## 系统架构
 
-### 1.1 核心数据流
-
-```mermaid
-flowchart LR
-    User[用户提问] --> CLI[CLI]
-    CLI --> Embed[bge-m3]
-    Embed --> Hybrid[BM25+Faiss混合检索]
-    Hybrid --> Rerank[bge-reranker重排]
-    Rerank --> Parent[MD父块召回]
-    Parent --> Ctx[上下文组装]
-    Ctx --> LLM[LLM生成答案]
-    LLM --> User
+```
+美团/ 报表文件（排除 订单数据/）
+      |
+      v
+  扫描 + 切片（CSV行 / MD标题 / XLSX行）
+      |
+      v
+  bge-m3 Embedding --> Faiss + LanceDB + BM25
+      |
+      v
+用户提问 --> 混合检索 --> bge-reranker 重排 --> MD父块召回
+      |
+      v
+  上下文组装 --> AGICTO LLM --> 答案
 ```
 
-
-
-**模块边界**：本模块**仅**从本地向量库（Faiss + LanceDB）召回已索引片段，不连接 MySQL、不生成 SQL、不访问外部数据库。
-
 ---
 
-## 2. 数据源与扫描规则
+## 1. 数据源与扫描规则
 
 ### 2.1 扫描根目录
 
@@ -776,7 +773,7 @@ sequenceDiagram
     participant User
     participant CLI
     participant RAG as 检索模块
-    participant LLM as AGICTO/qwen3.6-plus
+    participant LLM as AGICTO/qwen3.7-plus
 
     User->>CLI: 输入问题
     CLI->>RAG: search(question)
@@ -791,7 +788,7 @@ sequenceDiagram
 **LLM 调用**（对齐 `at/DEV_AGI进行LLM请求.py`）：
 
 - 客户端：`OpenAI(api_key, base_url)` 兼容 AGICTO。
-- 模型：`qwen3.6-plus`。
+- 模型：`qwen3.7-plus`。
 - 消息结构：
   - `system`：`build_rag_system_prompt()`（来自 prompt.yaml，运行时注入 `{current_date}` / `{current_year}`）
   - `user`：上下文 + 用户问题
@@ -982,7 +979,7 @@ rag_qa:
 
   # LLM（AGICTO）；凭证从环境变量读取，与 at/DEV_AGI进行LLM请求.py 一致
   # DEV_AGI_API_KEY、DEV_AGI_URL
-  llm_model: "qwen3.6-plus"
+  llm_model: "qwen3.7-plus"
 
   # XLSX 特殊行号（商品列表等）
   xlsx_header_row: 1              # 列名所在行（1-based）
@@ -1254,6 +1251,60 @@ flowchart TB
 
 ---
 
+## 14. 约束条件 (Constraints)
+
+### C1: 扫描排除
+- `美团/订单数据/**` 必须排除，不得索引订单 CSV 原始文件
+
+### C2: 检索仅本地
+- 问答答案必须基于已索引 chunk，禁止编造未召回的数值
+
+### C3: 混合检索
+- search 路径须 BM25 + Faiss 混合，经 bge-reranker 重排后组装上下文
+
+### C4: MD 父块召回
+- MD 切片命中子块时须召回父块上下文，避免类目层级信息丢失
+
+### C5: 门店元数据
+- 每个 chunk 须写入门店元数据（鲸条甄选超市 / 29800447 / 上海）
+
+### C6: 集成测试
+- 24 条 search 用例 + 索引完整性须通过 `@pytest.mark.integration` 门禁
+
+---
+
+## Harness 门禁（Guides + Sensors）
+
+> 全局 Harness 规格：[`spec/harness_system.md`](harness_system.md)。全局注册表：[`harness/registry.yaml`](../harness/registry.yaml)。
+
+### 本模块约束（Inform）
+
+| 约束 ID | 标题 | Harness 测试类 |
+| --- | --- | --- |
+| `rag_qa.C1`～`C6` | 扫描排除、检索仅本地、混合检索、父块召回、门店元数据、集成测试 | `tests/test_harness_verify_rag.py` |
+
+Constrain：`scan_files` 硬排除 `美团/订单数据`（C1，与 [`spec/data_cleaning.md`](data_cleaning.md) C5 一致）。
+
+### 何时跑 Harness
+
+| 场景 | 命令 |
+| --- | --- |
+| 修改 `rag_qa.py` / 切片策略 / `[rag_qa]` 配置后 | `python harness/run.py --all` |
+| **建库或增量索引后** | `python harness/run.py --all --integration`（含 24 条 search + 6 月回归） |
+| 仅 RAG 单元 + Harness 约束 | `python -m pytest tests/test_harness_verify_rag.py tests/test_rag_qa_*.py -m "not integration" -q` |
+| 切片准确性全链路（需已 build） | `python -m pytest tests/test_rag_qa_integration.py -m integration` |
+| 日常启动 Web / Gateway | **不强制**跑 Harness |
+
+### 命令速查
+
+```bash
+python harness/run.py --all
+python data/rag/rag_qa.py build --stages          # 集成测试前置
+python harness/run.py --all --integration
+```
+
+---
+
 ## 15. 变更记录
 
 
@@ -1270,6 +1321,7 @@ flowchart TB
 | 2026-06-27 | MD 一级块子标题截断（§3.4）；CSV 全行去重（§3.2）；`build_stages` 拆分商品分类/商品销售；`delete-stage` CLI |
 | 2026-06-27 | 全量 6 阶段 build 完成：25,143 chunks；集成用例对齐 202604 路径约束与 top_k 调参；§11 规模更新实测值        |
 | 2026-07-05 | §16.6 6 月数据导入 TDD（`test_june_data_integration.py`）；共享 `rag_integration_helpers.py`；`conftest` 增加 MySQL fixture |
+| 2026-07-08 | §Harness 门禁；§16.4 流量类用例对齐 6 月索引（`seed_02`/`ext_05`/`ext_07` 使用 `source_file_contains_any`） |
 
 
 ---
@@ -1292,8 +1344,11 @@ tests/
 ├── test_rag_qa_retrieval.py      # §5/§7 混合融合、Faiss/BM25、持久化、search mock
 ├── test_rag_qa_prompt_qa.py      # §7.3/§9.2 prompt 组装、检索输出、ask/CLI mock
 └── test_rag_qa_integration.py    # §16.4 @pytest.mark.integration 全链路 search
+├── test_harness_verify_rag.py    # Harness C1～C6 约束 Verify
 pytest.ini                        # 注册 integration marker
 ```
+
+**Harness 与 TDD**：`test_harness_verify_rag.py` 校验 §14 约束机械规则（`python harness/run.py --verify`）；`test_rag_qa_integration.py` 校验 24 条切片语义召回（`-m integration`）。建库/导入后建议 `python harness/run.py --all --integration`。
 
 ### 16.2 运行方式
 
@@ -1315,6 +1370,10 @@ python -m pytest tests/test_rag_qa_integration.py -v -m integration
 
 # 6 月数据导入回归（MySQL + RAG 索引 + 4–5 月历史）
 python -m pytest tests/test_june_data_integration.py -v
+
+# Harness 门禁（改 rag_qa 代码/建库后建议）
+python harness/run.py --all
+python harness/run.py --all --integration
 
 # 运行全部测试
 python -m pytest tests/ -v
@@ -1369,7 +1428,7 @@ python -m pytest tests/ -v
 | ID      | 验证问题                   | 期望召回切片特征                                                           |
 | ------- | ---------------------- | ------------------------------------------------------------------ |
 | seed_01 | 4月胶带胶水类目的销售额是多少？       | `source_file` 含「商品分类销售」；`heading_path`/text 含「胶带胶水」；text 含「459.46」 |
-| seed_02 | 门店曝光人数趋势               | `source_file` 含「门店流量明细」；text 含「曝光人数」                               |
+| seed_02 | 门店曝光人数趋势               | `source_file` 含「门店流量明细」或「流量渠道明细」；text 含「曝光人数」                               |
 | seed_03 | SKU TJ13204 的销量        | `source_file` 含「商品销售」；text 含「TJ13204」（BM25 精确匹配）                   |
 | seed_04 | 4月评价分析明细中商品质量评分1.0的用户评价 | `source_file` 含「评价数据」；`date_range` 含 `202604`；text 含「商品质量评分: 1.0」 |
 
@@ -1385,9 +1444,9 @@ python -m pytest tests/ -v
 | ext_02 | 花生二级类目4月销量和实际销售额      | 商品分类销售；heading 含「花生」；text 含「总销量」     |
 | ext_03 | 4月乐事二级类目实际销售额是多少        | 商品分类销售 MD 且 `202604`；heading 含「乐事」                 |
 | ext_04 | 袋装泡面类目总销量占比           | 商品分类销售；heading 含「袋装泡面」；text 含「总销量占比」 |
-| ext_05 | 4月1日门店曝光人数是多少         | 门店流量明细 CSV 且 `202604`；text 含「曝光人数」（不要求具体日期行进 top_k）  |
+| ext_05 | 6月1日门店曝光人数是多少         | 流量明细 CSV 且 `202606`；text 含「曝光人数」  |
 | ext_06 | 4月搜索渠道下单人数            | 流量渠道明细且 `202604`；text 同时含「搜索」「下单人数」              |
-| ext_07 | 4月3日曝光入店转化率           | 门店流量明细且 `202604`；text 含「曝光-入店率」                    |
+| ext_07 | 6月曝光入店转化率           | 流量/门店流量明细且 `202606`；text 含「曝光-入店率」                    |
 | ext_08 | 4月1日推单数和有效订单数         | 门店成交明细且 `202604`；text 含「推单数」                       |
 | ext_09 | 4月2日推单数和原价交易额         | 门店成交明细且 `202604`；text 含「推单数」                       |
 | ext_10 | 4月商家补贴金额情况            | 门店成交明细或门店财务明细；text 含「商家补贴」           |

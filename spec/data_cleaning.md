@@ -1,75 +1,46 @@
-# data_cleaning 模块行为规格说明
+# data_cleaning -- 规格文档 (Specification)
 
-> 美团运营报表数据清洗方案设计文档，用于后续 [`data/read_*.py`](../data/read_common.py) 实现与变更对照。  
-> 涉及技术栈：pandas、openpyxl（商品列表 XLSX）、UTF-8/GBK 编码兼容、原子写盘。  
-> **本文档仅描述方案，不包含代码实现。**
+> 本文档是项目的「一等公民」。所有实现代码都是本规格的可执行表达。  
+> 修改本文档时必须同步更新 [`data/read_*.py`](../data/read_common.py)、[`data/run_data_cleaning.py`](../data/run_data_cleaning.py) 与 TDD 测试。
 
----
+## 功能目标
 
-## 1. 模块定位
+对 `美团/` 目录内导出的 CSV / XLSX 原始报表进行**标准化清洗**，为 RAG 建库（[`data/rag/rag_qa.py`](../data/rag/rag_qa.py)）与 MySQL 导入（[`data/import_order_data_to_mysql.py`](../data/import_order_data_to_mysql.py)）提供干净数据源。
 
 | 项目 | 说明 |
 | --- | --- |
-| 公共源文件 | [`data/read_common.py`](../data/read_common.py) |
-| 业务脚本 | [`read_product_list.py`](../data/read_product_list.py)、[`read_category_sales.py`](../data/read_category_sales.py)、[`read_review_data.py`](../data/read_review_data.py)、[`read_store_finance_detail.py`](../data/read_store_finance_detail.py)、[`read_store_transaction_detail.py`](../data/read_store_transaction_detail.py)、[`read_traffic_channel_detail.py`](../data/read_traffic_channel_detail.py)、[`read_store_traffic_detail.py`](../data/read_store_traffic_detail.py)、[`read_order_product_data.py`](../data/read_order_product_data.py)、[`read_after_sales_order_data.py`](../data/read_after_sales_order_data.py) |
-| 业务目标 | 对 `美团/` 文件夹内导出的 CSV / XLSX 原始报表进行**标准化清洗**，为 RAG 建库（[`data/rag/rag_qa.py`](../data/rag/rag_qa.py)）与 MySQL 导入（[`data/import_order_data_to_mysql.py`](../data/import_order_data_to_mysql.py)）提供干净数据源 |
-| 核心模式 | **公共工具复用 + 按目录批量扫描 + 幂等清洗 + 原地覆盖写回** |
-| 数据来源 | 本地 `美团/` 目录下的原始导出文件 |
-| 交互形式 | **命令行 CLI**（各脚本独立 `python data/read_xxx.py` 入口） |
-| 配置外置 | 无独立 config；各脚本内常量定义扫描目录与日期列 |
+| 公共模块 | [`data/read_common.py`](../data/read_common.py) |
+| 统一入口 | [`data/run_data_cleaning.py`](../data/run_data_cleaning.py) |
+| 核心模式 | **公共工具复用 + 批量扫描 + 幂等清洗 + 原子写盘** |
+| 交互形式 | 命令行 CLI（各脚本独立或统一入口） |
 
-### 1.1 核心数据流
+**模块边界**：本模块仅清洗本地文件并原地覆盖，不连接数据库、不生成向量、不调用 LLM。
 
-```mermaid
-flowchart LR
-    Raw[美团原始 CSV/XLSX] --> Detect[编码检测]
-    Detect --> Clean[清洗逻辑]
-    Clean --> DropCol[删全空/全相同列]
-    Clean --> DateFmt[日期格式化]
-    Clean --> StrClean[字符串去空白/制表符]
-    DropCol --> Save[原子写回 UTF-8]
-    DateFmt --> Save
-    StrClean --> Save
-    Save --> Downstream[RAG 建库 / MySQL 导入]
+## 系统架构
+
 ```
-
-**模块边界**：本模块**仅**清洗本地文件并原地覆盖，不连接数据库、不生成向量、不调用 LLM。订单 MySQL 导入由 [`data/import_order_data_to_mysql.py`](../data/import_order_data_to_mysql.py) 单独负责，复用订单类清洗函数。
-
-**下游消费者**：
-
-| 下游模块 | 使用的清洗函数 / 工具 |
-| --- | --- |
-| [`import_order_data_to_mysql.py`](../data/import_order_data_to_mysql.py) | `read_csv_file`、`detect_source_encoding`、`clean_order_product_data`、`clean_after_sales_order_data` |
-| [`rag_qa.py`](../data/rag/rag_qa.py) | 消费清洗后的 CSV / MD / XLSX（`美团/订单数据/**` excluded） |
-
-### 1.2 脚本类型划分
-
-```mermaid
-flowchart TB
-    subgraph CSV清洗["CSV 就地清洗（7 个脚本）"]
-        A1[扫描目录 *.csv] --> A2[detect_source_encoding]
-        A2 --> A3[read_csv_file]
-        A3 --> A4[clean_fn 业务清洗]
-        A4 --> A5{needs_save?}
-        A5 -->|是| A6[save_csv_file UTF-8]
-        A5 -->|否| A7[跳过保存]
-    end
-
-    subgraph MD导出["CSV → MD（1 个脚本）"]
-        B1[read_category_sales] --> B2[build_category_tree]
-        B2 --> B3[export_category_sales_md]
-    end
-
-    subgraph Excel清洗["Excel 清洗（1 个脚本）"]
-        C1[read_product_list] --> C2[detect_data_start_index]
-        C2 --> C3[get_columns_to_drop]
-        C3 --> C4[to_excel 覆盖]
-    end
+美团/ 原始 CSV/XLSX
+      |
+      v
+  编码检测（GBK/UTF-8）
+      |
+      v
+  业务清洗（删列 / 日期 / 字符串）
+      |
+      v
+  原子写回 UTF-8（或 CSV-->MD + 删源 CSV）
+      |
+      v
+  +------------------+------------------+
+  |                  |                  |
+  v                  v                  v
+RAG 建库        MySQL 导入         TDD 回归
+(rag_qa)    (import_order_data)
 ```
 
 ---
 
-## 2. 数据源与扫描规则
+## 1. 数据源与扫描规则
 
 ### 2.1 脚本与目录映射
 
@@ -787,6 +758,8 @@ flowchart TB
 
 **阶段 4 — TDD 验证**：自动执行 §14 定义的 pytest 套件；**全部通过**方视为本次导入成功。
 
+**阶段 5 — Harness 门禁（建议）**：流水线完成后手动或通过 CI 执行 `python harness/run.py --all --integration`，校验 [`harness/registry.yaml`](../harness/registry.yaml) 中 data_cleaning / data_model / rag_qa 相关 C 约束。日常启动 Web/Gateway **不强制**此步骤。
+
 ### 13.3 CLI 设计
 
 ```bash
@@ -815,6 +788,13 @@ python data/run_data_cleaning.py --tdd-only --tdd-month 202607
 | `--skip-tdd` | false | 跳过 TDD（调试用，**生产导入不建议**） |
 | `--tdd-month` | 全部 | 文件名日期 token，如 `202607` |
 | `--tdd-only` | false | 仅执行阶段 4 |
+
+**Harness 建议**（阶段 4 通过后）：
+
+```bash
+python harness/run.py --all              # 快速门禁（~1 分钟）
+python harness/run.py --all --integration  # 含 RAG search + MySQL 全链路
+```
 
 ### 13.4 控制台输出约定
 
@@ -963,6 +943,54 @@ pytest tests/test_data_import_tdd.py -m integration --tb=short -q
 
 ---
 
+---
+
+## 14. 约束条件 (Constraints)
+
+### C1: 编码统一
+- 清洗后 CSV 必须 UTF-8 写盘；读入须 `detect_source_encoding` 兼容 GBK
+
+### C2: 原子写盘
+- 保存须经临时文件再 rename，避免半写 corrupt
+
+### C3: 幂等
+- `needs_save=false` 时不得无意义覆盖；重复运行结果一致
+
+### C4: 类目 CSV 转 MD
+- `read_category_sales` 成功导出 MD 后须删除源 CSV，避免 RAG 重复索引
+
+### C5: 订单数据隔离
+- `美团/订单数据/**` 仅走 MySQL 导入，不进入 RAG 扫描（与 `rag_qa` 排除规则一致）
+
+### C6: TDD 门禁
+- 新月份数据导入后须跑 `test_data_import_tdd.py` 快速层；全链路层需索引与 MySQL 就绪
+
+---
+
+## Harness 门禁（Guides + Sensors）
+
+> 全局 Harness 规格：[`spec/harness_system.md`](harness_system.md)。全局注册表：[`harness/registry.yaml`](../harness/registry.yaml)。
+
+### 本模块约束（Inform）
+
+| 约束 ID | 标题 | Harness 测试类 |
+| --- | --- | --- |
+| `data_cleaning.C1`～`C6` | 编码、原子写盘、幂等、CSV 转 MD、订单隔离、TDD 门禁 | `tests/test_harness_verify_cleaning.py`（`TestDataCleaning_*`） |
+| `data_model.C1`～`C5` | 表白名单、订单 JOIN、RAG/SQL 分工、导入幂等、订单不进 RAG | 同上（`TestDataModel_*`） |
+
+### 何时跑 Harness
+
+| 场景 | 命令 |
+| --- | --- |
+| 修改任意 `read_*.py` / `run_data_cleaning.py` 后 | `python harness/run.py --all` |
+| **`run_data_cleaning.py` 全流程完成后** | `python harness/run.py --all --integration` |
+| 仅 TDD 快速层（§14） | `python data/run_data_cleaning.py --tdd-only` |
+| 日常启动 Web / Gateway | **不强制**跑 Harness |
+
+§14 TDD 与 Harness 分工：TDD（`test_data_import_tdd.py`）验证**数据导入正确性**；Harness Verify 验证 **C 约束机械合规**（编码、原子写盘、订单隔离等）。
+
+---
+
 ## 15. 变更记录
 
 | 日期 | 说明 |
@@ -975,6 +1003,7 @@ pytest tests/test_data_import_tdd.py -m integration --tb=short -q
 | 2026-07-07 | 各脚本名增加可点击跳转链接；商品分类销售 MD 导出后删除源 CSV |
 | 2026-07-07 | §13 统一入口 `run_data_cleaning.py` 规格；§14 TDD 红-绿-重构验证方案（新数据导入 + 老数据回归） |
 | 2026-07-07 | 实现 `run_data_cleaning.py`、`test_data_import_tdd.py`、`data_import_tdd_registry.py` |
+| 2026-07-08 | §Harness 门禁；§13 阶段 5 建议跑 `python harness/run.py --all --integration` |
 
 ---
 

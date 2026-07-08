@@ -16,7 +16,7 @@ client = OpenAI(
 
 def get_response(message_data):
     return client.chat.completions.create(
-        model='qwen3.6-plus',
+        model='qwen3.7-plus',
         messages=message_data
     )
 

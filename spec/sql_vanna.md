@@ -1,42 +1,45 @@
-# sql_vanna 模块行为规格说明
+# sql_vanna -- 规格文档 (Specification)
 
-> 美团运营订单库自然语言 SQL 查询方案设计文档，用于后续 `data/sql/sql_vanna.py` 实现与变更对照。  
-> 涉及技术栈：MySQL（pymysql）、LanceDB、Vanna（legacy）、SentenceTransformer bge-m3、AGICTO LLM 接口（qwen3.6-plus）。  
-> **本文档仅描述方案，不包含代码实现。**
+> 本文档是项目的「一等公民」。所有实现代码都是本规格的可执行表达。  
+> 修改本文档时必须同步更新 [`data/sql/sql_vanna.py`](../data/sql/sql_vanna.py)、[`config.toml`](../config.toml) 与测试。
 
----
+## 功能目标
 
-## 1. 模块定位
+对 `operationsdb` 美团运营订单库提供**自然语言 → SQL → MySQL 查询结果**能力，作为 Agentic Search 的 SQL 子引擎。
 
 | 项目 | 说明 |
-|------|------|
-| 计划源文件 | `data/sql/sql_vanna.py` |
-| 业务目标 | 对 `operationsdb`（美团运营订单数据）提供**自然语言 → SQL → MySQL 查询结果**能力 |
-| 核心模式 | **向量库训练**（LanceDB）+ **SQL 样例 few-shot 召回** + **紧凑 Prompt 生成 SQL** + **MySQL 执行** |
-| 数据来源 | MySQL 实时查询；Schema 上下文来自 `prompt.yaml` 紧凑字段说明 + 向量召回 SQL 样例 |
-| 交互形式 | **Web 界面**（Vanna Flask，默认）/ **CLI demo**（单次示例查询）/ **train**（手动训练向量库） |
-| 配置外置 | 运行时配置 → `config.toml`（`vanna_sql` / `business_tables` / `sample_sql_pairs` / `demo`）；业务提示词 → `prompt.yaml`；界面文案 → `language.yaml` |
+| --- | --- |
+| 源文件 | [`data/sql/sql_vanna.py`](../data/sql/sql_vanna.py) |
+| 核心模式 | **LanceDB 训练 + SQL few-shot 召回 + 紧凑 Prompt 生成 SQL + MySQL 执行** |
+| 配置 | [`config.toml`](../config.toml) → `[vanna_sql]`、`business_tables`、`sample_sql_pairs` |
+| 交互形式 | Web（Vanna Flask）/ CLI demo / Agent 工具 `query_operations_db` |
 
-### 1.1 核心数据流
+**模块边界**：仅连接 MySQL 白名单 4 表，不访问 `美团/` 报表、不调用 rag_qa 向量库。
 
-```mermaid
-flowchart LR
-    User[用户提问] --> Entry[Web / CLI demo]
-    Entry --> RAG[LanceDB 召回 SQL 样例]
-    RAG --> Prompt[紧凑 Prompt 组装]
-    Prompt --> LLM[AGICTO 生成 SQL]
-    LLM --> MySQL[(MySQL operationsdb)]
-    MySQL --> Result[查询结果]
-    Result --> User
+## 系统架构
+
 ```
-
-**模块边界**：本模块**仅**连接本地 MySQL `operationsdb` 与白名单 4 张业务表，不访问 `美团/` 报表文件、不调用 rag_qa 向量库。
-
-**与历史版本差异**：已移除 LangChain SQL Agent 双路径；Web 与 CLI demo 统一走 Vanna `generate_sql` + `submit_prompt` 链路。
+用户自然语言问题
+      |
+      v
+  LanceDB 召回 SQL 样例（few-shot）
+      |
+      v
+  紧凑 Prompt（schema + 样例 + 业务规则）
+      |
+      v
+  AGICTO LLM 生成 SQL
+      |
+      v
+  MySQL operationsdb（4 张白名单表）
+      |
+      v
+  查询结果（DataFrame / 文本）
+```
 
 ---
 
-## 2. 数据源与业务表
+## 1. 数据源与业务表
 
 ### 2.1 数据库
 
@@ -304,7 +307,7 @@ sequenceDiagram
 |------|-----|
 | 客户端 | `OpenAI`（`build_agicto_client`） |
 | 入口 | `MyVanna.submit_prompt` |
-| 模型 | `qwen3.6-plus` |
+| 模型 | `qwen3.7-plus` |
 | 温度 | 0.2 |
 | 凭证 | 环境变量 `DEV_AGI_API_KEY` / `DEV_AGI_URL` 优先，fallback `config.toml → vanna_sql` |
 
@@ -431,7 +434,7 @@ allow_llm_see_data = false
 
 | 常量 | 值 |
 |------|-----|
-| `LLM_MODEL` | qwen3.6-plus |
+| `LLM_MODEL` | qwen3.7-plus |
 | `LLM_TEMPERATURE` | 0.2 |
 | `EMBEDDING_DIM` | 1024 |
 | `N_RESULTS_SQL` | 2 |
@@ -659,6 +662,52 @@ OperationsAgnet/
 
 ---
 
+## 16. 约束条件 (Constraints)
+
+### C1: 表白名单
+- 仅 `business_tables` 配置的 4 张表允许训练、生成 SQL 与执行
+
+### C2: 只读查询
+- 生成的 SQL 必须为 SELECT；禁止 INSERT/UPDATE/DELETE/DROP
+
+### C3: 订单号联查
+- 三表 JOIN 须以 `order_no` / `display_order_no` 为键，见 [`spec/数据.md`](数据.md)
+
+### C4: 紧凑 Prompt
+- Web/CLI 统一走 Vanna `generate_sql` + `submit_prompt`，禁止回退 LangChain Agent 双路径
+
+### C5: 凭证
+- LLM 凭证优先环境变量 `DEV_AGI_API_KEY`、`DEV_AGI_URL`
+
+### C6: allow_llm_see_data
+- 默认 `false`；仅当配置显式开启时 LLM 可见查询结果样本
+
+---
+
+## Harness 门禁（Guides + Sensors）
+
+> 全局 Harness 规格：[`spec/harness_system.md`](harness_system.md)。全局注册表：[`harness/registry.yaml`](../harness/registry.yaml)。
+
+### 本模块约束（Inform）
+
+| 约束 ID | 标题 | Harness 测试类 / Lint |
+| --- | --- | --- |
+| `sql_vanna.C1` | 表白名单 | `TestSqlVanna_C1_TableWhitelist` |
+| `sql_vanna.C2` | 只读 SELECT | `TestSqlVanna_C2_Readonly`；[`harness/verify/sql_vanna.py`](../harness/verify/sql_vanna.py) `assert_readonly_sql` |
+| `sql_vanna.C3`～`C6` | 订单号联查、紧凑 Prompt、凭证、allow_llm_see_data | `tests/test_harness_verify_sql.py` |
+
+Constrain Lint：禁止 LangChain SQL Agent 双路径（C4）；`run_sql` 执行前强制只读校验（C2）。
+
+### 何时跑 Harness
+
+| 场景 | 命令 |
+| --- | --- |
+| 修改 `sql_vanna.py` / `[vanna_sql]` / SQL 相关 prompt 后 | `python harness/run.py --all` |
+| 仅 SQL 约束快速验证 | `python -m pytest tests/test_harness_verify_sql.py tests/test_config_prompt_split.py -q` |
+| 日常启动 Web 助手或 `sql_vanna web` | **不强制**跑 Harness |
+
+---
+
 ## 17. 变更记录
 
 | 日期 | 说明 |
@@ -669,6 +718,7 @@ OperationsAgnet/
 | 2026-06-29 | 紧凑 Prompt：`sql_prompt_schema` 替代 DDL 注入；`generate_sql` 仅召回 SQL few-shot |
 | 2026-06-29 | MySQL 连接改读 `config.toml → vanna_sql`；AGICTO 凭证环境变量优先 |
 | 2026-06-29 | `N_RESULTS_SQL=2`、`MAX_SQL_FEW_SHOT=2`；`query_database` 走 Vanna 原生链路 |
+| 2026-07-08 | §Harness 门禁：`run_sql` 前 `assert_readonly_sql`；C1～C6 注册 registry |
 
 ---
 
