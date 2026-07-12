@@ -50,7 +50,8 @@ class TestCotProtocol_C3_StepOrder:
     def test_step_sequence_in_prompt(self):
         with (PROJECT_ROOT / "prompt.yaml").open(encoding="utf-8") as f:
             text = f.read()
-        assert "Step 1" in text and "Step 8" in text
+        assert "Step 1" in text and "Step 4" in text
+        assert "Step 8" not in text
 
 
 class TestCotProtocol_C4_ToolRouting:

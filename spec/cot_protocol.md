@@ -5,11 +5,11 @@
 
 ## 功能目标
 
-定义美团运营 AI 助手**内部链式思考（COT）**协议：主 Agent 在调用工具与成文前完成 Step 1～8；`agentic_search` 在双轨检索前完成 C1～C6 结构化改写。COT **禁止**出现在用户可见回复中。
+定义美团运营 AI 助手**内部链式思考（COT）**协议：主 Agent 在调用工具与成文前完成 Step 1～4；`agentic_search` 在双轨检索前完成 C1～C6 结构化改写。COT **禁止**出现在用户可见回复中。
 
 | 版本 | 作用域 | prompt.yaml 键 | 步骤 |
 | --- | --- | --- | --- |
-| **二** | 主 Agent（nanobot） | `operations_agent.cot_protocol` | Step 1～8 |
+| **二** | 主 Agent（nanobot） | `operations_agent.cot_protocol` | Step 1～4 |
 | **三** | agentic_search 结构化改写 | `agentic_search.rewrite_structured_prompt` | C1～C6 + JSON |
 | **三附** | 结构化改写用户消息 | `agentic_search.rewrite_structured_user_template` | 触发 COT 后仅 JSON |
 
@@ -21,7 +21,7 @@
 用户提问
       |
       v
-主 Agent Step 1～6（问题还原 / 时间 / 实体 / 工具路由 / 执行计划）
+主 Agent Step 1～3（问题还原 / 时间实体 / 工具路由）
       |
       v
 agentic_search 工具
@@ -33,7 +33,7 @@ agentic_search 工具
 RAG / SQL 双轨检索 --> 证据 + Trace
       |
       v
-主 Agent Step 7～8（证据校验 --> 温暖事务风正文）
+主 Agent Step 4（证据校验 --> 温暖事务风正文）
       |
       v
 用户（CLI / Gradio / 钉钉）
@@ -66,8 +66,9 @@ flowchart TB
 
 ## 2. 主 Agent COT（Version 二）
 
-**配置键**：`prompt.yaml` → `operations_agent.cot_protocol`  
-**注入位置**：`build_system_prompt()` 末尾，写入 `agent/nanobot_workspace/SOUL.md`
+**配置键**：`prompt.yaml` → `operations_agent.cot_protocol`（full）/ `cot_protocol_compact`（tool_loop）  
+**注入位置**：`build_system_prompt()` → 写入 `agent/nanobot_workspace/SOUL.md`（运行时 **tool_loop**）；全量版归档 `SOUL_full.md`  
+**请求时压缩**：主 Agent 每轮 LLM 调用前经 [`agent/prompt_runtime.py`](../agent/prompt_runtime.py) 按 `main_agent_turn1` / `main_agent_tool_loop` profile 裁剪 system 消息
 
 ### 2.1 终稿正文
 
@@ -307,7 +308,9 @@ C6. 若信息不足，最保守的查询写法是什么？风险点是什么？
 | `spec/cot_protocol.md` | 本文档：COT 终稿规格 |
 | `spec/agentic_search.md` | 编排行为规格；§2.1 / §7 与本文件 §3 同步 |
 | `agent/agentic_search.py` | `StructuredRewrite`、`AnswerHints`、解析与 Trace |
-| `agent/nanobot_config.py` | `build_system_prompt()` 注入 `cot_protocol` |
+| `agent/nanobot_config.py` | `build_system_prompt()` 注入 COT；`SOUL.md`=tool_loop、`SOUL_full.md`=full |
+| `agent/prompt_runtime.py` | 主 Agent 请求时 system 压缩（与子模块 `compress_messages` 共用网关） |
+| `agent/meituan_assistant.py` | `apply_prompt_runtime_to_runner()` 挂载至 nanobot `AgentRunner` |
 
 ---
 
@@ -319,3 +322,4 @@ C6. 若信息不足，最保守的查询写法是什么？风险点是什么？
 | 2026-07-07 | Step 1/4/6：地图意图与高德 MCP 路由；运营+地图同轮双工具；禁止 web_search 替代 MCP |
 | 2026-07-07 | 纯天气改走 weather skill；运营+天气与运营+地图拆分；禁止 maps_weather 替代 skill |
 | 2026-07-08 | §Harness 门禁：COT 约束与 test_harness_verify_agent 对齐 |
+| 2026-07-12 | Prompt 精简：主 Agent 运行时 SOUL 改为 `tool_loop`（`cot_protocol_compact`）；`prompt_runtime` 接入 nanobot `AgentRunner` |

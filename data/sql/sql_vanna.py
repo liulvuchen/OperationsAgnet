@@ -136,7 +136,9 @@ def get_business_tables() -> list[str]:
 
 def get_table_documentation() -> str:
     """向量库业务文档"""
-    return load_prompts()["table_documentation"].strip()
+    doc = load_prompts()["table_documentation"].strip()
+    store = load_config().get("rag_qa", {}).get("store", {}) or {}
+    return doc.replace("{store_name}", str(store.get("store_name", "")))
 
 
 def get_sql_prompt_schema() -> str:
@@ -149,19 +151,35 @@ def get_sql_response_guidelines() -> str:
     return load_prompts()["sql_response_guidelines"]
 
 
-def build_sql_system_prompt() -> str:
+def build_sql_system_prompt(*, compact: bool = False) -> str:
     """角色 + 背景 + 表关系 + 反幻觉规则，供 Vanna 使用"""
     prompts = load_prompts()
-    base = prompts["sql_system_prompt"].strip()
+    store = load_config().get("rag_qa", {}).get("store", {}) or {}
+    today = date.today()
+    fmt = {
+        "current_date": today.isoformat(),
+        "current_year": today.year,
+        "store_name": str(store.get("store_name", "")),
+        "store_id": str(store.get("store_id", "")),
+        "store_city": str(store.get("store_city", "")),
+        "store_context": (
+            f"门店：{store.get('store_name', '')}（店铺ID：{store.get('store_id', '')}，"
+            f"城市：{store.get('store_city', '')}）"
+        ),
+    }
+
+    def _fmt(text: str) -> str:
+        block = str(text or "").strip()
+        for key, value in fmt.items():
+            block = block.replace(f"{{{key}}}", str(value))
+        return block
+
+    key = "sql_system_prompt_compact" if compact else "sql_system_prompt"
+    base = _fmt(prompts.get(key) or prompts["sql_system_prompt"])
     date_rules = prompts.get("date_time_rules", "").strip()
     if not date_rules:
         return base
-    today = date.today()
-    date_rules = date_rules.format(
-        current_date=today.isoformat(),
-        current_year=today.year,
-    )
-    return f"{base}\n\n{date_rules}"
+    return f"{base}\n\n{_fmt(date_rules)}"
 
 
 def get_sample_sql_pairs() -> list[tuple[str, str]]:
@@ -517,14 +535,24 @@ class MyVanna(LanceDB_VectorStore, OpenAI_Chat):
 
     def submit_prompt(self, prompt, **kwargs) -> str:
         """通过 AGICTO 接口调用 LLM，参考 DEV_AGI进行LLM请求.py"""
+        import sys
+
+        sys.path.insert(0, str(PROJECT_ROOT / "agent"))
+        from prompt_runtime import PROFILE_SQL, PROFILE_SQL_REFINE, compress_messages
+
         if prompt is None or len(prompt) == 0:
             raise ValueError("Prompt 为空")
 
+        profile = kwargs.get("prompt_profile", PROFILE_SQL)
+        if profile not in (PROFILE_SQL, PROFILE_SQL_REFINE):
+            profile = PROFILE_SQL
+
         model = kwargs.get("model", self.config.get("model", LLM_MODEL))
         print(f"正在调用 LLM，模型: {model}")
+        messages = compress_messages(list(prompt), profile)
         response = self.client.chat.completions.create(
             model=model,
-            messages=prompt,
+            messages=messages,
             temperature=self.temperature,
         )
         content = response.choices[0].message.content
@@ -542,7 +570,7 @@ class MyVanna(LanceDB_VectorStore, OpenAI_Chat):
     ):
         """紧凑 Prompt：系统规则 + 表字段说明 + 少量 few-shot，不注入完整 DDL"""
         if initial_prompt is None:
-            initial_prompt = build_sql_system_prompt()
+            initial_prompt = build_sql_system_prompt(compact=True)
 
         schema = get_sql_prompt_schema()
         if schema:

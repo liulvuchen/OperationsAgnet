@@ -1,0 +1,30 @@
+{
+  "recorded_at": "2026-07-09",
+  "prompt_yaml_lines_before": 513,
+  "prompt_yaml_lines_after": 395,
+  "profiles_before_chars": {
+    "main_agent": 5750,
+    "agentic_classify": 170,
+    "agentic_rewrite": 3141,
+    "rag_answer": 1057,
+    "sql_generate": 945
+  },
+  "profiles_after_chars": {
+    "main_agent_full": 1856,
+    "main_agent_tool_loop": 986,
+    "agentic_classify_compact": 91,
+    "agentic_rewrite_compact": 205,
+    "rag_answer_compact": 231,
+    "sql_generate_compact": 310
+  },
+  "reduction_pct": {
+    "main_agent_full": 68,
+    "agentic_classify": 46,
+    "agentic_rewrite": 93,
+    "rag_answer": 78,
+    "sql_generate": 67,
+    "prompt_yaml_lines": 23
+  },
+  "harness_all": "passed",
+  "unit_tests": "264 passed (harness verify + not integration)"
+}

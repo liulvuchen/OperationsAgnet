@@ -245,7 +245,8 @@ flowchart TB
 
     subgraph Config [nanobot_config.py]
         BuildCfg[build_nanobot_config_dict]
-        Soul[build_system_prompt → SOUL.md]
+        Soul[build_system_prompt → SOUL.md tool_loop]
+        Runtime[prompt_runtime → AgentRunner]
         MCP[build_mcp_servers_config]
     end
 
@@ -381,6 +382,15 @@ stateDiagram-v2
 
 **重要语义**：`TOOL_FAILED` **不等于**整轮失败。Agent 可换工具或凭模型知识继续；故 UI 可同时显示「执行完成」与「调用失败：联网搜索」。
 
+### 6.1.1 死循环检测（`dead_loop_detector.py`）
+
+每次工具执行前，将当前 Action 与最近 3 次 Action 做语义相似度比较（归一化字符串序列比）；若连续相似且工具返回无新变化：
+
+1. **首次**：向会话注入系统提示（`prompt.yaml` → `operations_agent.dead_loop.stuck_hint`），要求 Agent 换策略
+2. **再次**：抛出 `DeadLoopAbort`，终止本轮并向用户返回 `user_abort_message`（请用更简短明了的语言描述）
+
+配置：`config.toml` → `[nanobot_agent]` 的 `dead_loop_enabled` / `dead_loop_similarity_threshold` / `dead_loop_window`。Hook 经 `CompositeHook` 与 Trace Hook 一并挂载。
+
 ### 6.2 Gradio 布局
 
 | 区域 | 内容 |
@@ -417,15 +427,39 @@ stateDiagram-v2
 
 ### 7.2 SOUL.md 组装
 
-[`build_system_prompt()`](../agent/nanobot_config.py) 拼接顺序：
+[`build_system_prompt(variant)`](../agent/nanobot_config.py) 按 `variant` 拼接：
 
-1. `operations_agent.system_prompt`
+| variant | 用途 | 写入文件 |
+| --- | --- | --- |
+| `tool_loop` | **运行时默认**（nanobot 读取） | `SOUL.md`、`SOUL_compact.md` |
+| `full` | 全量归档 / 对照 | `SOUL_full.md` |
+
+拼接顺序（`tool_loop` 与 `full` 共用骨架，键名不同）：
+
+1. `system_prompt` 或 `system_prompt_compact`
 2. `anti_hallucination_rules`
 3. `date_time_rules`（替换 `{current_date}` / `{current_year}`）
-4. `response_guidelines`
-5. `operations_agent.cot_protocol`
+4. `response_guidelines` 或 `response_guidelines_compact`
+5. `cot_protocol`（full）或 `cot_protocol_compact`（tool_loop，3 步摘要）
 
-### 7.3 默认门店上下文
+`prepare_nanobot_runtime()` → `write_workspace_files()` 刷新上述三文件。
+
+### 7.3 请求时 Prompt 压缩（主 Agent）
+
+[`agent/prompt_runtime.py`](../agent/prompt_runtime.py) 在 nanobot `AgentRunner._request_model` 前按迭代轮次压缩 system 消息：
+
+| 轮次 | profile | 说明 |
+| --- | --- | --- |
+| `iteration == 0` | `main_agent_turn1` | 首轮理解 + 规划 |
+| `iteration >= 1` | `main_agent_tool_loop` | 工具循环后续轮 |
+
+接入点：[`create_nanobot()`](../agent/meituan_assistant.py) 与 [`run_gateway()`](../agent/meituan_assistant.py) 调用 `apply_prompt_runtime_to_runner()`。
+
+开关：`config.toml` → `[prompt_runtime] enabled`；字符上限见 `[prompt_runtime.max_system_chars]`。
+
+子模块（Agentic Search / RAG / SQL）在各自 `call_llm` / `ask_llm` / `submit_prompt` 内独立调用 `compress_messages`。
+
+### 7.4 默认门店上下文
 
 | 字段 | 值 |
 | --- | --- |
@@ -443,7 +477,7 @@ stateDiagram-v2
 | `data/rag/rag_qa.py` | 经 AS 或 `search_native_rag` 调用 | [`spec/rag_qa.md`](rag_qa.md) |
 | `data/sql/sql_vanna.py` | 经 AS 或 `query_operations_db` 调用 | [`spec/sql_vanna.md`](sql_vanna.md) |
 | `data/run_data_cleaning.py` | 数据更新后建库；Agent 消费清洗后索引 | [`spec/data_cleaning.md`](data_cleaning.md) |
-| COT 协议 | Step 1～8 与 AS C1～C6 分工 | [`spec/cot_protocol.md`](cot_protocol.md) |
+| COT 协议 | Step 1～4（full）/ 内部 3 步摘要（tool_loop）与 AS C1～C6 分工 | [`spec/cot_protocol.md`](cot_protocol.md) |
 
 ---
 
@@ -563,7 +597,8 @@ python -m pytest tests/test_amap_mcp.py -m integration
 - 同会话忙时立即 ETA 回复，不进入 Agent 队列；Gateway 同端口单实例
 
 ### C7: SOUL 同步
-- 修改 `prompt.yaml` 后须 `prepare_nanobot_runtime()` 刷新 `SOUL.md`
+- 修改 `prompt.yaml` 后须 `prepare_nanobot_runtime()` 刷新 `SOUL.md`（运行时 `tool_loop`）
+- 全量对照版见 `SOUL_full.md`；主 Agent LLM 请求经 `prompt_runtime` 二次压缩
 
 ---
 
@@ -606,7 +641,9 @@ python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 | [`agent/nanobot_config.py`](../agent/nanobot_config.py) | config.toml → nanobot JSON / SOUL |
 | [`agent/tools.py`](../agent/tools.py) | 运营三件套 + 钉钉辅助 |
 | [`agent/agentic_search.py`](../agent/agentic_search.py) | LangGraph 编排 |
-| [`agent/nanobot_workspace/SOUL.md`](../agent/nanobot_workspace/SOUL.md) | 运行时系统提示（生成） |
+| [`agent/nanobot_workspace/SOUL.md`](../agent/nanobot_workspace/SOUL.md) | 运行时系统提示（`tool_loop` 生成） |
+| [`agent/nanobot_workspace/SOUL_full.md`](../agent/nanobot_workspace/SOUL_full.md) | 全量 SOUL 归档 |
+| [`agent/prompt_runtime.py`](../agent/prompt_runtime.py) | 请求时 Prompt 压缩网关 |
 | [`agent/nanobot_config.json`](../agent/nanobot_config.json) | 运行时 nanobot 配置（生成，gitignore） |
 | [`config.toml`](../config.toml) | 主配置 |
 | [`prompt.yaml`](../prompt.yaml) | 提示词源 |
@@ -628,6 +665,7 @@ python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 | 2026-07-08 | §Harness 门禁：启动服务不强制跑 Harness；改代码/配置后建议 `python harness/run.py --all` |
 | 2026-07-08 | §10 Agent 集成 TDD：120 条用例（9 套件）；`agent_integration_cases.py` / `test_meituan_assistant_integration.py`；`agent.C8` |
 | 2026-07-09 | §Harness 门禁交叉引用 [`spec/harness_system.md`](harness_system.md) |
+| 2026-07-12 | §7.2～7.3：SOUL 运行时改为 `tool_loop`；主 Agent 接入 `prompt_runtime`（`AgentRunner._request_model` 前压缩） |
 
 ---
 

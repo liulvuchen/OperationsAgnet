@@ -11,7 +11,7 @@
 | 路标 | 路径 |
 |------|------|
 | 主入口 | `agent/meituan_assistant.py`（`--mode cli` \| `web` \| `gateway`） |
-| nanobot / SOUL | `agent/nanobot_config.py`、`agent/nanobot_workspace/SOUL.md` |
+| nanobot / SOUL / prompt_runtime | `agent/nanobot_config.py`、`agent/prompt_runtime.py`、`agent/nanobot_workspace/SOUL.md` |
 | 业务工具 | `agent/tools.py` → `agentic_search`、`search_native_rag`、`query_operations_db` |
 
 ## 核心模块
@@ -30,6 +30,7 @@
 | 原始报表 | `美团/`（RAG 用，排除 `订单数据/`） |
 | 订单 CSV | `美团/订单数据/` → `data/import_order_data_to_mysql.py` → MySQL |
 | 清洗 | `data/read_*.py`；规格 `spec/data_cleaning.md`、`spec/数据.md` |
+| 同步 | `data/data_sync.py`（content_hash/row_hash、sync_state、manifest）；入口 `data/run_data_cleaning.py --sync` / `--apply` |
 | RAG 索引 | `data/rag/faiss_index/`、`data/rag/lancedb_data/` |
 | SQL 向量库 | `data/sql/lancedb_data/`（与 RAG 独立） |
 

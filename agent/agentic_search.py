@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import time
 import tomllib
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -19,8 +20,13 @@ from langgraph.graph import END, StateGraph
 from openai import OpenAI
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = PROJECT_ROOT / "data"
 CONFIG_TOML_PATH = PROJECT_ROOT / "config.toml"
 PROMPT_YAML_PATH = PROJECT_ROOT / "prompt.yaml"
+
+if str(DATA_DIR) not in sys.path:
+    sys.path.insert(0, str(DATA_DIR))
+from data_sync import check_freshness_warnings  # noqa: E402
 
 # 意图分类关键词
 SQL_KEYWORDS = (
@@ -219,6 +225,7 @@ class SearchTrace:
     structured_rewrite: StructuredRewrite | FallbackRewrite | None = None
     intent_hint: str = ""
     intent_override_note: str = ""
+    freshness_warnings: list[str] = field(default_factory=list)
     trace_steps: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -275,26 +282,51 @@ def _get_llm_model() -> str:
     return str(cfg.get("llm_model", "qwen3.7-plus"))
 
 
-def call_llm(system: str, user: str) -> str:
-    """调用 AGICTO LLM"""
+def _format_prompt_template(template: str) -> str:
+    today = datetime.now().date()
+    store = load_config().get("rag_qa", {}).get("store", {}) or {}
+    result = template.replace("{current_date}", today.isoformat()).replace(
+        "{current_year}", str(today.year)
+    )
+    store_name = str(store.get("store_name", ""))
+    store_id = str(store.get("store_id", ""))
+    store_city = str(store.get("store_city", ""))
+    store_context = f"门店：{store_name}（店铺ID：{store_id}，城市：{store_city}）"
+    return (
+        result.replace("{store_name}", store_name)
+        .replace("{store_id}", store_id)
+        .replace("{store_city}", store_city)
+        .replace("{store_context}", store_context)
+    )
+
+
+def _resolve_agentic_system_prompt(key: str, *, compact: bool = False) -> str:
+    prompts = load_agentic_search_prompts()
+    if compact:
+        compact_key = f"{key}_compact"
+        if prompts.get(compact_key):
+            return _format_prompt_template(str(prompts[compact_key]))
+    return _format_prompt_template(str(prompts.get(key, "")))
+
+
+def call_llm(system: str, user: str, *, profile: str = "agentic_classify") -> str:
+    """调用 AGICTO LLM（经 prompt_runtime 压缩网关）"""
+    from prompt_runtime import compress_messages
+
     api_key, base_url = _get_llm_credentials()
     client = OpenAI(api_key=api_key, base_url=base_url, timeout=120.0)
-    response = client.chat.completions.create(
-        model=_get_llm_model(),
-        messages=[
+    messages = compress_messages(
+        [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
+        profile,
+    )
+    response = client.chat.completions.create(
+        model=_get_llm_model(),
+        messages=messages,
     )
     return (response.choices[0].message.content or "").strip()
-
-
-def _format_prompt_template(template: str) -> str:
-    today = datetime.now().date()
-    return (
-        template.replace("{current_date}", today.isoformat())
-        .replace("{current_year}", str(today.year))
-    )
 
 
 def _has_report_exclusive_rag(question: str) -> bool:
@@ -373,11 +405,13 @@ def classify_intent(question: str) -> Intent:
     cfg = get_agentic_search_config()
     if cfg.get("use_llm_classify", True):
         prompts = load_agentic_search_prompts()
-        system = _format_prompt_template(
-            prompts.get("classify_prompt", "只回答 rag、sql 或 mixed 之一。")
-        )
+        system = _resolve_agentic_system_prompt("classify_prompt", compact=True)
+        if not system.strip():
+            system = _format_prompt_template(
+                prompts.get("classify_prompt", "只回答 rag、sql 或 mixed 之一。")
+            )
         try:
-            raw = call_llm(system, question).lower()
+            raw = call_llm(system, question, profile="agentic_classify").lower()
             if "mixed" in raw:
                 return Intent.MIXED
             if "sql" in raw:
@@ -484,19 +518,21 @@ def parse_structured_rewrite(text: str, raw_question: str) -> StructuredRewrite 
 def structured_rewrite_query(question: str) -> StructuredRewrite | FallbackRewrite:
     """调用 LLM 产出结构化双轨改写"""
     prompts = load_agentic_search_prompts()
-    system = _format_prompt_template(
-        prompts.get(
-            "rewrite_structured_prompt",
-            "输出 JSON：intent_hint, rag_query, sql_query, keywords, time_range, entities。",
+    system = _resolve_agentic_system_prompt("rewrite_structured_prompt", compact=True)
+    if not system.strip():
+        system = _format_prompt_template(
+            prompts.get(
+                "rewrite_structured_prompt",
+                "输出 JSON：intent_hint, rag_query, sql_query, keywords, time_range, entities。",
+            )
         )
-    )
     user_tpl = prompts.get(
         "rewrite_structured_user_template",
         "用户问题：{question}\n请输出 JSON 对象。",
     )
     user = user_tpl.format(question=question)
     try:
-        raw = call_llm(system, user)
+        raw = call_llm(system, user, profile="agentic_rewrite")
         return parse_structured_rewrite(raw, question)
     except Exception:
         return FallbackRewrite(rewritten_query=question)
@@ -750,7 +786,7 @@ def decompose_question(question: str, intent: Intent) -> list[SubTask]:
         question=question
     )
     try:
-        raw = call_llm(system, user)
+        raw = call_llm(system, user, profile="agentic_classify")
         items = _parse_subtasks_json(raw)
         sub_tasks: list[SubTask] = []
         for i, item in enumerate(items, start=1):
@@ -851,7 +887,7 @@ def expand_rag_query(task: SubTask, attempt: int, reason: str, keywords: str = "
         keywords=keywords,
     )
     try:
-        rewritten = call_llm(system, user).strip()
+        rewritten = call_llm(system, user, profile="agentic_rewrite").strip()
         if rewritten and len(rewritten) >= 4:
             return rewritten.strip('"').strip("'")
     except Exception:
@@ -884,7 +920,7 @@ def refine_sql_query(task: SubTask, attempt: int, last_output: str) -> str:
         source_question=task.source_question,
     )
     try:
-        rewritten = call_llm(system, user).strip()
+        rewritten = call_llm(system, user, profile="agentic_rewrite").strip()
         if rewritten and len(rewritten) >= 4:
             return rewritten.strip('"').strip("'")
     except Exception:
@@ -1139,6 +1175,9 @@ def format_search_trace(trace: SearchTrace) -> str:
     if trace.notes:
         for note in trace.notes:
             lines.append(f"  备注: {note}")
+    if trace.freshness_warnings:
+        for warn in trace.freshness_warnings:
+            lines.append(f"  freshness_warning: {warn}")
 
     for sr in trace.sub_results:
         t = sr.task
@@ -1281,6 +1320,23 @@ def _node_normalize_rewrite(state: SearchGraphState) -> SearchGraphState:
     return {**state, "rewrite": rewrite, "trace": trace}
 
 
+def _apply_freshness_warnings(trace: SearchTrace, rewrite: StructuredRewrite | FallbackRewrite, intent: Intent) -> None:
+    """mixed 场景读取 manifest，写入 freshness_warning（只读，不阻断）"""
+    if intent != Intent.MIXED or not isinstance(rewrite, StructuredRewrite):
+        return
+    tr = rewrite.time_range
+    if not tr or (not tr.start and not tr.end):
+        return
+    warnings = check_freshness_warnings(tr.start, tr.end)
+    for w in warnings:
+        if w not in trace.freshness_warnings:
+            trace.freshness_warnings.append(w)
+    if rewrite.answer_hints and rewrite.answer_hints.risk_notes is not None:
+        for w in trace.freshness_warnings:
+            if w not in rewrite.answer_hints.risk_notes:
+                rewrite.answer_hints.risk_notes.append(w)
+
+
 def _node_build_subtasks(state: SearchGraphState) -> SearchGraphState:
     t0 = time.perf_counter()
     trace = state["trace"]
@@ -1297,6 +1353,8 @@ def _node_build_subtasks(state: SearchGraphState) -> SearchGraphState:
         sub_tasks = decompose_question(question, final_intent)
         if final_intent == Intent.MIXED:
             trace.planner_calls += 1
+
+    _apply_freshness_warnings(trace, rewrite, final_intent)
 
     trace.sub_tasks = sub_tasks
     _append_trace_step(

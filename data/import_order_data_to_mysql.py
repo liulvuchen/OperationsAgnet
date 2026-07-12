@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """扫描美团订单数据 CSV 并导入 MySQL"""
 
+import argparse
 import hashlib
 import os
 import sys
@@ -10,6 +11,12 @@ from typing import Any, Callable
 import pandas as pd
 import pymysql
 
+from data_sync import (
+    backfill_order_row_registry_from_mysql,
+    load_order_row_registry,
+    row_hash_from_db_row,
+    save_order_row_registry,
+)
 from read_after_sales_order_data import clean_after_sales_order_data
 from read_common import detect_source_encoding, read_csv_file
 from read_order_product_data import clean_order_product_data
@@ -292,6 +299,42 @@ def apply_clean(df: pd.DataFrame, clean_func: Callable) -> pd.DataFrame:
     return result
 
 
+def filter_rows_noadd(
+    rows: list[tuple[Any, ...]],
+    table_name: str,
+    db_columns: list[str],
+    registry: Any,
+) -> tuple[list[tuple[Any, ...]], int]:
+    """命中 row_hash 则完全跳过 INSERT（NoAdd）"""
+    kept: list[tuple[Any, ...]] = []
+    skipped = 0
+    for row in rows:
+        row_dict = dict(zip(db_columns, row))
+        row_hash = row_hash_from_db_row(table_name, row_dict)
+        if registry.has(row_hash):
+            skipped += 1
+            continue
+        kept.append(row)
+    return kept, skipped
+
+
+def register_rows_after_insert(
+    rows: list[tuple[Any, ...]],
+    table_name: str,
+    db_columns: list[str],
+    registry: Any,
+) -> int:
+    added = 0
+    for row in rows:
+        row_dict = dict(zip(db_columns, row))
+        row_hash = row_hash_from_db_row(table_name, row_dict)
+        if registry.has(row_hash):
+            continue
+        registry.register(row_hash, table_name, str(row_dict.get("source_file", "")))
+        added += 1
+    return added
+
+
 def import_csv_file(
     conn: pymysql.Connection,
     csv_path: Path,
@@ -299,24 +342,30 @@ def import_csv_file(
     column_map: dict[str, str],
     db_columns: list[str],
     clean_func: Callable,
-) -> bool:
-    """导入单个 CSV 文件"""
+    registry: Any | None = None,
+) -> tuple[bool, int, int]:
+    """导入单个 CSV 文件；返回 (成功, 新增行数, NoAdd跳过行数)"""
+    registry = registry or load_order_row_registry()
     relative_path = str(csv_path.relative_to(PROJECT_ROOT))
     file_md5 = calc_file_md5(csv_path)
 
     if is_file_imported(conn, file_md5, table_name):
         print(f"  跳过（已导入）: {csv_path.name}")
-        return True
+        return True, 0, 0
 
     encoding = detect_source_encoding(csv_path)
     df = read_csv_file(csv_path, encoding)
     df = apply_clean(df, clean_func)
 
     rows = map_dataframe_to_rows(df, column_map, db_columns, csv_path.name)
+    rows, skipped = filter_rows_noadd(rows, table_name, db_columns, registry)
 
     try:
         delete_by_source_file(conn, table_name, csv_path.name)
+        registry.remove_by_source_file(csv_path.name)
         batch_insert(conn, table_name, db_columns, rows)
+        added = register_rows_after_insert(rows, table_name, db_columns, registry)
+        save_order_row_registry(registry)
         write_import_log(
             conn,
             relative_path,
@@ -327,8 +376,10 @@ def import_csv_file(
             "success",
         )
         conn.commit()
-        print(f"  导入成功: {csv_path.name}，{len(rows)} 行 -> {table_name}")
-        return True
+        print(
+            f"  导入成功: {csv_path.name}，新增 {len(rows)} 行, NoAdd跳过 {skipped} 行 -> {table_name}"
+        )
+        return True, len(rows), skipped
     except Exception as exc:
         conn.rollback()
         write_import_log(
@@ -343,7 +394,7 @@ def import_csv_file(
         )
         conn.commit()
         print(f"  导入失败: {csv_path.name}，原因: {exc}")
-        return False
+        return False, 0, skipped
 
 
 def import_directory(
@@ -353,22 +404,33 @@ def import_directory(
     column_map: dict[str, str],
     db_columns: list[str],
     clean_func: Callable,
-) -> tuple[int, int]:
-    """导入目录下全部 CSV"""
+    file_filter: set[str] | None = None,
+    registry: Any | None = None,
+) -> tuple[int, int, int, int]:
+    """导入目录下 CSV；返回 (成功文件数, 失败文件数, 新增行数, NoAdd跳过行数)"""
     csv_files = sorted(directory.glob("*.csv"))
+    if file_filter:
+        csv_files = [p for p in csv_files if p.name in file_filter or str(p) in file_filter]
     if not csv_files:
         print(f"未找到 CSV: {directory}")
-        return 0, 0
+        return 0, 0, 0, 0
 
     success = 0
     failed = 0
+    total_added = 0
+    total_skipped = 0
     print(f"\n目录: {directory.name}，共 {len(csv_files)} 个文件")
     for csv_path in csv_files:
-        if import_csv_file(conn, csv_path, table_name, column_map, db_columns, clean_func):
+        ok, added, skipped = import_csv_file(
+            conn, csv_path, table_name, column_map, db_columns, clean_func, registry=registry
+        )
+        total_added += added
+        total_skipped += skipped
+        if ok:
             success += 1
         else:
             failed += 1
-    return success, failed
+    return success, failed, total_added, total_skipped
 
 
 def print_summary(conn: pymysql.Connection) -> None:
@@ -394,7 +456,24 @@ def print_summary(conn: pymysql.Connection) -> None:
             print(f"  {table_name}: {file_count} 个文件, {total_rows} 行")
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="美团订单 CSV 导入 MySQL")
+    parser.add_argument(
+        "--files",
+        nargs="*",
+        default=None,
+        help="仅导入指定 CSV 文件名或相对路径（可多个）",
+    )
+    parser.add_argument(
+        "--backfill-registry",
+        action="store_true",
+        help="从 MySQL 现有行回填 order_row_registry",
+    )
+    return parser.parse_args()
+
+
 def main() -> None:
+    args = parse_args()
     config = get_mysql_config()
     print(f"MySQL: {config['user']}@{config['host']}:{config['port']}/{config['database']}")
     print(f"扫描目录: {ORDER_DATA_DIR}")
@@ -409,45 +488,78 @@ def main() -> None:
         print("请设置环境变量 MYSQL_HOST / MYSQL_PORT / MYSQL_USER / MYSQL_PASSWORD / MYSQL_DATABASE")
         sys.exit(1)
 
+    if args.backfill_registry:
+        try:
+            before, added = backfill_order_row_registry_from_mysql(conn)
+            print(f"order_row_registry 回填完成: 原有 {before} 条, 新增 {added} 条")
+        finally:
+            conn.close()
+        return
+
+    file_filter: set[str] | None = None
+    if args.files:
+        file_filter = set()
+        for item in args.files:
+            file_filter.add(Path(item).name)
+            file_filter.add(item.replace("\\", "/"))
+
     total_success = 0
     total_failed = 0
+    total_added = 0
+    total_skipped = 0
+    registry = load_order_row_registry()
 
     try:
-        s, f = import_directory(
+        s, f, a, sk = import_directory(
             conn,
             PRODUCT_DIR,
             "order_product_item",
             PRODUCT_COLUMN_MAP,
             PRODUCT_DB_COLUMNS,
             clean_order_product_data,
+            file_filter=file_filter,
+            registry=registry,
         )
         total_success += s
         total_failed += f
+        total_added += a
+        total_skipped += sk
 
-        s, f = import_directory(
+        s, f, a, sk = import_directory(
             conn,
             AFTER_SALES_DIR,
             "order_after_sales",
             AFTER_SALES_COLUMN_MAP,
             AFTER_SALES_DB_COLUMNS,
             clean_after_sales_order_data,
+            file_filter=file_filter,
+            registry=registry,
         )
         total_success += s
         total_failed += f
+        total_added += a
+        total_skipped += sk
 
-        s, f = import_directory(
+        s, f, a, sk = import_directory(
             conn,
             PROBLEM_DIR,
             "order_problem",
             PROBLEM_COLUMN_MAP,
             PROBLEM_DB_COLUMNS,
             clean_problem_order_data,
+            file_filter=file_filter,
+            registry=registry,
         )
         total_success += s
         total_failed += f
+        total_added += a
+        total_skipped += sk
 
         print_summary(conn)
-        print(f"\n全部完成: 成功 {total_success} 个文件, 失败 {total_failed} 个文件")
+        print(
+            f"\n全部完成: 成功 {total_success} 个文件, 失败 {total_failed} 个文件, "
+            f"新增 {total_added} 行, NoAdd跳过 {total_skipped} 行"
+        )
     finally:
         conn.close()
 

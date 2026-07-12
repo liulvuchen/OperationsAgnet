@@ -173,20 +173,12 @@ _ADDRESS_PATTERN = re.compile(
     r"(?:\d+号|[\u4e00-\u9fff]{1,12}(?:路|街|巷|弄|公路|大道))"
 )
 
-AMAP_MCP_NUDGE = (
-    "【系统约束】本题涉及地图/位置/POI/路线/周边店铺，你必须在本轮先调用高德地图 MCP"
-    "（mcp_amap-maps_*，如 maps_geo、maps_around_search、maps_text_search、"
-    "maps_direction_* 等）获取真实数据后再回答，禁止凭记忆编造地址、店名或路线。"
-)
+AMAP_MCP_NUDGE = "【系统约束】请按 SOUL 工具路由表执行本轮工具选择（地图类须调用高德 MCP）。"
 AMAP_MCP_RETRY_MESSAGE = (
     "【系统约束】你上一轮未调用高德地图 MCP 就回答了地图类问题。"
     "请立即调用 mcp_amap-maps_* 查询真实 POI/路线后再重新回答用户，禁止编造。"
 )
-OPS_NO_AMAP_NUDGE = (
-    "【系统约束】本题仅查运营报表/服务/评价/流量/类目等数据，未涉及地理位置、"
-    "POI、周边、路线或导航，禁止调用高德地图 MCP（mcp_amap-maps_*），"
-    "只调用 agentic_search 获取证据后再回答。"
-)
+OPS_NO_AMAP_NUDGE = "【系统约束】请按 SOUL 工具路由表执行本轮工具选择（纯运营题禁止高德 MCP）。"
 MAX_AMAP_ENFORCE_RETRIES = 1
 
 

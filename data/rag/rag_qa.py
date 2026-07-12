@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import logging
 import os
@@ -34,8 +35,19 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+DATA_DIR = Path(__file__).resolve().parent.parent
 CONFIG_TOML_PATH = PROJECT_ROOT / "config.toml"
 PROMPT_YAML_PATH = PROJECT_ROOT / "prompt.yaml"
+
+if str(DATA_DIR) not in sys.path:
+    sys.path.insert(0, str(DATA_DIR))
+from data_sync import (  # noqa: E402
+    backfill_chunk_registry_from_index,
+    filter_chunks_noadd,
+    load_chunk_registry,
+    register_chunks_after_persist,
+    save_chunk_registry,
+)
 
 SCAN_EXTENSIONS = {".csv", ".xlsx", ".md"}
 # 商品分类销售仅索引 MD（CSV 由 read_category_sales 导出 MD，见 spec/data_cleaning.md §3.6）
@@ -169,25 +181,44 @@ def get_agicto_credentials() -> tuple[str | None, str | None]:
 
 
 def _format_prompt_datetime(template: str) -> str:
-    """将 prompt 模板中的 {current_date}、{current_year} 替换为运行日"""
+    """将 prompt 模板中的占位符替换为运行日与门店信息"""
     if not template or "{" not in template:
         return template
     today = datetime.now().date()
+    store = get_store_config()
     return template.format(
         current_date=today.isoformat(),
         current_year=today.year,
+        store_name=store.get("store_name", ""),
+        store_id=store.get("store_id", ""),
+        store_city=store.get("store_city", ""),
+        store_context=(
+            f"门店：{store.get('store_name', '')}（店铺ID：{store.get('store_id', '')}，"
+            f"城市：{store.get('store_city', '')}）"
+        ),
     )
 
 
-def build_rag_system_prompt() -> str:
+def build_rag_system_prompt(*, compact: bool = False) -> str:
     """组装 system prompt（角色 + 反幻觉约束 + 日期时间规则 + 输出格式）"""
     prompts = load_prompts().get("rag_qa", {})
-    parts = [
-        prompts.get("system_prompt", "").strip(),
-        prompts.get("anti_hallucination_rules", "").strip(),
-        _format_prompt_datetime(prompts.get("date_time_rules", "").strip()),
-        prompts.get("response_guidelines", "").strip(),
-    ]
+    if compact:
+        parts = [
+            _format_prompt_datetime(prompts.get("system_prompt_compact", "").strip()),
+            prompts.get("anti_hallucination_rules_compact", "").strip()
+            or prompts.get("anti_hallucination_rules", "").strip(),
+            _format_prompt_datetime(
+                prompts.get("date_time_rules_compact", "").strip()
+                or prompts.get("date_time_rules", "").strip()
+            ),
+        ]
+    else:
+        parts = [
+            _format_prompt_datetime(prompts.get("system_prompt", "").strip()),
+            prompts.get("anti_hallucination_rules", "").strip(),
+            _format_prompt_datetime(prompts.get("date_time_rules", "").strip()),
+            prompts.get("response_guidelines", "").strip(),
+        ]
     return "\n\n".join(p for p in parts if p)
 
 
@@ -1545,6 +1576,22 @@ def build_index_stage(
 
     valid_chunks = [c for c in chunks if c.text.strip()]
     valid_chunks = _dedupe_chunks_by_id(valid_chunks)
+    chunk_registry = load_chunk_registry()
+    valid_chunks, noadd_skipped = filter_chunks_noadd(valid_chunks, chunk_registry)
+    if noadd_skipped:
+        logger.info("[阶段 %d/%d] %s - NoAdd 跳过 %d 条", stage_no, total_stages, stage_prefix, noadd_skipped)
+        print(f"[阶段 {stage_no}/{total_stages}] {stage_prefix} - NoAdd 跳过 {noadd_skipped} 条")
+
+    if not valid_chunks:
+        msg = (
+            f"[阶段 {stage_no}/{total_stages}] {stage_prefix} - "
+            f"无需 Embedding（全部 NoAdd 或空），跳过 {noadd_skipped} 条"
+        )
+        logger.info(msg)
+        print(msg)
+        _mark_stage_completed(stage_prefix, 0, paths)
+        return True
+
     total_batches = (len(valid_chunks) + batch_size - 1) // batch_size if valid_chunks else 0
     logger.info(
         "[阶段 %d/%d] %s - 开始 Embedding: chunk %d, 批次 %d, batch_size %d",
@@ -1579,13 +1626,16 @@ def build_index_stage(
     else:
         total_chunks = _persist_full_index(valid_chunks, vectors, use_gpu, paths, lance_full_replace=True)
 
+    register_chunks_after_persist(valid_chunks, chunk_registry)
+    save_chunk_registry(chunk_registry)
+
     _mark_stage_completed(stage_prefix, len(valid_chunks), paths)
 
     elapsed = time.time() - t0
     index_size = _index_size_mb(paths)
     msg = (
         f"[阶段 {stage_no}/{total_stages}] {stage_prefix} - 建库完成: "
-        f"本阶段 chunk {len(valid_chunks)}, 累计 {total_chunks}, "
+        f"本阶段 chunk {len(valid_chunks)}, NoAdd跳过 {noadd_skipped}, 累计 {total_chunks}, "
         f"耗时 {elapsed:.1f}s, index.faiss {index_size:.1f} MB"
     )
     logger.info(msg)
@@ -1673,6 +1723,16 @@ def build_index(
 
     valid_chunks = [c for c in chunks if c.text.strip()]
     valid_chunks = _dedupe_chunks_by_id(valid_chunks)
+    chunk_registry = load_chunk_registry()
+    valid_chunks, noadd_skipped = filter_chunks_noadd(valid_chunks, chunk_registry)
+    if noadd_skipped:
+        logger.info("NoAdd 跳过 %d 条 chunk", noadd_skipped)
+
+    if not valid_chunks:
+        logger.warning("全部 chunk 已被 NoAdd 跳过，建库终止")
+        print(f"建库终止: 全部 {noadd_skipped} 条 chunk 已被 NoAdd 跳过")
+        return
+
     total_batches = (len(valid_chunks) + batch_size - 1) // batch_size if valid_chunks else 0
     logger.info("开始 Embedding: chunk %d, 批次 %d, batch_size %d", len(valid_chunks), total_batches, batch_size)
 
@@ -1682,6 +1742,8 @@ def build_index(
 
     paths = _faiss_paths()
     _persist_full_index(valid_chunks, vectors, use_gpu, paths, lance_full_replace=True)
+    register_chunks_after_persist(valid_chunks, chunk_registry)
+    save_chunk_registry(chunk_registry)
 
     elapsed = time.time() - t0
     index_size = _index_size_mb(paths)
@@ -1954,7 +2016,12 @@ def build_context(retrieval_results: list[RetrievalResult]) -> str:
 
 
 def ask_llm(question: str, context: str) -> str:
-    """调用 AGICTO LLM"""
+    """调用 AGICTO LLM（经 prompt_runtime 压缩网关）"""
+    import sys
+
+    sys.path.insert(0, str(PROJECT_ROOT / "agent"))
+    from prompt_runtime import PROFILE_RAG, compress_messages
+
     api_key, base_url = get_agicto_credentials()
     if not api_key or not base_url:
         raise ValueError("缺少 DEV_AGI_API_KEY 或 DEV_AGI_URL 环境变量（参考 at/DEV_AGI进行LLM请求.py）")
@@ -1966,12 +2033,16 @@ def ask_llm(question: str, context: str) -> str:
     user_content = user_template.format(context=context, question=question)
 
     client = OpenAI(api_key=api_key, base_url=base_url)
-    response = client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": build_rag_system_prompt()},
+    messages = compress_messages(
+        [
+            {"role": "system", "content": build_rag_system_prompt(compact=True)},
             {"role": "user", "content": user_content},
         ],
+        PROFILE_RAG,
+    )
+    response = client.chat.completions.create(
+        model=model,
+        messages=messages,
     )
     return response.choices[0].message.content or ""
 
@@ -2249,6 +2320,9 @@ def run_cli(argv: list[str] | None = None) -> None:
 
     sub.add_parser("sync-meta", help="从当前索引同步 build_meta.json")
 
+    backfill_parser = sub.add_parser("backfill-registry", help="从现有 metadata 回填 chunk_registry")
+    backfill_parser.add_argument("--dry-run", action="store_true", help="仅统计，不写入")
+
     search_parser = sub.add_parser("search", help="仅检索调试")
     search_parser.add_argument("question", type=str)
     search_parser.add_argument("--top-k", type=int, default=None)
@@ -2264,10 +2338,23 @@ def run_cli(argv: list[str] | None = None) -> None:
         help="阶段路径前缀，如 美团/商品数据/商品分类销售",
     )
 
+    eval_parser = sub.add_parser("eval", help="检索 Hit Rate / MRR 评测（§16.7）")
+    eval_parser.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help="统一 top_k（默认按用例各自 top_k）",
+    )
+    eval_parser.add_argument("--store-id", default=None)
+    eval_parser.add_argument("--no-rerank", action="store_true")
+    eval_parser.add_argument("--no-bm25", action="store_true")
+    eval_parser.add_argument("--verbose", "-v", action="store_true")
+    eval_parser.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
 
     if args.command is None:
-        print("未指定子命令，进入交互问答（chat）。可用: build / ask / chat / stats / search / delete-stage")
+        print("未指定子命令，进入交互问答（chat）。可用: build / ask / chat / stats / search / eval / delete-stage")
         args.command = "chat"
 
     if args.command == "build":
@@ -2329,8 +2416,29 @@ def run_cli(argv: list[str] | None = None) -> None:
             f"build_meta 已同步: total_chunks={meta['total_chunks']}, "
             f"stages={len(meta.get('stage_chunk_counts', {}))}"
         )
+    elif args.command == "backfill-registry":
+        if args.dry_run:
+            paths = _faiss_paths()
+            with paths["metadata"].open("rb") as f:
+                metadata = pickle.load(f)
+            registry = load_chunk_registry()
+            before = len(registry.entries)
+            added = registry.backfill_from_metadata(metadata)
+            print(f"dry-run: 现有 {before} 条, 将新增 {added} 条")
+        else:
+            before, added = backfill_chunk_registry_from_index()
+            print(f"chunk_registry 回填完成: 原有 {before} 条, 新增 {added} 条")
     elif args.command == "delete-stage":
         delete_index_stage(args.stage)
+    elif args.command == "eval":
+        eval_path = Path(__file__).resolve().parent / "rag_eval.py"
+        spec = importlib.util.spec_from_file_location("rag_eval", eval_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"无法加载评测模块: {eval_path}")
+        rag_eval = importlib.util.module_from_spec(spec)
+        sys.modules["rag_eval"] = rag_eval
+        spec.loader.exec_module(rag_eval)
+        raise SystemExit(rag_eval.run_from_args(args))
     elif args.command == "search":
         warmup_models(include_rerank=not args.no_rerank)
         results, trace = search(

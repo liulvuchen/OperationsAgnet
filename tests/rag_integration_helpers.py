@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from typing import Any
+from dataclasses import asdict, dataclass, field
+from typing import Any, Callable
 
 
 def match_all(text: str, patterns: list[str]) -> bool:
@@ -15,11 +16,11 @@ def match_any(text: str, patterns: list[str]) -> bool:
     return any(p in text for p in patterns)
 
 
-def assert_search_case(results: list[Any], case: dict[str, Any]) -> None:
-    """校验 search 结果是否满足切片准确性期望"""
-    q = case["question"]
+def check_search_case(results: list[Any], case: dict[str, Any]) -> bool:
+    """判断 search 结果是否满足切片准确性期望（与 assert_search_case 同规则）"""
     direct = [r for r in results if not r.is_parent_context]
-    assert direct, f"[{case['id']}] 无直接命中切片: {q}"
+    if not direct:
+        return False
 
     all_hits = results
     sources = [r.source_file for r in all_hits]
@@ -28,41 +29,134 @@ def assert_search_case(results: list[Any], case: dict[str, Any]) -> None:
     headings = [(r.heading_path or "") + r.text for r in all_hits]
 
     if patterns := case.get("source_file_contains_any"):
-        assert any(match_any(s, patterns) for s in sources), (
-            f"[{case['id']}] source_file 未命中任一 {patterns}，实际: {sources[:3]}"
-        )
+        if not any(match_any(s, patterns) for s in sources):
+            return False
 
     if patterns := case.get("source_file_contains"):
-        assert any(match_all(s, patterns) for s in sources), (
-            f"[{case['id']}] source_file 未同时命中 {patterns}，实际: {sources[:3]}"
-        )
+        if not any(match_all(s, patterns) for s in sources):
+            return False
 
     if patterns := case.get("date_range_contains"):
         date_ranges = [r.date_range for r in all_hits]
-        assert any(match_all(d, patterns) for d in date_ranges), (
-            f"[{case['id']}] date_range 未同时命中 {patterns}，实际: {date_ranges[:3]}"
-        )
+        if not any(match_all(d, patterns) for d in date_ranges):
+            return False
 
     if patterns := case.get("heading_contains"):
-        assert any(match_any(h, patterns) for h in headings), (
-            f"[{case['id']}] heading/text 未含 {patterns}"
-        )
+        if not any(match_any(h, patterns) for h in headings):
+            return False
 
     if patterns := case.get("text_contains"):
-        assert any(match_all(t, patterns) for t in texts), (
-            f"[{case['id']}] text 未同时含 {patterns}"
-        )
+        if not any(match_all(t, patterns) for t in texts):
+            return False
 
     if patterns := case.get("text_must_not_contain"):
         for t in direct_texts:
-            assert not match_any(t, patterns), (
-                f"[{case['id']}] 直接命中 text 不应含 {patterns}"
-            )
+            if match_any(t, patterns):
+                return False
 
     if case.get("require_parent"):
-        assert any(r.is_parent_context for r in results), (
-            f"[{case['id']}] 未召回 MD 父块"
+        if not any(r.is_parent_context for r in results):
+            return False
+
+    return True
+
+
+def assert_search_case(results: list[Any], case: dict[str, Any]) -> None:
+    """校验 search 结果是否满足切片准确性期望"""
+    q = case["question"]
+    direct = [r for r in results if not r.is_parent_context]
+    assert direct, f"[{case['id']}] 无直接命中切片: {q}"
+    assert check_search_case(results, case), (
+        f"[{case['id']}] 检索结果未满足切片准确性期望: {q}"
+    )
+
+
+def reciprocal_rank_for_case(results: list[Any], case: dict[str, Any]) -> float:
+    """累积前缀 MRR：首个使全部断言满足的排名倒数，未命中为 0"""
+    for rank in range(1, len(results) + 1):
+        if check_search_case(results[:rank], case):
+            return 1.0 / rank
+    return 0.0
+
+
+@dataclass
+class EvalCaseResult:
+    """单条检索评测结果"""
+
+    case_id: str
+    question: str
+    top_k: int
+    retrieve_k: int
+    hit: bool
+    reciprocal_rank: float
+    seed: bool = False
+
+
+@dataclass
+class EvalReport:
+    """检索评测汇总"""
+
+    mode: str
+    total: int
+    hits: int
+    hit_rate: float
+    mrr: float
+    cases: list[EvalCaseResult] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["hit_rate_pct"] = round(self.hit_rate * 100, 1)
+        return payload
+
+
+SearchFn = Callable[..., list[Any]]
+
+
+def run_retrieval_eval(
+    cases: list[dict[str, Any]],
+    search_fn: SearchFn,
+    *,
+    uniform_top_k: int | None = None,
+) -> EvalReport:
+    """对用例列表执行检索评测，返回 Hit Rate 与 MRR"""
+    case_results: list[EvalCaseResult] = []
+    hits = 0
+    rr_sum = 0.0
+
+    for case in cases:
+        top_k = uniform_top_k if uniform_top_k is not None else case.get("top_k", 5)
+        retrieve_k = case.get("retrieve_k", 20)
+        results = search_fn(
+            case["question"],
+            top_k=top_k,
+            retrieve_k=retrieve_k,
         )
+        hit = check_search_case(results, case)
+        rr = reciprocal_rank_for_case(results, case)
+        hits += int(hit)
+        rr_sum += rr
+        case_results.append(
+            EvalCaseResult(
+                case_id=case["id"],
+                question=case["question"],
+                top_k=top_k,
+                retrieve_k=retrieve_k,
+                hit=hit,
+                reciprocal_rank=rr,
+                seed=bool(case.get("seed")),
+            )
+        )
+
+    total = len(cases)
+    mode = f"uniform_top_k={uniform_top_k}" if uniform_top_k is not None else "per_case_top_k"
+    return EvalReport(
+        mode=mode,
+        total=total,
+        hits=hits,
+        hit_rate=hits / total if total else 0.0,
+        mrr=rr_sum / total if total else 0.0,
+        cases=case_results,
+    )
 
 
 def filter_metadata_by_token(metadata: dict[str, Any], token: str) -> list[dict[str, Any]]:

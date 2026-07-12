@@ -860,6 +860,8 @@ Query: ...
 | `chat`                  | 交互式多轮               | `python data/rag/rag_qa.py chat`                    |
 | `stats`                 | 索引统计                | `python data/rag/rag_qa.py stats`                   |
 | `search`                | 仅检索不调用 LLM（调试）      | `python data/rag/rag_qa.py search "流量转化" --top-k 3` |
+| `eval`                  | 检索 Hit Rate / MRR 评测 | `python data/rag/rag_qa.py eval --verbose`          |
+| `backfill-registry`     | 从 metadata 回填 chunk_registry | `python data/rag/rag_qa.py backfill-registry` |
 | `build --filter 202604` | 仅建库路径含子串的文件（集成测试加速） | `python data/rag/rag_qa.py build --filter 202604`   |
 
 
@@ -877,6 +879,16 @@ Query: ...
 | `--exclude`    | `美团/订单数据`         | 排除目录（可多次指定）          |
 | `--store-id`   | `29800447`        | 检索时按店铺 ID 过滤（多门店扩展用） |
 | `--force-stage` | false             | 与 `--stage` 联用，强制重做该阶段（覆盖已有 chunk） |
+
+`eval` 子命令额外参数：
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--top-k` | （按用例） | 统一 top_k；省略时与 §16.4 集成用例各自 `top_k` 一致 |
+| `--verbose` / `-v` | false | 打印逐条 Hit / RR 明细 |
+| `--json` | false | JSON 输出（含 `hit_rate`、`mrr`、`cases`） |
+| `--no-rerank` | false | 跳过重排（对比实验用） |
+| `--no-bm25` | false | 跳过 BM25（对比实验用） |
 
 
 ### 8.3 chat 交互约定
@@ -1293,6 +1305,7 @@ Constrain：`scan_files` 硬排除 `美团/订单数据`（C1，与 [`spec/data_
 | **建库或增量索引后** | `python harness/run.py --all --integration`（含 24 条 search + 6 月回归） |
 | 仅 RAG 单元 + Harness 约束 | `python -m pytest tests/test_harness_verify_rag.py tests/test_rag_qa_*.py -m "not integration" -q` |
 | 切片准确性全链路（需已 build） | `python -m pytest tests/test_rag_qa_integration.py -m integration` |
+| 检索 Hit Rate / MRR 报告 | `python data/rag/rag_qa.py eval --verbose`（§16.7） |
 | 日常启动 Web / Gateway | **不强制**跑 Harness |
 
 ### 命令速查
@@ -1301,6 +1314,7 @@ Constrain：`scan_files` 硬排除 `美团/订单数据`（C1，与 [`spec/data_
 python harness/run.py --all
 python data/rag/rag_qa.py build --stages          # 集成测试前置
 python harness/run.py --all --integration
+python data/rag/rag_qa.py eval --verbose       # 检索指标报告（§16.7）
 ```
 
 ---
@@ -1322,6 +1336,8 @@ python harness/run.py --all --integration
 | 2026-06-27 | 全量 6 阶段 build 完成：25,143 chunks；集成用例对齐 202604 路径约束与 top_k 调参；§11 规模更新实测值        |
 | 2026-07-05 | §16.6 6 月数据导入 TDD（`test_june_data_integration.py`）；共享 `rag_integration_helpers.py`；`conftest` 增加 MySQL fixture |
 | 2026-07-08 | §Harness 门禁；§16.4 流量类用例对齐 6 月索引（`seed_02`/`ext_05`/`ext_07` 使用 `source_file_contains_any`） |
+| 2026-07-09 | 新增 §16.7 检索评测（`data/rag/rag_eval.py`、`eval` CLI）；`rag_integration_helpers` 抽取 `check_search_case` / `run_retrieval_eval` |
+| 2026-07-09 | 双轨 NoAdd：`data/data_sync.py` `content_hash` + `chunk_registry.pkl`；建库前 `filter_chunks_noadd`；`backfill-registry` CLI |
 
 
 ---
@@ -1335,8 +1351,9 @@ python harness/run.py --all --integration
 ```
 tests/
 ├── conftest.py                   # rag_qa / MySQL fixture、mini 索引
-├── rag_integration_helpers.py    # search 断言与 metadata 过滤（RAG 集成共享）
+├── rag_integration_helpers.py    # search 断言、Hit Rate/MRR 评测（RAG 集成共享）
 ├── rag_qa_integration_cases.py   # §16.4 共 24 条切片验证用例（4 种子 + 20 扩展）
+├── test_rag_qa_eval.py           # §16.7 检索指标单元测试（mock，不加载 bge）
 ├── june_data_cases.py            # §16.6 6 月导入用例常量
 ├── test_june_data_integration.py # §16.6 6 月 MySQL + RAG 导入与历史回归
 ├── test_rag_qa_scan_parse.py     # §2 扫描、日期解析、类别推断、门店配置
@@ -1367,6 +1384,9 @@ python data/rag/rag_qa.py delete-stage --stage "美团/商品数据/商品销售
 python data/rag/rag_qa.py build --stage "美团/商品数据/商品销售" --force-stage
 
 python -m pytest tests/test_rag_qa_integration.py -v -m integration
+
+# 检索 Hit Rate / MRR 报告（§16.7，需已 build）
+python data/rag/rag_qa.py eval --verbose
 
 # 6 月数据导入回归（MySQL + RAG 索引 + 4–5 月历史）
 python -m pytest tests/test_june_data_integration.py -v
@@ -1506,4 +1526,80 @@ python -m pytest tests/test_june_data_integration.py -v -m "not integration"  # 
 
 **断言要点**：Faiss/LanceDB/metadata/BM25 计数一致；七类 6 月源路径均有 chunk；`order_product_item` 含 2026-06 行；`data_import_log` 含 success；202604/202605 的 MySQL 行与 RAG 源文件仍存在；4 月种子 search 仍通过。
 
+### 16.7 检索评测（Hit Rate / MRR）
+
+在 §16.4 的 24 条用例上量化检索质量，判定规则与 `assert_search_case` **完全一致**（见 §16.4.3）。实现位于：
+
+| 组件 | 路径 | 说明 |
+| --- | --- | --- |
+| 评测逻辑 | `tests/rag_integration_helpers.py` | `check_search_case`、`reciprocal_rank_for_case`、`run_retrieval_eval` |
+| CLI | `data/rag/rag_eval.py` | 独立入口；亦可通过 `rag_qa.py eval` 调用 |
+| 用例集 | `tests/rag_qa_integration_cases.py` | 与集成测试共用 24 条 |
+| 单元测试 | `tests/test_rag_qa_eval.py` | mock 检索，不加载 bge |
+
+#### 16.7.1 指标定义
+
+| 指标 | 符号 | 定义 |
+| --- | --- | --- |
+| **Hit Rate @K** | — | 在 top-K 结果中，满足 §16.4.3 全部断言的 query 占比 |
+| **MRR** | Mean Reciprocal Rank | 对每个 query，取**最早**使全部断言满足的累积前缀排名 `r`，贡献 `1/r`；未命中记 0；对所有 query 取算术平均 |
+
+> **累积前缀 MRR**：composite 断言（如 `source_file` + `heading` + `text` 分散在不同 chunk）时，以「扩展到 rank `r` 的结果列表首次满足全部断言」作为相关文档出现位置。这与集成测试「top-K 内是否存在满足条件的命中组合」口径一致。
+
+#### 16.7.2 两种评测模式
+
+| 模式 | 触发方式 | 说明 |
+| --- | --- | --- |
+| **per_case_top_k**（默认） | `python data/rag/rag_qa.py eval` | 每条用例使用 §16.4 定义的 `top_k`（5 / 10 / 20）；与 `@pytest.mark.integration` 门禁一致 |
+| **uniform_top_k** | `python data/rag/rag_qa.py eval --top-k 5` | 全部用例统一 K，便于横向对比与论文式报告 |
+
+#### 16.7.3 运行方式
+
+```bash
+# 前置：六阶段全量建库
+python data/rag/rag_qa.py build --stages
+
+# 集成测试口径（per_case top_k）
+python data/rag/rag_qa.py eval --verbose
+
+# 统一 top_k=5 对比
+python data/rag/rag_qa.py eval --top-k 5 --verbose
+
+# JSON 输出（CI / 看板）
+python data/rag/rag_qa.py eval --json
+
+# 独立脚本（等价）
+python data/rag/rag_eval.py --verbose
+```
+
+**退出码**：全部命中 → `0`；存在未命中 → `1`；索引未 build → `2`。
+
+#### 16.7.4 输出示例
+
+```
+=== RAG 检索评测 ===
+模式:         per_case_top_k
+用例数:       24
+Hit Rate:     24/24 = 1.0000 (100.0%)
+MRR:          0.5933
+
+逐条明细:
+  seed_01  [seed]  top_k= 5  HIT   RR=0.1000  4月胶带胶水类目的销售额是多少？
+  ...
+```
+
+#### 16.7.5 基准参考（2026-07-09，全量 25,143 chunks）
+
+| 模式 | Hit Rate | MRR | 备注 |
+| --- | --- | --- | --- |
+| per_case_top_k | **100%** (24/24) | **0.5933** | 集成测试全绿口径 |
+| uniform_top_k=5 | **95.8%** (23/24) | **0.5910** | 未命中：`ext_06`（该用例集成配置 `top_k=20`） |
+
+MD 类目汇总类 query MRR 偏低（相关证据常在 rank 6～10 才凑齐 composite 断言）；CSV 精确行检索 MRR 接近 1.0。
+
+#### 16.7.6 与集成测试的关系
+
+- `pytest tests/test_rag_qa_integration.py -m integration`：逐条 **assert** 门禁（CI 红绿）
+- `rag_qa.py eval`：同一用例集输出 **量化指标**（回归对比、调参报告）
+- 指标逻辑变更须同步修改 `check_search_case` 与 §16.4.3 文档
 

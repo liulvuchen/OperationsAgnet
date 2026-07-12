@@ -688,15 +688,31 @@ class TraceCaptureHook:
         return
 
 
+def _build_dead_loop_hook() -> Any:
+    """创建死循环检测 Hook"""
+    from dead_loop_detector import DeadLoopDetectorHook
+
+    nb_cfg = get_nanobot_agent_config()
+    dl_prompts = agent_tools.load_operations_agent_prompts().get("dead_loop") or {}
+    return DeadLoopDetectorHook(
+        enabled=bool(nb_cfg.get("dead_loop_enabled", True)),
+        similarity_threshold=float(nb_cfg.get("dead_loop_similarity_threshold", 0.85)),
+        window=int(nb_cfg.get("dead_loop_window", 3)),
+        stuck_hint=str(dl_prompts.get("stuck_hint", "")),
+        user_abort_message=str(dl_prompts.get("user_abort_message", "")),
+    )
+
+
 def _make_trace_hook(builder: ExecutionTraceBuilder) -> Any:
     from nanobot.agent import AgentHook
+    from nanobot.agent.hook import CompositeHook
 
     class _Hook(AgentHook, TraceCaptureHook):
         def __init__(self) -> None:
             AgentHook.__init__(self)
             TraceCaptureHook.__init__(self, builder)
 
-    return _Hook()
+    return CompositeHook([_Hook(), _build_dead_loop_hook()])
 
 
 def _empty_trace_html() -> str:
@@ -717,11 +733,13 @@ def _format_tool_log(lines: list[str]) -> str:
 def create_nanobot():
     """创建 nanobot 实例并注册业务工具"""
     from nanobot import Nanobot
+    from prompt_runtime import apply_prompt_runtime_to_runner
 
     _configure_loguru_utf8()
 
     validate_llm_credentials()
     config_path, workspace = prepare_nanobot_runtime()
+    apply_prompt_runtime_to_runner()
     bot = Nanobot.from_config(config_path=config_path, workspace=workspace)
     agent_tools.register_operations_tools(bot._loop.tools)
     return bot
@@ -758,6 +776,7 @@ async def stream_agent_turn(
         pass_message = message
     amap_retries = 0
     final_content = ""
+    dead_loop_aborted = False
 
     while True:
         trace_hook = _make_trace_hook(builder)
@@ -817,6 +836,13 @@ async def stream_agent_turn(
                 builder.mark_done()
             elif event.type == STREAM_EVENT_RUN_FAILED:
                 builder.finalize_running_tools()
+                meta = event.metadata or {}
+                if meta.get("exception_type") == "DeadLoopAbort":
+                    turn_final_content = (event.error or "").strip()
+                    dead_loop_aborted = True
+                    builder.mark_done()
+                    yield turn_final_content, builder.render_html()
+                    break
                 builder.mark_failed(event.error or "nanobot 运行失败")
                 raise RuntimeError(event.error or "nanobot 运行失败")
 
@@ -825,6 +851,9 @@ async def stream_agent_turn(
         if not turn_final_content:
             turn_final_content = "".join(content_parts)
         final_content = turn_final_content
+
+        if dead_loop_aborted:
+            break
 
         if (
             not need_amap
@@ -1200,9 +1229,11 @@ def run_gateway(
     from nanobot.agent.loop import AgentLoop
     from nanobot.cli.commands import _run_gateway
     from nanobot.config.loader import load_config
+    from prompt_runtime import apply_prompt_runtime_to_runner
 
     validate_llm_credentials()
     config_path, _workspace = prepare_nanobot_runtime()
+    apply_prompt_runtime_to_runner()
 
     print("正在预热知识库与订单库后端（首次启动较慢）...", flush=True)
     agent_tools.warmup_backends(

@@ -122,6 +122,10 @@ gradio_port = 7860
 gateway_port = 18790
 # nanobot AgentLoop 跨会话最大并行请求数（同 session 仍串行）；<=0 表示不限制
 max_concurrent_requests = 5
+# 死循环检测（agent/dead_loop_detector.py）
+dead_loop_enabled = true
+dead_loop_similarity_threshold = 0.85
+dead_loop_window = 3
 
 # nanobot gateway 通道（生成 agent/nanobot_config.json -> channels）
 [nanobot_agent.channels]
@@ -136,6 +140,18 @@ client_id = "ding61ujl41cecj0ee63"
 client_secret = "7uFDoeo1ZAO25ridviaCLvIDcfZyB-I7AHaV9x6_6RabSvl6xzChw9EJ4WuCPgoR"
 allow_from = ["036827205221147129"]
 group_user_isolation = true
+
+# 请求时 Prompt 压缩（agent/prompt_runtime.py）
+[prompt_runtime]
+enabled = true
+[prompt_runtime.max_system_chars]
+classify = 800
+rewrite = 2500
+rag_answer = 1200
+sql_generate = 1500
+sql_refine = 1200
+main_agent_turn1 = 8000
+main_agent_tool_loop = 4000
 
 # MCP 服务（stdio）；写入 agent/nanobot_config.json -> tools.mcpServers
 [nanobot_agent.mcp_servers.amap-maps]

@@ -777,6 +777,21 @@ python data/run_data_cleaning.py --tdd-month 202607
 
 # 仅跑 TDD（清洗/建库/导入均已完成时）
 python data/run_data_cleaning.py --tdd-only --tdd-month 202607
+
+# 变更扫描（仅报告，并更新 sync_state）
+python data/run_data_cleaning.py --sync
+
+# 预览将更新的 stage 与 SQL 文件（不写盘）
+python data/run_data_cleaning.py --dry-run
+
+# 选择性更新：扫描 diff → 仅 force-stage 受影响 RAG + 仅 import 变更 CSV
+python data/run_data_cleaning.py --apply
+
+# 一次性回填 chunk_registry + order_row_registry + sync_state 基线
+python data/run_data_cleaning.py --backfill
+
+# 从现有索引/registry 反查生成 data_manifest.json
+python data/run_data_cleaning.py --manifest-only
 ```
 
 | 参数 | 默认 | 说明 |
@@ -788,6 +803,13 @@ python data/run_data_cleaning.py --tdd-only --tdd-month 202607
 | `--skip-tdd` | false | 跳过 TDD（调试用，**生产导入不建议**） |
 | `--tdd-month` | 全部 | 文件名日期 token，如 `202607` |
 | `--tdd-only` | false | 仅执行阶段 4 |
+| `--sync` | false | 扫描变更并更新 `data/sync_state.json` |
+| `--apply` | false | 选择性 RAG/SQL 更新 + manifest |
+| `--dry-run` | false | 预览变更，不执行更新 |
+| `--backfill` | false | Phase0 回填 registry 与 sync_state |
+| `--init-sync-state` | false | 仅写入 sync_state 基线 |
+| `--manifest-only` | false | 反查生成 `data/data_manifest.json` |
+| `--force` | false | `--apply` 时无变更也跑全流程 |
 
 **Harness 建议**（阶段 4 通过后）：
 

@@ -211,6 +211,7 @@ JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace �
   must_have_evidence: [...]
   risk_notes: [...]
 意图: rag|sql|mixed
+  freshness_warning: 202607 报表已索引但订单未导入
 子任务数: N | 总耗时: X ms
 
 --- 子任务 [rag_1] rag: ... ---
@@ -224,6 +225,8 @@ JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace �
 ```
 
 Gradio 通过 `_parse_agentic_search_subtools` 解析子任务块；结构化改写块为新增展示内容。
+
+**freshness_warning（Phase2）**：`mixed` 且 rewrite 含 `time_range` 时，只读读取 `data/data_manifest.json`；若查询月份 ∉ `freshness.aligned_months`，写入 Trace `freshness_warning` 并合并至 `answer_hints.risk_notes`。**不阻断检索**。
 
 ---
 

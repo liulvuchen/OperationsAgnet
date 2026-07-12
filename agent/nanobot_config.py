@@ -28,6 +28,19 @@ def get_nanobot_agent_config() -> dict[str, Any]:
     return load_project_config().get("nanobot_agent", {})
 
 
+def get_store_fmt_kwargs() -> dict[str, Any]:
+    """门店与日期占位符，供 prompt 组装注入。"""
+    store = load_project_config().get("rag_qa", {}).get("store", {}) or {}
+    today = datetime.now().date()
+    return {
+        "current_date": today.isoformat(),
+        "current_year": today.year,
+        "store_name": str(store.get("store_name", "")),
+        "store_id": str(store.get("store_id", "")),
+        "store_city": str(store.get("store_city", "")),
+    }
+
+
 def apply_nanobot_runtime_env(nb_cfg: dict[str, Any] | None = None) -> None:
     """将 config.toml 中的 nanobot 运行时项写入进程环境变量（须在 AgentLoop 创建前调用）"""
     cfg = nb_cfg if nb_cfg is not None else get_nanobot_agent_config()
@@ -35,32 +48,58 @@ def apply_nanobot_runtime_env(nb_cfg: dict[str, Any] | None = None) -> None:
         os.environ["NANOBOT_MAX_CONCURRENT_REQUESTS"] = str(int(cfg["max_concurrent_requests"]))
 
 
-def build_system_prompt() -> str:
-    """组装 operations_agent 系统提示词，写入 workspace/SOUL.md"""
+def _load_prompt_yaml() -> dict[str, Any]:
     with PROMPT_YAML_PATH.open(encoding="utf-8") as f:
-        prompts = yaml.safe_load(f) or {}
-    ops = prompts.get("operations_agent", {})
-    today = datetime.now().date()
-    fmt_kwargs = {
-        "current_date": today.isoformat(),
-        "current_year": today.year,
-    }
+        return yaml.safe_load(f) or {}
 
-    def _format_block(text: str) -> str:
-        block = str(text or "").strip()
-        if not block:
-            return block
-        for key, value in fmt_kwargs.items():
-            block = block.replace(f"{{{key}}}", str(value))
+
+def _format_block(text: str, fmt_kwargs: dict[str, Any]) -> str:
+    block = str(text or "").strip()
+    if not block:
         return block
+    for key, value in fmt_kwargs.items():
+        block = block.replace(f"{{{key}}}", str(value))
+    return block
+
+
+def build_system_prompt(variant: str = "full") -> str:
+    """组装 operations_agent 系统提示词，写入 workspace/SOUL.md
+
+    variant: full | compact | tool_loop（tool_loop 省略 cot 全文，保留路由与反幻觉）
+    """
+    prompts = _load_prompt_yaml()
+    ops = prompts.get("operations_agent", {})
+    shared = prompts.get("_shared", {}) or {}
+    fmt_kwargs = dict(get_store_fmt_kwargs())
+    fmt_kwargs["store_context"] = _format_block(
+        str(shared.get("store_context", "")), fmt_kwargs
+    )
+    fmt_kwargs["routing_table"] = str(shared.get("routing_table", "") or "").strip()
+
+    use_compact = variant in ("compact", "tool_loop")
+    system_key = "system_prompt_compact" if use_compact else "system_prompt"
+    response_key = (
+        "response_guidelines_compact"
+        if use_compact and ops.get("response_guidelines_compact")
+        else "response_guidelines"
+    )
 
     parts = [
-        _format_block(ops.get("system_prompt", "")),
-        _format_block(ops.get("anti_hallucination_rules", "")),
-        _format_block(ops.get("date_time_rules", "")),
-        _format_block(ops.get("response_guidelines", "")),
-        _format_block(ops.get("cot_protocol", "")),
+        _format_block(ops.get(system_key) or ops.get("system_prompt", ""), fmt_kwargs),
+        _format_block(ops.get("anti_hallucination_rules", ""), fmt_kwargs),
+        _format_block(ops.get("date_time_rules", ""), fmt_kwargs),
+        _format_block(ops.get(response_key, ""), fmt_kwargs),
     ]
+
+    if variant == "tool_loop":
+        cot = ops.get("cot_protocol_compact") or ""
+    elif use_compact:
+        cot = ops.get("cot_protocol_compact") or ops.get("cot_protocol", "")
+    else:
+        cot = ops.get("cot_protocol", "")
+    if cot:
+        parts.append(_format_block(cot, fmt_kwargs))
+
     return "\n\n".join(p for p in parts if p)
 
 
@@ -136,10 +175,14 @@ def build_mcp_servers_config(nb_cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def write_workspace_files(workspace: Path) -> None:
-    """写入 nanobot workspace 引导文件"""
+    """写入 nanobot workspace 引导文件（SOUL 运行时 tool_loop + 全量归档）"""
     workspace.mkdir(parents=True, exist_ok=True)
-    soul_path = workspace / "SOUL.md"
-    soul_path.write_text(build_system_prompt(), encoding="utf-8")
+    tool_loop = build_system_prompt("tool_loop")
+    full = build_system_prompt("full")
+    # nanobot 仅读取 SOUL.md；运行时使用 tool_loop，全量版保留供对照与 Harness 引用
+    (workspace / "SOUL.md").write_text(tool_loop, encoding="utf-8")
+    (workspace / "SOUL_full.md").write_text(full, encoding="utf-8")
+    (workspace / "SOUL_compact.md").write_text(tool_loop, encoding="utf-8")
 
 
 def build_nanobot_config_dict() -> dict[str, Any]:
