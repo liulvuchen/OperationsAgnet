@@ -36,8 +36,8 @@ if hasattr(sys.stdout, "reconfigure"):
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DATA_DIR = Path(__file__).resolve().parent.parent
-CONFIG_TOML_PATH = PROJECT_ROOT / "config.toml"
-PROMPT_YAML_PATH = PROJECT_ROOT / "prompt.yaml"
+CONFIG_TOML_PATH = PROJECT_ROOT / "config" / "config.toml"
+PROMPT_YAML_PATH = PROJECT_ROOT / "config" / "prompt.yaml"
 
 if str(DATA_DIR) not in sys.path:
     sys.path.insert(0, str(DATA_DIR))
@@ -87,6 +87,7 @@ class ChunkRecord:
     store_id: str = ""
     store_city: str = ""
     truncated: bool = False
+    injection_risk: str = "low"
 
 
 @dataclass
@@ -207,6 +208,7 @@ def build_rag_system_prompt(*, compact: bool = False) -> str:
             _format_prompt_datetime(prompts.get("system_prompt_compact", "").strip()),
             prompts.get("anti_hallucination_rules_compact", "").strip()
             or prompts.get("anti_hallucination_rules", "").strip(),
+            prompts.get("prompt_injection_rules_compact", "").strip(),
             _format_prompt_datetime(
                 prompts.get("date_time_rules_compact", "").strip()
                 or prompts.get("date_time_rules", "").strip()
@@ -344,14 +346,27 @@ def infer_data_category(filepath: str) -> str:
     return "未知"
 
 
+def _scan_chunk_injection_risk(text: str) -> str:
+    """扫描 chunk 注入风险（索引期与检索期共用）"""
+    import sys
+
+    agent_dir = PROJECT_ROOT / "agent"
+    if str(agent_dir) not in sys.path:
+        sys.path.insert(0, str(agent_dir))
+    from prompt_guard import scan_injection_risk
+
+    return scan_injection_risk(text)
+
+
 def inject_store_metadata(chunk: ChunkRecord, store: dict[str, str]) -> ChunkRecord:
-    """为 chunk 写入 store 字段与文本前缀"""
+    """为 chunk 写入 store 字段与文本前缀；索引期扫描注入风险"""
     chunk.store_name = store["store_name"]
     chunk.store_id = store["store_id"]
     chunk.store_city = store["store_city"]
     prefix = _store_prefix(store)
     if not chunk.text.startswith("[门店]"):
         chunk.text = f"{prefix}\n{chunk.text}"
+    chunk.injection_risk = _scan_chunk_injection_risk(chunk.text)
     return chunk
 
 
@@ -765,46 +780,10 @@ def warmup_models(include_rerank: bool = True) -> None:
         get_rerank_model()
 
 
-def get_faiss_use_gpu() -> bool:
-    """是否启用 Faiss GPU（读 config）"""
-    return _parse_bool(get_rag_qa_config().get("use_faiss_gpu", False))
-
-
-@lru_cache(maxsize=1)
-def _get_faiss_gpu_resources() -> Any:
-    """Faiss GPU 资源单例"""
-    return faiss.StandardGpuResources()
-
-
-def _faiss_index_to_gpu(cpu_index: faiss.Index) -> tuple[faiss.Index, bool]:
-    """检索时将 CPU 索引迁到 GPU；失败则返回 CPU 索引"""
-    if not get_faiss_use_gpu():
-        return cpu_index, False
-    try:
-        gpu_index = faiss.index_cpu_to_gpu(_get_faiss_gpu_resources(), 0, cpu_index)
-        return gpu_index, True
-    except Exception as exc:
-        logger.warning("Faiss 检索 GPU 降级 CPU: %s", exc)
-        return cpu_index, False
-
-
-def _faiss_add_vectors_with_gpu(cpu_index: faiss.Index, vectors: np.ndarray) -> faiss.Index:
-    """建库时在 GPU 上 add 向量，完成后落盘为 CPU 格式"""
-    try:
-        gpu_index = faiss.index_cpu_to_gpu(_get_faiss_gpu_resources(), 0, cpu_index)
-        gpu_index.add(vectors)
-        logger.info("Faiss 索引已在 GPU 上构建并落盘为 CPU 格式")
-        return faiss.index_gpu_to_cpu(gpu_index)
-    except Exception as exc:
-        logger.warning("Faiss GPU 不可用，降级 CPU: %s", exc)
-        cpu_index.add(vectors)
-        return cpu_index
-
-
-def _get_build_options() -> tuple[bool, int]:
-    """建库常用配置：use_gpu, batch_size"""
+def _get_build_batch_size() -> int:
+    """建库 Embedding 批大小"""
     cfg = get_rag_qa_config()
-    return get_faiss_use_gpu(), int(cfg.get("batch_size", 32))
+    return int(cfg.get("batch_size", 32))
 
 
 def _index_size_mb(paths: dict[str, Path]) -> float:
@@ -920,15 +899,12 @@ def build_bm25_index(chunks: list[ChunkRecord]) -> dict[str, Any]:
     return {"bm25": bm25, "tokenized_corpus": tokenized, "chunk_ids": chunk_ids}
 
 
-def build_faiss_index(vectors: np.ndarray, use_gpu: bool = False) -> faiss.Index:
-    """构建 IndexFlatIP，可选 GPU"""
+def build_faiss_index(vectors: np.ndarray) -> faiss.Index:
+    """构建 IndexFlatIP（faiss-cpu）"""
     dim = vectors.shape[1]
     cpu_index = faiss.IndexFlatIP(dim)
     if vectors.shape[0] == 0:
         return cpu_index
-
-    if use_gpu:
-        return _faiss_add_vectors_with_gpu(cpu_index, vectors)
 
     cpu_index.add(vectors)
     return cpu_index
@@ -1061,10 +1037,7 @@ def load_persistence(paths: dict[str, Path] | None = None) -> dict[str, Any]:
         raise FileNotFoundError(f"索引不存在，请先执行 build: {paths['index']}")
 
     data = _read_persistence_files(paths)
-    index, gpu_enabled = _faiss_index_to_gpu(data["index"])
-    data["index"] = index
     data["paths"] = paths
-    data["gpu_enabled"] = gpu_enabled
     _persistence_cache = data
     return _persistence_cache
 
@@ -1479,7 +1452,6 @@ def _remove_stage_chunks(
 def _persist_full_index(
     valid_chunks: list[ChunkRecord],
     vectors: np.ndarray,
-    use_gpu: bool,
     paths: dict[str, Path],
     lance_full_replace: bool = True,
 ) -> int:
@@ -1487,7 +1459,7 @@ def _persist_full_index(
     metadata, page_info = _build_metadata_and_page_info(valid_chunks)
     bm25_data = build_bm25_index(valid_chunks)
     stores = build_stores_summary(valid_chunks)
-    faiss_index = build_faiss_index(vectors, use_gpu=use_gpu)
+    faiss_index = build_faiss_index(vectors)
     write_chunks_to_lancedb(valid_chunks, vectors, full_replace=lance_full_replace)
     save_persistence(faiss_index, metadata, page_info, bm25_data, stores, paths)
     return len(valid_chunks)
@@ -1497,7 +1469,6 @@ def _append_to_index(
     persistence: dict[str, Any],
     new_chunks: list[ChunkRecord],
     new_vectors: np.ndarray,
-    use_gpu: bool,
     paths: dict[str, Path],
 ) -> int:
     """将新阶段 chunk 追加到已有索引"""
@@ -1557,7 +1528,7 @@ def build_index_stage(
         return False
 
     t0 = time.time()
-    use_gpu, batch_size = _get_build_options()
+    batch_size = _get_build_batch_size()
 
     if force:
         completed = [s for s in build_meta.get("completed_stages", []) if s != stage_prefix]
@@ -1620,11 +1591,11 @@ def build_index_stage(
             all_vectors = vectors
         else:
             all_vectors = kept_vectors
-        total_chunks = _persist_full_index(all_chunks, all_vectors, use_gpu, paths, lance_full_replace=True)
+        total_chunks = _persist_full_index(all_chunks, all_vectors, paths, lance_full_replace=True)
     elif existing is not None and not force:
-        total_chunks = _append_to_index(existing, valid_chunks, vectors, use_gpu, paths)
+        total_chunks = _append_to_index(existing, valid_chunks, vectors, paths)
     else:
-        total_chunks = _persist_full_index(valid_chunks, vectors, use_gpu, paths, lance_full_replace=True)
+        total_chunks = _persist_full_index(valid_chunks, vectors, paths, lance_full_replace=True)
 
     register_chunks_after_persist(valid_chunks, chunk_registry)
     save_chunk_registry(chunk_registry)
@@ -1648,7 +1619,6 @@ def delete_index_stage(stage_prefix: str) -> int:
     _setup_logging()
     stage_prefix = _normalize_rel_path(stage_prefix)
     paths = _faiss_paths()
-    use_gpu, _batch_size = _get_build_options()
 
     existing = _load_persistence_for_build(paths)
     if existing is None:
@@ -1662,7 +1632,7 @@ def delete_index_stage(stage_prefix: str) -> int:
         )
         if removed > 0:
             kept_chunks, kept_vectors = _remove_stage_chunks(existing, stage_prefix)
-            _persist_full_index(kept_chunks, kept_vectors, use_gpu, paths, lance_full_replace=True)
+            _persist_full_index(kept_chunks, kept_vectors, paths, lance_full_replace=True)
             logger.info("已删除阶段 %s 的 %d 条 chunk", stage_prefix, removed)
         else:
             logger.info("阶段 %s 无 chunk 可删", stage_prefix)
@@ -1705,7 +1675,7 @@ def build_index(
     """建库入口；file_filter 非空时仅处理路径含该子串的文件"""
     _setup_logging()
     t0 = time.time()
-    use_gpu, batch_size = _get_build_options()
+    batch_size = _get_build_batch_size()
     cfg = get_rag_qa_config()
     file_filter = file_filter or cfg.get("build_file_filter") or None
 
@@ -1741,7 +1711,7 @@ def build_index(
     logger.info("Embedding 完成，构建 BM25 / Faiss / LanceDB ...")
 
     paths = _faiss_paths()
-    _persist_full_index(valid_chunks, vectors, use_gpu, paths, lance_full_replace=True)
+    _persist_full_index(valid_chunks, vectors, paths, lance_full_replace=True)
     register_chunks_after_persist(valid_chunks, chunk_registry)
     save_chunk_registry(chunk_registry)
 
@@ -1990,6 +1960,8 @@ def build_context(retrieval_results: list[RetrievalResult]) -> str:
     for r in parents:
         if r.heading_path in used_parent_paths:
             continue
+        if _scan_chunk_injection_risk(r.text) == "high":
+            continue
         used_parent_paths.add(r.heading_path or r.chunk_id)
         loc = r.heading_path or ""
         parts.append(
@@ -1998,6 +1970,8 @@ def build_context(retrieval_results: list[RetrievalResult]) -> str:
 
     direct_parts: list[str] = []
     for idx, r in enumerate(direct, 1):
+        if _scan_chunk_injection_risk(r.text) == "high":
+            continue
         loc = (
             f"行号: {r.row_number}"
             if r.row_number is not None
@@ -2020,6 +1994,7 @@ def ask_llm(question: str, context: str) -> str:
     import sys
 
     sys.path.insert(0, str(PROJECT_ROOT / "agent"))
+    from nanobot_config import build_traced_openai_client
     from prompt_runtime import PROFILE_RAG, compress_messages
 
     api_key, base_url = get_agicto_credentials()
@@ -2029,10 +2004,16 @@ def ask_llm(question: str, context: str) -> str:
     cfg = get_rag_qa_config()
     model = cfg.get("llm_model", "qwen3.7-plus")
     prompts = load_prompts().get("rag_qa", {})
-    user_template = prompts.get("user_prompt_template", "{context}\n{question}")
-    user_content = user_template.format(context=context, question=question)
+    import sys
 
-    client = OpenAI(api_key=api_key, base_url=base_url)
+    agent_dir = PROJECT_ROOT / "agent"
+    if str(agent_dir) not in sys.path:
+        sys.path.insert(0, str(agent_dir))
+    from trust_boundary import wrap_sub_llm_user_content
+
+    user_content = wrap_sub_llm_user_content(context, question)
+
+    client = build_traced_openai_client(api_key=api_key, base_url=base_url)
     messages = compress_messages(
         [
             {"role": "system", "content": build_rag_system_prompt(compact=True)},
@@ -2043,6 +2024,7 @@ def ask_llm(question: str, context: str) -> str:
     response = client.chat.completions.create(
         model=model,
         messages=messages,
+        name="rag_answer",
     )
     return response.choices[0].message.content or ""
 
@@ -2268,7 +2250,6 @@ def print_stats() -> None:
         source_files.add(meta.get("source_file", ""))
 
     index_mb = _index_size_mb(paths)
-    gpu_status = "enabled" if get_faiss_use_gpu() else "disabled"
     build_time = _load_build_meta(paths).get("build_time", "")
 
     cfg = get_rag_qa_config()
@@ -2282,7 +2263,7 @@ def print_stats() -> None:
     print(f"  - csv:      {type_counts['csv']:,}")
     print(f"  - md:       {type_counts['md']:,}")
     print(f"  - xlsx:     {type_counts['xlsx']:,}")
-    print(f"Faiss 索引:   {paths['index']} ({index_mb:.1f} MB, GPU: {gpu_status})")
+    print(f"Faiss 索引:   {paths['index']} ({index_mb:.1f} MB, CPU)")
     print(f"BM25 索引:    {paths['bm25']}")
     print(f"Rerank 模型:  {rerank_model}")
     print(f"LanceDB:      {lance_path / 'knowledge.lance'}")

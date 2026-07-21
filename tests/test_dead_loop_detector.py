@@ -7,9 +7,18 @@ import pytest
 
 from agent.dead_loop_detector import (
     DeadLoopDetector,
+    DeadLoopDetectorHook,
     action_similarity,
     action_signature,
+    begin_agentic_search_turn_fence,
+    begin_external_fetch_turn_fence,
+    check_agentic_search_turn_fence,
+    check_external_fetch_turn_fence,
+    check_pure_weather_forbidden_tool,
+    end_agentic_search_turn_fence,
+    end_external_fetch_turn_fence,
     result_signature,
+    set_pure_weather_turn,
 )
 
 
@@ -70,3 +79,85 @@ class TestDeadLoopDetector:
         det.reset()
         assert det.is_stuck() is False
         assert det.warned is False
+
+
+class TestDeadLoopDetectorHook:
+    def test_before_run_resets_detector(self):
+        import asyncio
+
+        hook = DeadLoopDetectorHook(enabled=True, window=3)
+        sig = action_signature([_FakeCall("agentic_search", {"question": "6月订单"})])
+        res = result_signature(["相同"])
+        for _ in range(3):
+            hook.detector.record(sig, res)
+        assert hook.detector.is_stuck() is True
+
+        from nanobot.agent.hook import AgentRunHookContext
+
+        asyncio.run(hook.before_run(AgentRunHookContext(messages=[])))
+        assert hook.detector.is_stuck() is False
+
+
+class TestAgenticSearchTurnFence:
+    def test_second_similar_call_blocked(self):
+        begin_agentic_search_turn_fence()
+        try:
+            assert (
+                check_agentic_search_turn_fence(
+                    "查询订单号 1902125673135767127 的商品名称",
+                    similarity_threshold=0.85,
+                )
+                is None
+            )
+            blocked = check_agentic_search_turn_fence(
+                "查询订单号1902125673135767127对应的商品信息",
+                similarity_threshold=0.85,
+            )
+            assert blocked is not None
+            assert "禁止再次调用" in blocked or "系统护栏" in blocked
+        finally:
+            end_agentic_search_turn_fence()
+
+    def test_disabled_when_fence_not_begun(self):
+        end_agentic_search_turn_fence()
+        assert check_agentic_search_turn_fence("任意问题") is None
+
+
+class TestWeatherAndExternalFetchFence:
+    def test_pure_weather_blocks_web_fetch(self):
+        set_pure_weather_turn(True)
+        try:
+            blocked = check_pure_weather_forbidden_tool("web_fetch", {"url": "https://wttr.in/Shanghai"})
+            assert blocked is not None
+            assert "weather" in blocked.lower() or "护栏" in blocked
+            assert check_pure_weather_forbidden_tool("exec", {"command": 'curl -s "wttr.in/Shanghai?format=3"'}) is None
+        finally:
+            set_pure_weather_turn(False)
+
+    def test_external_fetch_second_same_url_blocked(self):
+        begin_external_fetch_turn_fence()
+        try:
+            assert (
+                check_external_fetch_turn_fence(
+                    "web_fetch",
+                    {"url": "https://wttr.in/Shanghai?format=j1"},
+                )
+                is None
+            )
+            blocked = check_external_fetch_turn_fence(
+                "web_fetch",
+                {"url": "https://wttr.in/Shanghai?format=j1"},
+            )
+            assert blocked is not None
+            assert "护栏" in blocked or "禁止" in blocked
+        finally:
+            end_external_fetch_turn_fence()
+
+    def test_exec_same_wttr_url_blocked(self):
+        begin_external_fetch_turn_fence()
+        try:
+            cmd = 'curl -s "wttr.in/Shanghai?format=%l:+%c+%t+%h+%w"'
+            assert check_external_fetch_turn_fence("exec", {"command": cmd}) is None
+            assert check_external_fetch_turn_fence("exec", {"command": cmd}) is not None
+        finally:
+            end_external_fetch_turn_fence()

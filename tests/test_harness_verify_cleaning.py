@@ -62,7 +62,7 @@ class TestDataModel_C1_TableWhitelist:
     def test_config_has_business_tables(self):
         import tomllib
 
-        with (PROJECT_ROOT / "config.toml").open("rb") as f:
+        with (PROJECT_ROOT / "config" / "config.toml").open("rb") as f:
             cfg = tomllib.load(f)
         tables = cfg.get("business_tables", [])
         assert len(tables) == 4
@@ -70,7 +70,7 @@ class TestDataModel_C1_TableWhitelist:
 
 class TestDataModel_C2_OrderJoin:
     def test_join_in_prompt(self):
-        text = (PROJECT_ROOT / "prompt.yaml").read_text(encoding="utf-8")
+        text = (PROJECT_ROOT / "config" / "prompt.yaml").read_text(encoding="utf-8")
         assert "order_no" in text.lower() or "订单号" in text
 
 

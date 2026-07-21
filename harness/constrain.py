@@ -16,8 +16,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 # 必需的项目路标文件
 REQUIRED_FILES = [
     "AGENTS.md",
-    "config.toml",
-    "prompt.yaml",
+    "config/config.toml",
+    "config/prompt.yaml",
+    "config/intent_rules.yaml",
     "agent/meituan_assistant.py",
     "agent/agentic_search.py",
     "agent/tools.py",
@@ -31,6 +32,7 @@ REQUIRED_FILES = [
 
 REQUIRED_DIRS = [
     "agent",
+    "config",
     "data",
     "spec",
     "tests",
@@ -114,7 +116,7 @@ class ProjectStructureLinter:
 
     def check_prompt_yaml_keys(self) -> None:
         """prompt.yaml 须含核心键（Guides 完整性）"""
-        prompt_path = self.root / "prompt.yaml"
+        prompt_path = self.root / "config" / "prompt.yaml"
         if not prompt_path.is_file():
             return
         text = prompt_path.read_text(encoding="utf-8")

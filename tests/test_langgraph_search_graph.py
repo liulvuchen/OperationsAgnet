@@ -6,6 +6,7 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -154,3 +155,41 @@ class TestLangGraphFlow:
     def test_build_graph_compiles(self):
         graph = as_mod.build_langgraph_search_graph()
         assert graph is not None
+
+    def test_langgraph_invoke_no_langchain_callback_handler(self, monkeypatch):
+        """LangGraph 禁止 LangChain CallbackHandler（worker 线程会阻塞）"""
+        from nanobot_config import langgraph_invoke_context
+
+        captured: dict[str, Any] = {}
+
+        def _fake_invoke(_initial, config=None):
+            captured["config"] = config or {}
+            return {
+                "trace": as_mod.SearchTrace(question="test", intent="rag"),
+                "tool_output": "ok",
+                "context": "",
+            }
+
+        graph = MagicMock()
+        graph.invoke.side_effect = _fake_invoke
+        monkeypatch.setattr(as_mod, "build_langgraph_search_graph", lambda: graph)
+        monkeypatch.setattr(
+            as_mod,
+            "structured_rewrite_query",
+            lambda _q: as_mod.FallbackRewrite(rewritten_query="test"),
+        )
+
+        as_mod.run_langgraph_search(
+            "test",
+            rag_qa=MagicMock(),
+            sql_vanna=MagicMock(),
+            vn=MagicMock(),
+            cfg=as_mod.get_agentic_search_config(),
+        )
+        config = captured.get("config") or {}
+        assert not config.get("callbacks")
+
+    def test_capture_langfuse_trace_context_disabled(self):
+        from nanobot_config import capture_langfuse_trace_context
+
+        assert capture_langfuse_trace_context() is None

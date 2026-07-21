@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import time
 import tomllib
 from datetime import date
 from functools import lru_cache
@@ -34,23 +35,39 @@ if hasattr(sys.stdout, "reconfigure"):
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-from harness.verify.sql_vanna import assert_readonly_sql  # noqa: E402
+from harness.verify.sql_vanna import (  # noqa: E402
+    assert_readonly_sql,
+    assert_sql_columns,
+    validate_sql_tables,
+)
 LANCEDB_PATH = Path(__file__).resolve().parent / "lancedb_data"
-CONFIG_TOML_PATH = PROJECT_ROOT / "config.toml"
-PROMPT_YAML_PATH = PROJECT_ROOT / "prompt.yaml"
+CONFIG_TOML_PATH = PROJECT_ROOT / "config" / "config.toml"
+PROMPT_YAML_PATH = PROJECT_ROOT / "config" / "prompt.yaml"
 LANGUAGE_YAML_PATH = PROJECT_ROOT / "language.yaml"
+SQL_EXAMPLES_YAML_PATH = PROJECT_ROOT / "config" / "sql_examples.yaml"
 
-# Vanna 召回参数（Prompt 侧仅使用 SQL 样例 few-shot，不再注入完整 DDL/文档）
+# Vanna 召回参数默认值（可被 [vanna_sql] n_results_sql / max_sql_few_shot 覆盖）
 N_RESULTS_DDL = 2
 N_RESULTS_DOCUMENTATION = 5
-N_RESULTS_SQL = 2
-MAX_SQL_FEW_SHOT = 2
+N_RESULTS_SQL = 4
+MAX_SQL_FEW_SHOT = 4
 
-# LLM 配置（AGICTO 接口）
-LLM_MODEL = "qwen3.7-plus"
+# LLM 配置（AGICTO 接口；模型以 config.toml → rag_qa.sql_llm_model 为准）
+LLM_MODEL = "qwen-flash"
 LLM_TEMPERATURE = 0.2
 EMBEDDING_MODEL_DEFAULT = r"D:\dev\models\BAAI\bge-m3"
 EMBEDDING_DIM = 1024
+
+# MySQL 连接失败时的额外重连次数（首次失败后最多再连 2 次，共 3 次尝试）
+MYSQL_RECONNECT_ATTEMPTS = 2
+
+
+class DatabaseUnavailableError(Exception):
+    """订单库不可达，需向用户返回固定提示"""
+
+    def __init__(self, user_message: str) -> None:
+        super().__init__(user_message)
+        self.user_message = user_message
 
 # LanceDB 记录 id 仅允许字母数字与连字符，避免 delete 过滤表达式注入
 _SAFE_RECORD_ID = re.compile(r"^[a-zA-Z0-9\-]+$")
@@ -105,6 +122,183 @@ def get_web_debug() -> bool:
 def get_allow_llm_to_see_data() -> bool:
     """是否允许 LLM 查看查询结果，读取 config.toml 中 vanna_sql.allow_llm_see_data"""
     return _parse_bool(get_vanna_sql_config().get("allow_llm_see_data", False))
+
+
+def get_sql_llm_model() -> str:
+    """Text-to-SQL 模型，读取 config.toml 中 rag_qa.sql_llm_model"""
+    rag_cfg = load_config().get("rag_qa", {}) or {}
+    model = str(rag_cfg.get("sql_llm_model", LLM_MODEL)).strip()
+    return model or LLM_MODEL
+
+
+def get_sql_max_tokens() -> int:
+    """SQL 生成路径 max_tokens，读取 config.toml 中 vanna_sql.sql_max_tokens"""
+    raw = get_vanna_sql_config().get("sql_max_tokens", 512)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = 512
+    return max(64, value)
+
+
+def get_sql_enable_thinking() -> bool:
+    """SQL 路径是否启用 Qwen 思考链，读取 config.toml 中 vanna_sql.sql_enable_thinking"""
+    return _parse_bool(get_vanna_sql_config().get("sql_enable_thinking", False))
+
+
+def get_sql_column_refine_attempts() -> int:
+    """列名校验失败后的 SQL 纠错次数，读取 agentic_search.sql_column_refine_attempts"""
+    raw = load_config().get("agentic_search", {}).get("sql_column_refine_attempts", 1)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = 1
+    return max(0, min(value, 3))
+
+
+def get_n_results_sql() -> int:
+    """LanceDB sql 表召回条数，读取 [vanna_sql].n_results_sql"""
+    raw = get_vanna_sql_config().get("n_results_sql", N_RESULTS_SQL)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = N_RESULTS_SQL
+    return max(1, value)
+
+
+def get_max_sql_few_shot() -> int:
+    """Prompt 中 few-shot 样例上限，读取 [vanna_sql].max_sql_few_shot"""
+    raw = get_vanna_sql_config().get("max_sql_few_shot", MAX_SQL_FEW_SHOT)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = MAX_SQL_FEW_SHOT
+    return max(1, value)
+
+
+def normalize_sql_question(question: str) -> str:
+    """规范化自然语言 SQL 问句，用作向量嵌入文本"""
+    text = str(question or "").strip()
+    text = re.sub(r"\s+", " ", text)
+    return text
+
+
+def _normalize_sql_text(sql: str) -> str:
+    """规范化 SQL 文本用于去重 hash"""
+    text = str(sql or "").strip()
+    text = re.sub(r"\s+", " ", text)
+    return text.lower()
+
+
+def compute_sample_sql_pairs_hash(records: list[dict[str, str]] | None = None) -> str:
+    """样例库内容指纹，供 is_training_stale 检测"""
+    rows = records if records is not None else get_sample_sql_pair_records()
+    parts: list[str] = []
+    for row in rows:
+        q = normalize_sql_question(row.get("question", ""))
+        s = _normalize_sql_text(row.get("sql", ""))
+        intent = str(row.get("intent") or "").strip()
+        parts.append(f"{intent}|{q}|{s}")
+    payload = "\n".join(parts)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+_table_columns_cache: dict[str, set[str]] | None = None
+
+
+def clear_business_table_columns_cache() -> None:
+    """测试/重连时清空列目录缓存"""
+    global _table_columns_cache
+    _table_columns_cache = None
+
+
+def fetch_business_table_columns(conn: Any) -> dict[str, set[str]]:
+    """从 information_schema 读取业务表列目录 {表名小写: {列名小写}}"""
+    tables = get_business_tables()
+    if not tables:
+        return {}
+    database = get_mysql_connection_params()["database"]
+    placeholders = ", ".join(["%s"] * len(tables))
+    sql = (
+        "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS "
+        f"WHERE TABLE_SCHEMA = %s AND TABLE_NAME IN ({placeholders})"
+    )
+    result: dict[str, set[str]] = {t.lower(): set() for t in tables}
+    with conn.cursor() as cursor:
+        cursor.execute(sql, [database, *tables])
+        rows = cursor.fetchall()
+    for row in rows:
+        if isinstance(row, dict):
+            table = str(row.get("TABLE_NAME") or row.get("table_name") or "").lower()
+            column = str(row.get("COLUMN_NAME") or row.get("column_name") or "").lower()
+        else:
+            table = str(row[0]).lower()
+            column = str(row[1]).lower()
+        if table in result and column:
+            result[table].add(column)
+    return result
+
+
+def get_business_table_columns(conn: Any | None = None) -> dict[str, set[str]]:
+    """业务表列目录（进程内缓存）"""
+    global _table_columns_cache
+    if _table_columns_cache is not None:
+        return _table_columns_cache
+    if conn is None:
+        raise ValueError("获取业务表列目录需要 MySQL 连接")
+    _table_columns_cache = fetch_business_table_columns(conn)
+    return _table_columns_cache
+
+
+def format_column_catalog_hint(
+    table_columns: dict[str, set[str]],
+    *,
+    tables: list[str] | None = None,
+) -> str:
+    """拼列目录摘要，供列名纠错 Prompt 使用"""
+    names = tables or sorted(table_columns.keys())
+    parts: list[str] = []
+    for name in names:
+        cols = sorted(table_columns.get(name.lower(), set()))
+        if cols:
+            parts.append(f"{name}({', '.join(cols)})")
+    return "; ".join(parts)
+
+
+def is_sql_column_error(message: str) -> bool:
+    """是否列为白名单校验或 Unknown column 类错误"""
+    text = str(message or "")
+    return (
+        "sql_vanna.C7" in text
+        or "Unknown column" in text
+        or "不在表" in text and "允许列" in text
+    )
+
+
+def build_sql_llm_create_kwargs(*, max_tokens: int | None = None) -> dict[str, Any]:
+    """组装 SQL LLM 调用参数，保证 max_tokens 与 enable_thinking 写入请求体"""
+    tokens = get_sql_max_tokens() if max_tokens is None else int(max_tokens)
+    tokens = max(64, tokens)
+    return {
+        "max_tokens": tokens,
+        # AGICTO/Qwen：非标准字段经 extra_body 传递
+        "extra_body": {"enable_thinking": get_sql_enable_thinking()},
+    }
+
+
+def _format_sql_llm_usage(usage: Any) -> str:
+    """格式化 LLM usage，便于核对 max_tokens 是否真正约束输出"""
+    if usage is None:
+        return "usage=无"
+    prompt = getattr(usage, "prompt_tokens", None)
+    completion = getattr(usage, "completion_tokens", None)
+    total = getattr(usage, "total_tokens", None)
+    parts = [f"prompt={prompt}", f"completion={completion}", f"total={total}"]
+    details = getattr(usage, "completion_tokens_details", None)
+    reasoning = getattr(details, "reasoning_tokens", None) if details is not None else None
+    if reasoning is not None:
+        parts.append(f"reasoning={reasoning}")
+    return "usage[" + ", ".join(parts) + "]"
 
 
 def load_prompts() -> dict[str, Any]:
@@ -182,12 +376,71 @@ def build_sql_system_prompt(*, compact: bool = False) -> str:
     return f"{base}\n\n{_fmt(date_rules)}"
 
 
+def get_sample_sql_pair_records() -> list[dict[str, str]]:
+    """
+    加载 NL-SQL 样例记录（含 intent）。
+    优先 config/sql_examples.yaml；若无则回退 config.toml sample_sql_pairs。
+    """
+    records: list[dict[str, str]] = []
+    if SQL_EXAMPLES_YAML_PATH.is_file():
+        with SQL_EXAMPLES_YAML_PATH.open(encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+        raw_pairs = data.get("pairs") or []
+        for item in raw_pairs:
+            if not isinstance(item, dict):
+                continue
+            question = str(item.get("question") or "").strip()
+            sql = str(item.get("sql") or "").strip()
+            if not question or not sql:
+                continue
+            records.append(
+                {
+                    "question": question,
+                    "sql": sql,
+                    "intent": str(item.get("intent") or "").strip(),
+                }
+            )
+    if records:
+        return _dedupe_sample_records(records)
+
+    for item in load_config().get("sample_sql_pairs") or []:
+        if not isinstance(item, dict):
+            continue
+        question = str(item.get("question") or "").strip()
+        sql = str(item.get("sql") or "").strip()
+        if not question or not sql:
+            continue
+        records.append(
+            {
+                "question": question,
+                "sql": sql,
+                "intent": str(item.get("intent") or "").strip(),
+            }
+        )
+    return _dedupe_sample_records(records)
+
+
+def _dedupe_sample_records(records: list[dict[str, str]]) -> list[dict[str, str]]:
+    """按规范问句+规范 SQL 去重，保留首次出现顺序"""
+    seen: set[str] = set()
+    out: list[dict[str, str]] = []
+    for row in records:
+        key = (
+            normalize_sql_question(row["question"])
+            + "\0"
+            + _normalize_sql_text(row["sql"])
+        )
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        if digest in seen:
+            continue
+        seen.add(digest)
+        out.append(row)
+    return out
+
+
 def get_sample_sql_pairs() -> list[tuple[str, str]]:
     """历史 SQL 样例，用于向量库训练与 few-shot 召回"""
-    pairs = []
-    for item in load_config()["sample_sql_pairs"]:
-        pairs.append((item["question"], item["sql"].strip()))
-    return pairs
+    return [(r["question"], r["sql"]) for r in get_sample_sql_pair_records()]
 
 
 def get_web_ui_config() -> dict[str, str]:
@@ -388,17 +641,19 @@ class LanceDB_VectorStore(VannaBase):
         table.add([record])
 
     def add_question_sql(self, question: str, sql: str, **kwargs) -> str:
+        # 存储完整 JSON；向量仅嵌入规范化问句（方案 B / C9）
         question_sql_json = json.dumps(
             {"question": question, "sql": sql},
             ensure_ascii=False,
         )
         record_id = deterministic_uuid(question_sql_json) + "-sql"
+        embed_text = normalize_sql_question(question)
         self._upsert_record(
             "sql",
             {
                 "id": record_id,
                 "text": question_sql_json,
-                "vector": self.generate_embedding(question_sql_json),
+                "vector": self.generate_embedding(embed_text),
             },
         )
         return record_id
@@ -547,14 +802,26 @@ class MyVanna(LanceDB_VectorStore, OpenAI_Chat):
         if profile not in (PROFILE_SQL, PROFILE_SQL_REFINE):
             profile = PROFILE_SQL
 
-        model = kwargs.get("model", self.config.get("model", LLM_MODEL))
-        print(f"正在调用 LLM，模型: {model}")
+        model = kwargs.get("model") or self.config.get("model") or get_sql_llm_model()
+        override_max = kwargs.get("max_tokens")
+        create_kwargs = build_sql_llm_create_kwargs(
+            max_tokens=None if override_max is None else int(override_max)
+        )
+        max_tokens = int(create_kwargs["max_tokens"])
+        enable_thinking = bool(create_kwargs["extra_body"]["enable_thinking"])
+        print(
+            f"正在调用 LLM，模型: {model}，max_tokens={max_tokens}，"
+            f"enable_thinking={enable_thinking}"
+        )
         messages = compress_messages(list(prompt), profile)
         response = self.client.chat.completions.create(
             model=model,
             messages=messages,
             temperature=self.temperature,
+            name=profile,
+            **create_kwargs,
         )
+        print(f"SQL LLM {_format_sql_llm_usage(getattr(response, 'usage', None))}")
         content = response.choices[0].message.content
         print(f"LLM 返回:\n{content}")
         return content
@@ -586,8 +853,9 @@ class MyVanna(LanceDB_VectorStore, OpenAI_Chat):
         message_log = [self.system_message(initial_prompt)]
 
         seen_questions: set[str] = set()
+        max_few = get_max_sql_few_shot()
         for example in question_sql_list:
-            if len(seen_questions) >= MAX_SQL_FEW_SHOT:
+            if len(seen_questions) >= max_few:
                 break
             if example is None or "question" not in example or "sql" not in example:
                 continue
@@ -704,6 +972,86 @@ def get_mysql_connection_params() -> dict[str, Any]:
     }
 
 
+def get_db_unavailable_reply() -> str:
+    """订单库连接失败时返回给用户的文案（prompt.yaml -> operations_agent.db_unavailable_reply）"""
+    msg = str(
+        (load_prompts().get("operations_agent") or {}).get("db_unavailable_reply", "")
+    ).strip()
+    return msg or "请联系系统管理员。"
+
+
+def is_mysql_connection_error(exc: BaseException) -> bool:
+    """判断是否为 MySQL 连接类错误（可重连）"""
+    if isinstance(exc, pymysql.Error):
+        code = exc.args[0] if exc.args else None
+        if code in (2003, 2006, 2013, 1045, 1049):
+            return True
+    text = str(exc).lower()
+    markers = (
+        "can't connect",
+        "cannot connect",
+        "connection refused",
+        "lost connection",
+        "gone away",
+        "actively refused",
+        "无法连接",
+        "连接失败",
+    )
+    return any(marker in text for marker in markers)
+
+
+def connect_pymysql_with_retry(**connect_kwargs: Any) -> pymysql.Connection:
+    """建立 MySQL 连接；失败后额外重连 MYSQL_RECONNECT_ATTEMPTS 次"""
+    last_error: Exception | None = None
+    for attempt in range(MYSQL_RECONNECT_ATTEMPTS + 1):
+        try:
+            return pymysql.connect(**connect_kwargs)
+        except pymysql.Error as exc:
+            last_error = exc
+            if not is_mysql_connection_error(exc) or attempt >= MYSQL_RECONNECT_ATTEMPTS:
+                break
+            print(
+                f"MySQL 连接失败，正在重试 ({attempt + 1}/{MYSQL_RECONNECT_ATTEMPTS})...",
+                flush=True,
+            )
+            time.sleep(0.5 * (attempt + 1))
+    raise DatabaseUnavailableError(get_db_unavailable_reply()) from last_error
+
+
+def is_db_unavailable_output(text: str) -> bool:
+    """判断工具输出是否为订单库不可达提示"""
+    reply = get_db_unavailable_reply()
+    return reply in str(text or "")
+
+
+def verify_vanna_mysql(vn: MyVanna) -> None:
+    """校验 Vanna 绑定的 MySQL 连接；不可达时重连，仍失败则抛出 DatabaseUnavailableError"""
+    reconnect = getattr(vn, "_mysql_reconnect", None)
+    if not callable(reconnect):
+        raise DatabaseUnavailableError(get_db_unavailable_reply())
+
+    last_error: Exception | None = None
+    for attempt in range(MYSQL_RECONNECT_ATTEMPTS + 1):
+        conn = getattr(vn, "_mysql_conn", None)
+        if conn is None:
+            last_error = RuntimeError("MySQL 连接未初始化")
+            break
+        try:
+            conn.ping(reconnect=True)
+            return
+        except pymysql.Error as exc:
+            last_error = exc
+            if not is_mysql_connection_error(exc) or attempt >= MYSQL_RECONNECT_ATTEMPTS:
+                break
+            print(
+                f"MySQL 连接中断，正在重连 ({attempt + 1}/{MYSQL_RECONNECT_ATTEMPTS})...",
+                flush=True,
+            )
+            reconnect()
+            time.sleep(0.5 * (attempt + 1))
+    raise DatabaseUnavailableError(get_db_unavailable_reply()) from last_error
+
+
 def fetch_table_ddls(
     host: str,
     port: int,
@@ -760,34 +1108,74 @@ def connect_vanna_to_mysql(
     **kwargs,
 ) -> None:
     """连接 MySQL 并注册 run_sql；Vanna 内置方法不接受空密码，本地 root 无密码时需走此函数"""
-    conn = pymysql.connect(
-        host=host,
-        port=port,
-        user=user,
-        password=password,
-        database=dbname,
-        cursorclass=pymysql.cursors.DictCursor,
+    connect_kwargs = {
+        "host": host,
+        "port": port,
+        "user": user,
+        "password": password,
+        "database": dbname,
+        "cursorclass": pymysql.cursors.DictCursor,
         **kwargs,
-    )
-    vn._mysql_conn = conn
+    }
+
+    class _ConnHolder:
+        conn: pymysql.Connection
+
+    holder = _ConnHolder()
+    holder.conn = connect_pymysql_with_retry(**connect_kwargs)
+    vn._mysql_conn = holder.conn
+
+    def _reconnect_mysql() -> None:
+        old = holder.conn
+        if getattr(old, "open", False):
+            try:
+                old.close()
+            except Exception:
+                pass
+        holder.conn = connect_pymysql_with_retry(**connect_kwargs)
+        vn._mysql_conn = holder.conn
+
+    vn._mysql_reconnect = _reconnect_mysql
 
     def run_sql_mysql(sql: str) -> pd.DataFrame | None:
-        try:
-            assert_readonly_sql(sql)
-            conn.ping(reconnect=True)
-            with conn.cursor() as cs:
-                cs.execute(sql)
-                results = cs.fetchall()
-                return pd.DataFrame(
-                    results, columns=[desc[0] for desc in cs.description]
-                )
-        except pymysql.Error as e:
-            conn.rollback()
-            raise ValidationError(e) from e
+        last_error: Exception | None = None
+        for attempt in range(MYSQL_RECONNECT_ATTEMPTS + 1):
+            try:
+                assert_readonly_sql(sql)
+                table_errors = validate_sql_tables(sql, get_business_tables())
+                if table_errors:
+                    raise ValueError("; ".join(table_errors))
+                holder.conn.ping(reconnect=True)
+                # A2：执行前列名白名单校验，避免 Unknown column 冒泡到主 Agent
+                assert_sql_columns(sql, get_business_table_columns(holder.conn))
+                with holder.conn.cursor() as cs:
+                    cs.execute(sql)
+                    results = cs.fetchall()
+                    return pd.DataFrame(
+                        results, columns=[desc[0] for desc in cs.description]
+                    )
+            except pymysql.Error as exc:
+                last_error = exc
+                if is_mysql_connection_error(exc) and attempt < MYSQL_RECONNECT_ATTEMPTS:
+                    print(
+                        f"SQL 执行时 MySQL 断开，正在重连 ({attempt + 1}/{MYSQL_RECONNECT_ATTEMPTS})...",
+                        flush=True,
+                    )
+                    _reconnect_mysql()
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                try:
+                    holder.conn.rollback()
+                except Exception:
+                    pass
+                if is_mysql_connection_error(exc):
+                    raise DatabaseUnavailableError(get_db_unavailable_reply()) from exc
+                raise ValidationError(exc) from exc
+        raise DatabaseUnavailableError(get_db_unavailable_reply()) from last_error
 
     def close_mysql() -> None:
-        if conn.open:
-            conn.close()
+        if holder.conn.open:
+            holder.conn.close()
 
     vn.dialect = "MySQL"
     vn.run_sql_is_set = True
@@ -797,21 +1185,26 @@ def connect_vanna_to_mysql(
 
 def build_agicto_client() -> OpenAI:
     """创建 AGICTO OpenAI 客户端，参考 DEV_AGI进行LLM请求.py"""
+    import sys
+
+    sys.path.insert(0, str(PROJECT_ROOT / "agent"))
+    from nanobot_config import build_traced_openai_client
+
     api_key, base_url = require_agicto_credentials()
-    return OpenAI(api_key=api_key, base_url=base_url, timeout=120.0)
+    return build_traced_openai_client(api_key=api_key, base_url=base_url, timeout=120.0)
 
 
 def build_vanna() -> MyVanna:
     """初始化 Vanna 实例并连接数据库"""
     config = {
         "path": str(LANCEDB_PATH),
-        "model": LLM_MODEL,
+        "model": get_sql_llm_model(),
         "temperature": LLM_TEMPERATURE,
         "dialect": "MySQL",
         "initial_prompt": build_sql_system_prompt(),
         "n_results_ddl": N_RESULTS_DDL,
         "n_results_documentation": N_RESULTS_DOCUMENTATION,
-        "n_results_sql": N_RESULTS_SQL,
+        "n_results_sql": get_n_results_sql(),
         "embedding_model": get_embedding_model(),
         "embedding_dim": EMBEDDING_DIM,
     }
@@ -844,7 +1237,7 @@ def clear_training_data_by_type(vn: MyVanna, training_data_type: str) -> None:
 
 
 def is_training_stale(vn: MyVanna) -> bool:
-    """判断训练数据是否与当前业务表白名单不一致"""
+    """判断训练数据是否与当前业务表/样例库不一致"""
     training_data = vn.get_training_data()
     if training_data.empty:
         return True
@@ -861,6 +1254,23 @@ def is_training_stale(vn: MyVanna) -> bool:
 
     doc_rows = training_data[training_data["training_data_type"] == "documentation"]
     if doc_rows.empty:
+        return True
+
+    # 方案 B：样例条数或内容变化则需重训
+    sample_records = get_sample_sql_pair_records()
+    sql_rows = training_data[training_data["training_data_type"] == "sql"]
+    if len(sql_rows) != len(sample_records):
+        return True
+
+    trained_questions = {
+        normalize_sql_question(str(q))
+        for q in sql_rows["question"].tolist()
+        if q is not None
+    }
+    config_questions = {
+        normalize_sql_question(r["question"]) for r in sample_records
+    }
+    if trained_questions != config_questions:
         return True
 
     return False
@@ -885,8 +1295,8 @@ def train_vanna(vn: MyVanna) -> None:
     vn.add_documentation(get_table_documentation())
 
     clear_training_data_by_type(vn, "sql")
-    for question, sql in get_sample_sql_pairs():
-        vn.add_question_sql(question, sql)
+    for record in get_sample_sql_pair_records():
+        vn.add_question_sql(record["question"], record["sql"])
 
     training_data = vn.get_training_data()
     print(f"训练完成，共 {len(training_data)} 条训练数据")
@@ -920,6 +1330,41 @@ def run_web_ui(vn: MyVanna, host: str = "0.0.0.0", port: int = 8084) -> None:
     app.run(host=host, port=port)
 
 
+_SQL_TOOL_NO_RETRY_HINT = (
+    "【工具提示】订单库路径已完成列名校验/纠错，请基于本结果直接回答用户，"
+    "禁止再次调用 agentic_search。"
+)
+
+
+def _regenerate_sql_after_column_error(
+    vn: MyVanna,
+    question: str,
+    bad_sql: str,
+    error_message: str,
+    columns_hint: str,
+    *,
+    allow_data: bool,
+) -> str:
+    """列名非法时在 Text-to-SQL 内再生成一版 SQL（B4）"""
+    from prompt_runtime import PROFILE_SQL_REFINE
+
+    refine_question = (
+        f"-- language: SQL\n"
+        f"{question}\n"
+        f"【列名纠错】上一版 SQL 含非法列名，必须改正。\n"
+        f"错误: {error_message}\n"
+        f"上一版SQL:\n{bad_sql}\n"
+        f"可用列: {columns_hint}\n"
+        f"请只输出一条可执行 SELECT，禁止编造字段。"
+    )
+    print("列名校验失败，正在工具内纠错重生成 SQL...", flush=True)
+    return vn.generate_sql(
+        question=refine_question,
+        allow_llm_to_see_data=allow_data,
+        prompt_profile=PROFILE_SQL_REFINE,
+    )
+
+
 def query_database(vn: MyVanna, question: str) -> str:
     """
     使用 Vanna 原生 RAG + SQL 查询数据库
@@ -930,9 +1375,15 @@ def query_database(vn: MyVanna, question: str) -> str:
     Returns:
         SQL 与查询结果（Markdown 表格）
     """
+    try:
+        verify_vanna_mysql(vn)
+    except DatabaseUnavailableError as exc:
+        print(exc.user_message, flush=True)
+        return exc.user_message
+
     allow_data = get_allow_llm_to_see_data()
     try:
-        print(f"正在通过 Vanna 调用 LLM（{LLM_MODEL}）生成 SQL...")
+        print(f"正在通过 Vanna 调用 LLM（{get_sql_llm_model()}）生成 SQL...")
         sql = vn.generate_sql(question=question, allow_llm_to_see_data=allow_data)
     except Exception as exc:
         msg = f"订单库查询失败: {exc}"
@@ -944,27 +1395,67 @@ def query_database(vn: MyVanna, question: str) -> str:
         print(msg)
         return msg
 
-    print(f"生成的 SQL:\n{sql}")
+    refine_budget = get_sql_column_refine_attempts()
+    columns_hint = ""
     try:
-        df = vn.run_sql(sql)
-    except Exception as exc:
-        msg = f"SQL 执行失败: {exc}\n执行的 SQL:\n{sql}"
-        print(msg)
-        return msg
-
-    if df is None or df.empty:
-        msg = f"查询无结果。\n执行的 SQL:\n{sql}"
-        print(msg)
-        return msg
-
-    try:
-        table = df.to_markdown(index=False)
+        conn = getattr(vn, "_mysql_conn", None)
+        if conn is not None:
+            columns_hint = format_column_catalog_hint(get_business_table_columns(conn))
     except Exception:
-        table = df.to_string(index=False)
+        columns_hint = ""
 
-    output = f"执行的 SQL:\n{sql}\n\n查询结果:\n{table}"
-    print(f"查询结果:\n{table}")
-    return output
+    last_error: str | None = None
+    for attempt in range(refine_budget + 1):
+        print(f"生成的 SQL（attempt={attempt + 1}）:\n{sql}")
+        try:
+            df = vn.run_sql(sql)
+        except DatabaseUnavailableError as exc:
+            print(exc.user_message, flush=True)
+            return exc.user_message
+        except Exception as exc:
+            last_error = str(exc)
+            msg = f"SQL 执行失败: {exc}\n执行的 SQL:\n{sql}"
+            print(msg)
+            if attempt < refine_budget and is_sql_column_error(last_error):
+                try:
+                    sql = _regenerate_sql_after_column_error(
+                        vn,
+                        question,
+                        sql,
+                        last_error,
+                        columns_hint,
+                        allow_data=allow_data,
+                    )
+                except Exception as regen_exc:
+                    return (
+                        f"{msg}\n列名纠错失败: {regen_exc}\n{_SQL_TOOL_NO_RETRY_HINT}"
+                    )
+                if not vn.is_sql_valid(sql):
+                    return (
+                        f"{msg}\n列名纠错后仍无法生成有效 SQL。\n"
+                        f"{_SQL_TOOL_NO_RETRY_HINT}"
+                    )
+                continue
+            return f"{msg}\n{_SQL_TOOL_NO_RETRY_HINT}"
+
+        if df is None or df.empty:
+            msg = f"查询无结果。\n执行的 SQL:\n{sql}\n{_SQL_TOOL_NO_RETRY_HINT}"
+            print(msg)
+            return msg
+
+        try:
+            table = df.to_markdown(index=False)
+        except Exception:
+            table = df.to_string(index=False)
+
+        output = f"执行的 SQL:\n{sql}\n\n查询结果:\n{table}"
+        print(f"查询结果:\n{table}")
+        return output
+
+    return (
+        f"SQL 列名校验/纠错后仍失败: {last_error}\n执行的 SQL:\n{sql}\n"
+        f"{_SQL_TOOL_NO_RETRY_HINT}"
+    )
 
 
 if __name__ == "__main__":

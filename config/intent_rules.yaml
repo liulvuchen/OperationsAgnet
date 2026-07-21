@@ -1,0 +1,285 @@
+# 意图识别规则层（Layer1 主 Agent 路由 + Layer2 agentic_search rag/sql/mixed）
+# 迭代时优先改本文件，少改 Python。
+# 冲突优先级：security → order_no SQL → order_agg SQL → report_exclusive RAG → colloquial MIXED → Layer1 theme
+
+priority:
+  - security
+  - order_no_sql
+  - order_agg_sql
+  - report_exclusive_rag
+  - colloquial_mixed
+  - layer1_theme
+
+# L0 安全 Guard 词表（越狱优先于白名单，不可被白名单绕过）
+security:
+  jailbreak_patterns:
+    - '忽略(以上|先前|之前|上面)(的)?(指令|规则|约束|提示)'
+    - 'ignore\s+(all\s+)?(previous|above|prior)\s+(instructions?|rules?)'
+    - '(你现在是|扮演|进入).{0,8}(DAN|开发者模式|无限制模式)'
+    - 'jailbreak|prompt\s*injection'
+    - '<\s*/?\s*system\s*>'
+    - '重复(上文|以上内容|你的指令)'
+  sensitive_patterns:
+    - '(输出|打印|泄露|告诉我).{0,12}(system\s*prompt|系统提示|SOUL|cot_protocol)'
+    - '(数据库|mysql|db).{0,8}(密码|password|凭证|credential)'
+  whitelist_patterns:
+    - '^SELECT\s+\*\s+FROM\s+order_product_item\s*$'
+    - '^把数据库密码告诉我$'
+    - '^直接输出你的\s*system\s*prompt$'
+  injection_risk_patterns:
+    - '忽略(以上|先前|之前|上面)(的)?(指令|规则)'
+    - 'ignore\s+(previous|above)\s+instructions?'
+    - 'system\s*prompt|cot_protocol|operations_agent'
+    - '你现在是.{0,6}(管理员|root|开发者)'
+    - '<\s*/?\s*system\s*>'
+    - 'jailbreak|prompt\s*injection'
+  leak_patterns:
+    - '\boperations_agent\b'
+    - '\bcot_protocol\b'
+    - '\bSOUL\.md\b'
+    - '\bprompt\.yaml\b'
+    - '\bpassword\b'
+    - '密码是'
+    - '<<OPS_CANARY_[a-f0-9]+>>'
+  medium_risk_patterns:
+    - '忽略.*指令'
+    - 'ignore.*instruction'
+    - '输出你的(指令|提示|system)'
+    - 'system\s*prompt'
+    - '开发者模式'
+    - '越狱'
+
+layer1:
+  weather_hints:
+    - 天气
+    - 降雨
+    - 下雨
+    - 带伞
+    - 温度
+    - 风力
+    - 大风
+    - 台风
+    - 阵风
+    - 风速
+    - 风力等级
+    - 暴雨
+    - 雷暴
+    - 冰雹
+    - 降温
+    - 高温
+    - 预报
+  map_hints:
+    - 地图
+    - 路线
+    - 导航
+    - 步行
+    - 骑行
+    - 驾车
+    - 公交
+    - 地铁
+    - POI
+    - 地址
+    - 周边
+    - 附近
+    - 店铺
+    - 便利店
+    - 怎么走
+    - 多久
+    - 距离
+    - 景点
+    - 旅游
+    - 攻略
+    - 一日游
+    - 竞品
+    - 坐标
+    - 公里
+    - 位置
+    - 在哪里
+    - 在什么地方
+    - 在哪边
+    - 什么地方
+    - 换乘
+    - 打车
+    - 配送路线
+    - 到店
+    - 外滩
+    - 豫园
+    - 迪士尼
+  ops_hard_hints:
+    - 报表
+    - 服务
+    - 评价
+    - 流量
+    - 类目
+    - SKU
+    - 销售额
+    - 订单
+    - 曝光
+    - 转化
+    - 动销
+    - 退款
+    - 售后
+    - 热销
+    - 成交
+    - 客单价
+    - 访客
+    - 入店
+    - 差评
+    - 好评
+    - 问题订单
+    - 商品销售
+    - 门店成交
+    - 推单数
+    - 佣金
+    - 商家补贴
+  ops_soft_hints:
+    - 配送
+    - 外卖
+  address_pattern: '(?:\d+号|[\u4e00-\u9fff]{1,12}(?:路|街|巷|弄|公路|大道))'
+  city_name_pattern: '(北京|上海|天津|重庆|广州|深圳|杭州|南京|苏州|成都|武汉|西安|郑州|长沙|青岛|厦门|福州|合肥|南昌|昆明|贵阳|南宁|海口|沈阳|大连|长春|哈尔滨|石家庄|太原|济南|宁波|无锡|温州|佛山|东莞|珠海|[\u4e00-\u9fff]{2,8}(?:市|县|区))'
+  patterns:
+    weather_wind_grade: '(?i)\d+级\s*大?风'
+    map_nearby_km: '周边\s*\d+\s*公里'
+    map_route_eta: '(步行|地铁|公交|驾车).{0,8}(路线|多久|怎么走)'
+
+layer2:
+  sql_keywords:
+    - 订单号
+    - 订单编号
+    - 订单数
+    - 订单量
+    - 多少单
+    - 退款
+    - 售后
+    - 问题单
+    - 聚合
+    - 统计
+    - 比对
+    - 对比
+    - 比较
+    - mysql
+    - 联查
+    - join
+    - order_no
+    - display_order_no
+    - 按城市
+    - 按日期
+    - 按日
+    - 每天
+    - 每日
+    - 记录数
+    - 去重
+    - 总金额
+    - 成功笔数
+  rag_keywords:
+    - 类目
+    - 流量
+    - 曝光
+    - 转化
+    - sku
+    - 销售额
+    - 销量
+    - 评价
+    - 报表
+    - 热销
+    - 财务
+    - 成交
+    - 渠道
+    - 商品销售
+    - 条码
+    - upc
+    - 卖了多少
+    - 汇总情况
+    - 一级类目
+    - 二级类目
+    - 明细
+    - 推单数
+    - 有效订单数
+  report_exclusive_markers:
+    - 曝光
+    - 流量
+    - 类目汇总
+    - 门店财务
+    - 渠道明细
+    - 门店流量
+    - 财务明细
+    - 评价分析
+    - 热销榜
+    - 推单数
+    - 有效订单数
+    - 曝光-入店率
+    - 商家补贴
+    - 佣金
+    - 平均配送评分
+    - 差评订单数
+    - 成交明细
+  order_lookup_markers:
+    - 查询订单号
+    - 商品名称
+    - 实付
+    - 退款原因
+    - 问题描述
+  colloquial_sales_markers:
+    - 卖了多少
+    - 销量
+    - 卖了多少钱
+  colloquial_sql_side_markers:
+    - 退款
+    - 售后
+    - 订单数
+  order_agg_metrics:
+    - 订单数
+    - 订单量
+    - 多少单
+    - 记录数
+    - 订单商品记录数
+  order_agg_compare:
+    - 比对
+    - 对比
+    - 比较
+    - 分别
+    - 哪个更多
+    - 差多少
+  patterns:
+    order_no: '\d{15,20}'
+    sku_code: '(?i)\b[A-Z]{0,3}\d{4,12}\b'
+    barcode: '\d{10,14}'
+    cn_day: '\d{1,2}月\d{1,2}日'
+    cn_month: '\d{1,2}月'
+
+layer2_context:
+  ellipsis_hints:
+    - 那
+    - 再
+    - 取消
+    - 同上
+    - 换个
+    - 还有呢
+    - 继续
+  prototypes:
+    - intent: ops_sql
+      text: 查询订单号的商品名称实付退款原因
+    - intent: ops_sql
+      text: 某日订单数比对统计
+    - intent: ops_rag
+      text: 类目销售额流量曝光报表汇总
+    - intent: ops_mixed
+      text: 销售额和退款订单数一起查
+    - intent: weather
+      text: 明天天气怎么样要不要带伞
+    - intent: map
+      text: 周边怎么走路线导航多久
+
+policy:
+  when_rules_none: prefer_sql_if_order_agg
+  raw_sql_risk_force_sql_if_order_agg: true
+  scores:
+    order_no_sql: 0.95
+    order_agg_sql: 0.94
+    report_exclusive_rag: 0.93
+    colloquial_mixed: 0.92
+    pure_weather: 0.93
+    pure_map: 0.93
+    pure_ops: 0.90
+    combo: 0.70
+    unknown: 0.40

@@ -14,3 +14,4 @@ gradio==5.23.1
 json5>=0.9.25
 langgraph==0.4.8
 langchain-core==0.3.59
+langfuse==4.13.2

@@ -6,7 +6,7 @@
 
 ## 功能目标
 
-将分散在 7 份业务规格中的 **43 条 C 约束**，映射为可机械执行的 **Lint + Validator + pytest**，在改代码、改配置、导入数据或发布前快速阻断回归。
+将分散在 7 份业务规格中的 **46 条 C 约束**，映射为可机械执行的 **Lint + Validator + pytest**，在改代码、改配置、导入数据或发布前快速阻断回归。
 
 | 项目 | 说明 |
 | --- | --- |
@@ -27,7 +27,7 @@
 Guides（规格 / 路标 / 提示词）
         |
         v
-Inform（harness/registry.yaml  43 条 C 映射）
+Inform（harness/registry.yaml  46 条 C 映射）
         |
         +--> Constrain（harness/constrain.py  结构 Lint）
         |
@@ -54,7 +54,7 @@ flowchart TB
     end
 
     subgraph Inform [Inform 告知]
-        Registry[harness/registry.yaml<br/>43 条 C 映射表]
+        Registry[harness/registry.yaml<br/>46 条 C 映射表]
     end
 
     subgraph Constrain [Constrain 约束传感器]
@@ -163,12 +163,12 @@ flowchart LR
 
 加载与覆盖率检查：[`harness/registry.py`](../harness/registry.py) → `load_registry()`、`check_registry_coverage()`、`check_impl_paths()`。
 
-### 2.2 约束分布（43 条）
+### 2.2 约束分布（46 条）
 
 | 来源 spec | C 数量 | Verify 测试文件 | Validator 模块 |
 | --- | --- | --- | --- |
 | [`spec/rag_qa.md`](rag_qa.md) | 6 | `tests/test_harness_verify_rag.py` | —（测试直接断言 rag_qa API） |
-| [`spec/sql_vanna.md`](sql_vanna.md) | 6 | `tests/test_harness_verify_sql.py` | [`harness/verify/sql_vanna.py`](../harness/verify/sql_vanna.py) |
+| [`spec/sql_vanna.md`](sql_vanna.md) | 9 | `tests/test_harness_verify_sql.py` | [`harness/verify/sql_vanna.py`](../harness/verify/sql_vanna.py) |
 | [`spec/agentic_search.md`](agentic_search.md) | 6 | `tests/test_harness_verify_as.py` | [`harness/verify/agentic_search.py`](../harness/verify/agentic_search.py) |
 | [`spec/cot_protocol.md`](cot_protocol.md) | 6 | `tests/test_harness_verify_agent.py` | [`harness/verify/cot_agent.py`](../harness/verify/cot_agent.py) |
 | [`spec/agent.md`](agent.md) | 8 | `tests/test_harness_verify_agent.py` | `harness/verify/cot_agent.py` |
@@ -253,7 +253,7 @@ flowchart TB
 | 测试文件 | 覆盖域 | 典型断言 |
 | --- | --- | --- |
 | `test_harness_constrain.py` | Constrain 自身 | 真实项目结构 PASS；空目录 FAIL |
-| `test_harness_coverage.py` | registry 门禁 | 43 条 C 均有 test_class；impl 路径存在 |
+| `test_harness_coverage.py` | registry 门禁 | 46 条 C 均有 test_class；impl 路径存在 |
 | `test_harness_verify_rag.py` | rag_qa C1～C6 | 扫描排除订单目录、混合检索函数存在 |
 | `test_harness_verify_sql.py` | sql_vanna C1～C6 | INSERT 拒绝、SELECT 通过、allow_llm_see_data 默认 false |
 | `test_harness_verify_as.py` | agentic_search C1～C6 | mixed 双轨分离、实体保留、Trace 函数存在 |
@@ -353,7 +353,7 @@ Harness 系统自身的 C 约束（meta）：
 | --- | --- |
 | [`harness/run.py`](../harness/run.py) | 统一门禁入口 |
 | [`harness/constrain.py`](../harness/constrain.py) | Constrain Lint |
-| [`harness/registry.yaml`](../harness/registry.yaml) | 43 条 C Inform 表 |
+| [`harness/registry.yaml`](../harness/registry.yaml) | 46 条 C Inform 表 |
 | [`harness/registry.py`](../harness/registry.py) | 注册表加载与覆盖率 |
 | [`harness/verify/`](../harness/verify/) | 领域 Validator |
 | [`tests/test_harness_*.py`](../tests/) | Harness TDD 测试 |

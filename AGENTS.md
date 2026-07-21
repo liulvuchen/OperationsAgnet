@@ -1,6 +1,6 @@
 # AGENTS.md
 
-美团外卖运营 AI 助手路标。行为规格见 `spec/`，配置见 `config.toml`，提示词见 `prompt.yaml`。
+美团外卖运营 AI 助手路标。行为规格见 `spec/`，配置见 `config/config.toml`，提示词见 `config/prompt.yaml`，意图规则见 `config/intent_rules.yaml`。
 
 ## 定位
 
@@ -18,8 +18,9 @@
 
 | 能力 | 实现 | 规格 |
 |------|------|------|
+| 意图识别漏斗（L0 Guard + L1～L3） | `agent/intent_rules.py`、`agent/prompt_guard.py`、`agent/tools.py`；规则 `config/intent_rules.yaml` | `spec/意图识别框架.md` |
 | Agentic Search | `agent/agentic_search.py` | `spec/agentic_search.md` |
-| COT 协议 | `prompt.yaml`（`operations_agent.cot_protocol`、`agentic_search.rewrite_structured_*`） | `spec/cot_protocol.md` |
+| COT 协议 | `config/prompt.yaml`（`operations_agent.cot_protocol`、`agentic_search.rewrite_structured_*`） | `spec/cot_protocol.md` |
 | RAG | `data/rag/rag_qa.py` | `spec/rag_qa.md` |
 | Text-to-SQL | `data/sql/sql_vanna.py` | `spec/sql_vanna.md` |
 
@@ -34,12 +35,12 @@
 | RAG 索引 | `data/rag/faiss_index/`、`data/rag/lancedb_data/` |
 | SQL 向量库 | `data/sql/lancedb_data/`（与 RAG 独立） |
 
-MySQL 表：`order_product_item`、`order_after_sales`、`order_problem`、`data_import_log`（`config.toml` → `business_tables`）。
+MySQL 表：`order_product_item`、`order_after_sales`、`order_problem`、`data_import_log`（`config/config.toml` → `business_tables`）。
 
 ## 配置与钉钉
 
-- `config.toml`：`[rag_qa]`、`[vanna_sql]`、`[agentic_search]`、`[nanobot_agent]`、`[nanobot_agent.dingtalk]`
-- `prompt.yaml` / `language.yaml`；开发备忘 `prompt.md`
+- `config/config.toml`：`[rag_qa]`、`[vanna_sql]`、`[agentic_search]`、`[nanobot_agent]`、`[nanobot_agent.dingtalk]`
+- `config/prompt.yaml` / `language.yaml`；意图规则 `config/intent_rules.yaml`；开发备忘 `prompt.md`
 - 钉钉：`group_user_isolation` 群聊按人隔离；`DINGTALK_CLIENT_SECRET` 优先；**单实例** gateway（`gateway_port` 默认 18790）
 
 ## 测试与启动
@@ -53,4 +54,4 @@ MySQL 表：`order_product_item`、`order_after_sales`、`order_problem`、`data
 
 ## 外部依赖
 
-LLM：AGICTO（`DEV_AGI_API_KEY`、`DEV_AGI_URL`）。MySQL：`MYSQL_*` → `operationsdb`。本地模型：`bge-m3`、`bge-reranker-base`（`config.toml`）。
+LLM：AGICTO（`DEV_AGI_API_KEY`、`DEV_AGI_URL`）。MySQL：`MYSQL_*` → `operationsdb`。本地模型：`bge-m3`、`bge-reranker-base`（`config/config.toml`）。

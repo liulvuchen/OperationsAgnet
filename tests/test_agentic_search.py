@@ -155,3 +155,84 @@ class TestAgenticSearchIntegrationMock:
         assert "知识库" in output
         assert "订单库" in output
         sql.query_database.assert_called_once()
+
+
+class TestAgenticFlashModelRouting:
+    def test_flash_profiles_use_agentic_llm_model(self):
+        assert as_mod.get_agentic_llm_model() == "qwen-flash"
+        assert as_mod.resolve_llm_model_for_profile("agentic_classify") == "qwen-flash"
+        assert as_mod.resolve_llm_model_for_profile("agentic_rewrite") == "qwen-flash"
+        assert as_mod.resolve_llm_model_for_profile("guard_classify") == "qwen-flash"
+
+    def test_non_flash_profile_keeps_plus(self):
+        assert as_mod.resolve_llm_model_for_profile("rag_answer") == "qwen3.7-plus"
+
+
+class TestNormalizeSqlQueryGuard:
+    def test_reject_raw_sql_query(self):
+        q = "查询订单号 1902125673135767127 的商品名称、实付销售额、退款原因和问题描述"
+        rw = as_mod.StructuredRewrite(
+            intent_hint="sql",
+            rag_query="",
+            sql_query=(
+                "SELECT order_id, sku_name FROM orders "
+                "WHERE order_id = '1902125673135767127'"
+            ),
+            keywords=[],
+            time_range=None,
+            entities=as_mod.Entities(order_no="1902125673135767127"),
+        )
+        out, notes = as_mod.normalize_structured_rewrite(q, rw, as_mod.Intent.SQL)
+        assert isinstance(out, as_mod.StructuredRewrite)
+        assert out.sql_query == q
+        assert "sql_query_sanitized:reject_raw_sql" in notes
+
+    def test_order_no_primary_forces_raw_question(self):
+        q = "查询订单号 1902125673135767127 的退款原因"
+        rw = as_mod.StructuredRewrite(
+            intent_hint="rag",
+            rag_query="退款",
+            sql_query="退款原因",
+            keywords=[],
+            time_range=None,
+            entities=as_mod.Entities(order_no="1902125673135767127"),
+        )
+        out, notes = as_mod.normalize_structured_rewrite(q, rw, as_mod.Intent.SQL)
+        assert isinstance(out, as_mod.StructuredRewrite)
+        assert out.sql_query == q
+        assert "sql_query_autofill:order_no_primary_force" in notes
+
+
+class TestFlashRewriteRiskAudit:
+    def test_order_no_missing(self):
+        q = "查询订单号 1902125673135767127 的退款"
+        rw = as_mod.parse_structured_rewrite(
+            '{"intent_hint":"sql","rag_query":"","sql_query":"退款原因",'
+            '"keywords":[],"time_range":null,'
+            '"entities":{"order_no":"","sku":"","barcode":""}}',
+            q,
+        )
+        notes = as_mod.audit_structured_rewrite_risks(q, rw)
+        assert any(n.startswith("order_no_missing:") for n in notes)
+
+    def test_rag_sql_identical(self):
+        q = "4月销售额和退款"
+        rw = as_mod.parse_structured_rewrite(
+            '{"intent_hint":"mixed","rag_query":"同一句","sql_query":"同一句",'
+            '"keywords":[],"time_range":null,'
+            '"entities":{"order_no":"","sku":"","barcode":""}}',
+            q,
+        )
+        notes = as_mod.audit_structured_rewrite_risks(q, rw)
+        assert "rag_sql_query_identical" in notes
+
+    def test_order_but_hint_rag(self):
+        q = "订单号 1902125673135767127 退款原因"
+        rw = as_mod.parse_structured_rewrite(
+            '{"intent_hint":"rag","rag_query":"退款","sql_query":"",'
+            '"keywords":[],"time_range":null,'
+            '"entities":{"order_no":"1902125673135767127","sku":"","barcode":""}}',
+            q,
+        )
+        notes = as_mod.audit_structured_rewrite_risks(q, rw)
+        assert "mixed_risk:order_but_hint_rag" in notes

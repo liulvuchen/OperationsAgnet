@@ -20,78 +20,16 @@ from langgraph.graph import END, StateGraph
 from openai import OpenAI
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+AGENT_DIR = Path(__file__).resolve().parent
 DATA_DIR = PROJECT_ROOT / "data"
-CONFIG_TOML_PATH = PROJECT_ROOT / "config.toml"
-PROMPT_YAML_PATH = PROJECT_ROOT / "prompt.yaml"
+from project_paths import CONFIG_TOML_PATH, PROMPT_YAML_PATH  # noqa: E402
 
 if str(DATA_DIR) not in sys.path:
     sys.path.insert(0, str(DATA_DIR))
 from data_sync import check_freshness_warnings  # noqa: E402
 
-# 意图分类关键词
-SQL_KEYWORDS = (
-    "订单号",
-    "订单编号",
-    "退款",
-    "售后",
-    "问题单",
-    "聚合",
-    "统计",
-    "mysql",
-    "联查",
-    "join",
-    "order_no",
-    "display_order_no",
-    "按城市",
-    "按日期",
-    "记录数",
-)
-RAG_KEYWORDS = (
-    "类目",
-    "流量",
-    "曝光",
-    "转化",
-    "sku",
-    "销售额",
-    "销量",
-    "评价",
-    "报表",
-    "热销",
-    "财务",
-    "成交",
-    "渠道",
-    "商品销售",
-    "条码",
-    "upc",
-    "卖了多少",
-    "汇总情况",
-    "一级类目",
-)
-# 报表独占信号：出现这些词时，订单号问题仍可能走 RAG/mixed
-REPORT_EXCLUSIVE_RAG_MARKERS = (
-    "曝光",
-    "流量",
-    "类目汇总",
-    "门店财务",
-    "渠道明细",
-    "门店流量",
-    "财务明细",
-    "评价分析",
-    "热销榜",
-)
-# 订单库联查字段：订单号 + 这些词 → 优先 SQL
-ORDER_LOOKUP_FIELD_MARKERS = (
-    "查询订单号",
-    "商品名称",
-    "实付",
-    "退款原因",
-    "问题描述",
-)
-COLOQUIAL_SALES_MARKERS = ("卖了多少", "销量", "卖了多少钱")
-COLOQUIAL_SQL_SIDE_MARKERS = ("退款", "售后", "订单数")
-ORDER_NO_RE = re.compile(r"\d{15,20}")
-SKU_CODE_RE = re.compile(r"\b[A-Z]{0,3}\d{4,12}\b", re.I)
-BARCODE_RE = re.compile(r"\d{10,14}")
+# 意图分类关键词 / 正则：统一来自 config/intent_rules.yaml
+import intent_rules as _ir  # noqa: E402
 
 SQL_FAIL_MARKERS = (
     "无法生成有效 SQL",
@@ -247,6 +185,80 @@ class SearchGraphState(TypedDict, total=False):
     citations: str
     tool_output: str
     t0: float
+    db_unavailable_abort: bool
+
+
+def _resolve_intent(value: str | Intent | None, fallback: str = "") -> Intent:
+    if isinstance(value, Intent):
+        return value
+    raw = str(value or fallback or "").strip().lower()
+    try:
+        return Intent(raw)
+    except ValueError:
+        return Intent.RAG
+
+
+def _is_db_connection_failure(exc: BaseException, sql_vanna: Any) -> bool:
+    if hasattr(sql_vanna, "DatabaseUnavailableError") and isinstance(
+        exc, sql_vanna.DatabaseUnavailableError
+    ):
+        return True
+    if hasattr(sql_vanna, "is_mysql_connection_error") and sql_vanna.is_mysql_connection_error(
+        exc
+    ):
+        return True
+    return False
+
+
+def _is_db_unavailable_sql_result(sr: SubTaskResult, sql_vanna: Any) -> bool:
+    if sr.task.task_type != TaskType.SQL:
+        return False
+    for field in (sr.sql_output, sr.context, sr.error):
+        if field and sql_vanna.is_db_unavailable_output(field):
+            return True
+    return False
+
+
+def _build_db_unavailable_sql_result(
+    task: SubTask,
+    sql_vanna: Any,
+    intent: Intent,
+    *,
+    elapsed_ms: float = 0,
+) -> SubTaskResult:
+    """订单库不可达：混合题返回空；纯 SQL 题返回管理员提示"""
+    result = SubTaskResult(task=task)
+    result.sql_attempts.append(
+        SqlAttemptTrace(
+            attempt=1,
+            query=task.query,
+            success=False,
+            rewrite_reason="订单库连接失败",
+            elapsed_ms=elapsed_ms,
+        )
+    )
+    if intent == Intent.MIXED:
+        result.error = "订单库不可用(混合问题已跳过)"
+        return result
+
+    reply = sql_vanna.get_db_unavailable_reply()
+    result.sql_output = reply
+    result.context = reply
+    result.error = reply
+    return result
+
+
+def _try_verify_sql_backend(sql_vanna: Any, vn: Any | None) -> tuple[Any | None, BaseException | None]:
+    """校验订单库连接；失败时返回 (vn, exc)"""
+    try:
+        if vn is None:
+            from tools import get_vanna_instance
+
+            vn = get_vanna_instance()
+        sql_vanna.verify_vanna_mysql(vn)
+    except Exception as exc:
+        return vn, exc
+    return vn, None
 
 
 def load_config() -> dict[str, Any]:
@@ -278,8 +290,44 @@ def _get_llm_credentials() -> tuple[str, str]:
 
 
 def _get_llm_model() -> str:
+    """主链路默认模型（RAG 成文等仍读 rag_qa.llm_model）"""
     cfg = load_config().get("rag_qa", {})
     return str(cfg.get("llm_model", "qwen3.7-plus"))
+
+
+# 走 agentic_llm_model（默认 qwen-flash）的 profile
+AGENTIC_FLASH_PROFILES = frozenset(
+    {
+        "agentic_classify",
+        "agentic_rewrite",
+        "guard_classify",
+        "weather_polish",
+        "intent_rules_mine",
+    }
+)
+
+
+def get_agentic_llm_model() -> str:
+    """classify / rewrite / guard 模型，读取 config.toml → rag_qa.agentic_llm_model"""
+    cfg = load_config().get("rag_qa", {}) or {}
+    model = str(cfg.get("agentic_llm_model", "qwen-flash")).strip()
+    return model or "qwen-flash"
+
+
+def get_intent_context_model() -> str:
+    """上下文层轻量分类模型。"""
+    cfg = load_config().get("rag_qa", {}) or {}
+    model = str(cfg.get("intent_context_model", "qwen-turbo")).strip()
+    return model or "qwen-turbo"
+
+
+def resolve_llm_model_for_profile(profile: str) -> str:
+    """按 prompt_runtime profile 选择模型：轻量路径用 flash，上下文用 turbo，其余用 llm_model"""
+    if profile == "intent_context_classify":
+        return get_intent_context_model()
+    if profile in AGENTIC_FLASH_PROFILES:
+        return get_agentic_llm_model()
+    return _get_llm_model()
 
 
 def _format_prompt_template(template: str) -> str:
@@ -305,16 +353,34 @@ def _resolve_agentic_system_prompt(key: str, *, compact: bool = False) -> str:
     if compact:
         compact_key = f"{key}_compact"
         if prompts.get(compact_key):
-            return _format_prompt_template(str(prompts[compact_key]))
-    return _format_prompt_template(str(prompts.get(key, "")))
+            base = _format_prompt_template(str(prompts[compact_key]))
+        else:
+            base = _format_prompt_template(str(prompts.get(key, "")))
+    else:
+        base = _format_prompt_template(str(prompts.get(key, "")))
+    inj = str(prompts.get("prompt_injection_rules_compact", "") or "").strip()
+    if not inj:
+        import yaml
+
+        with PROMPT_YAML_PATH.open(encoding="utf-8") as f:
+            root = yaml.safe_load(f) or {}
+        inj = str(
+            (root.get("operations_agent") or {}).get("prompt_injection_rules_compact", "")
+            or ""
+        ).strip()
+    if inj:
+        base = f"{base}\n\n{_format_prompt_template(inj)}"
+    return base
 
 
 def call_llm(system: str, user: str, *, profile: str = "agentic_classify") -> str:
-    """调用 AGICTO LLM（经 prompt_runtime 压缩网关）"""
+    """调用 AGICTO LLM（经 prompt_runtime 压缩网关；按 profile 选模型）"""
+    from nanobot_config import build_traced_openai_client
     from prompt_runtime import compress_messages
 
     api_key, base_url = _get_llm_credentials()
-    client = OpenAI(api_key=api_key, base_url=base_url, timeout=120.0)
+    client = build_traced_openai_client(api_key=api_key, base_url=base_url, timeout=120.0)
+    model = resolve_llm_model_for_profile(profile)
     messages = compress_messages(
         [
             {"role": "system", "content": system},
@@ -322,25 +388,27 @@ def call_llm(system: str, user: str, *, profile: str = "agentic_classify") -> st
         ],
         profile,
     )
+    print(f"[LLM] profile={profile} model={model}", flush=True)
     response = client.chat.completions.create(
-        model=_get_llm_model(),
+        model=model,
         messages=messages,
+        name=profile,
     )
     return (response.choices[0].message.content or "").strip()
 
 
 def _has_report_exclusive_rag(question: str) -> bool:
     """是否含报表库独占指标（非订单行字段）"""
-    return any(m in question for m in REPORT_EXCLUSIVE_RAG_MARKERS)
+    return _ir.has_report_exclusive(question)
 
 
 def is_order_no_primary_sql(question: str) -> bool:
     """订单号主诉求：联查订单商品/售后/问题单，非报表汇总"""
-    if not ORDER_NO_RE.search(question):
+    if not _ir.order_no_re().search(question):
         return False
     if _has_report_exclusive_rag(question):
         return False
-    if any(m in question for m in ORDER_LOOKUP_FIELD_MARKERS):
+    if any(m in question for m in _ir.order_lookup_markers()):
         return True
     if "查询" in question and "订单" in question:
         return True
@@ -349,8 +417,10 @@ def is_order_no_primary_sql(question: str) -> bool:
 
 def is_colloquial_mixed(question: str) -> bool:
     """口语并列双问：销量/卖了多少 + 退款/售后"""
-    has_sales = any(m in question for m in COLOQUIAL_SALES_MARKERS) or "销售额" in question
-    has_sql_side = any(m in question for m in COLOQUIAL_SQL_SIDE_MARKERS)
+    has_sales = (
+        any(m in question for m in _ir.colloquial_sales_markers()) or "销售额" in question
+    )
+    has_sql_side = any(m in question for m in _ir.colloquial_sql_side_markers())
     if has_sales and has_sql_side:
         parts = re.split(r"[，,]", question)
         if len(parts) >= 2:
@@ -363,17 +433,22 @@ def is_colloquial_mixed(question: str) -> bool:
 def _detect_rule_signals(question: str) -> tuple[bool, bool]:
     """检测规则层 SQL / RAG 信号"""
     q_lower = question.lower()
-    has_order_no = bool(ORDER_NO_RE.search(question))
+    has_order_no = bool(_ir.order_no_re().search(question))
     has_sql = has_order_no or any(
-        kw in q_lower or kw in question for kw in SQL_KEYWORDS
+        kw in q_lower or kw in question for kw in _ir.sql_keywords()
     )
-    has_rag_kw = any(kw in q_lower or kw in question for kw in RAG_KEYWORDS)
+    # 日级订单聚合优先记为 SQL 信号
+    if _ir.is_order_agg_sql_candidate(question):
+        has_sql = True
+    has_rag_kw = any(kw in q_lower or kw in question for kw in _ir.rag_keywords())
     if has_rag_kw:
         has_rag = True
     elif has_order_no:
         has_rag = False
     else:
-        has_rag = bool(SKU_CODE_RE.search(question) or BARCODE_RE.search(question))
+        has_rag = bool(
+            _ir.sku_code_re().search(question) or _ir.barcode_re().search(question)
+        )
     return has_sql, has_rag
 
 
@@ -411,7 +486,11 @@ def classify_intent(question: str) -> Intent:
                 prompts.get("classify_prompt", "只回答 rag、sql 或 mixed 之一。")
             )
         try:
-            raw = call_llm(system, question, profile="agentic_classify").lower()
+            if str(AGENT_DIR) not in sys.path:
+                sys.path.insert(0, str(AGENT_DIR))
+            from trust_boundary import wrap_user_query
+
+            raw = call_llm(system, wrap_user_query(question), profile="agentic_classify").lower()
             if "mixed" in raw:
                 return Intent.MIXED
             if "sql" in raw:
@@ -515,6 +594,47 @@ def parse_structured_rewrite(text: str, raw_question: str) -> StructuredRewrite 
     )
 
 
+def audit_structured_rewrite_risks(
+    question: str, rewrite: StructuredRewrite | FallbackRewrite
+) -> list[str]:
+    """flash 结构化改写质检：订单号完整性、双轨混淆、mixed 误判风险"""
+    notes: list[str] = []
+    if isinstance(rewrite, FallbackRewrite):
+        return ["rewrite_fallback"]
+
+    order_m = _ir.order_no_re().search(question)
+    if order_m:
+        q_order = order_m.group(0)
+        ent_order = (rewrite.entities.order_no if rewrite.entities else "") or ""
+        in_sql = q_order in (rewrite.sql_query or "")
+        in_rag = q_order in (rewrite.rag_query or "")
+        if ent_order and ent_order != q_order:
+            notes.append(f"order_no_mismatch:q={q_order},ent={ent_order}")
+        elif not ent_order and not in_sql and not in_rag:
+            notes.append(f"order_no_missing:{q_order}")
+        elif ent_order and len(ent_order) < len(q_order):
+            notes.append(f"order_no_truncated:q={q_order},ent={ent_order}")
+
+    rag_q = (rewrite.rag_query or "").strip()
+    sql_q = (rewrite.sql_query or "").strip()
+    if rag_q and sql_q and rag_q == sql_q:
+        notes.append("rag_sql_query_identical")
+    if sql_q and _looks_like_raw_sql(sql_q):
+        notes.append("sql_query_is_raw_sql")
+
+    hint = (rewrite.intent_hint or "").strip().lower()
+    has_order = bool(order_m) or bool(_ir.order_no_re().search(sql_q))
+    has_report = _has_report_exclusive_rag(question) or _has_report_exclusive_rag(rag_q)
+    if hint == "mixed" and not has_report and not has_order:
+        notes.append("mixed_risk:no_report_or_order_signal")
+    if hint == "rag" and has_order and not has_report:
+        notes.append("mixed_risk:order_but_hint_rag")
+    if hint == "sql" and has_report:
+        notes.append("mixed_risk:report_but_hint_sql")
+
+    return notes
+
+
 def structured_rewrite_query(question: str) -> StructuredRewrite | FallbackRewrite:
     """调用 LLM 产出结构化双轨改写"""
     prompts = load_agentic_search_prompts()
@@ -540,15 +660,30 @@ def structured_rewrite_query(question: str) -> StructuredRewrite | FallbackRewri
 
 def _extract_entities_from_question(question: str) -> Entities:
     """从原问题抽取实体，供 normalize 补全"""
-    order_m = ORDER_NO_RE.search(question)
-    sku_m = SKU_CODE_RE.search(question)
-    barcode_m = BARCODE_RE.search(question)
+    order_m = _ir.order_no_re().search(question)
+    sku_m = _ir.sku_code_re().search(question)
+    barcode_m = _ir.barcode_re().search(question)
     order_no = order_m.group(0) if order_m else ""
     sku = sku_m.group(0) if sku_m else ""
     barcode = barcode_m.group(0) if barcode_m else ""
     if order_no and len(order_no) >= 15:
         sku = "" if sku == order_no else sku
     return Entities(order_no=order_no, sku=sku, barcode=barcode)
+
+
+def _looks_like_raw_sql(text: str) -> bool:
+    """判断文本是否像已写好的 SQL（应走自然语言 sql_query，禁止伪 SQL 进 Vanna）"""
+    t = (text or "").strip()
+    if not t:
+        return False
+    upper = t.upper()
+    if upper.startswith("SELECT") or upper.startswith("WITH"):
+        return True
+    if re.search(r"\bFROM\s+[A-Za-z_][\w]*", t, re.I) and (
+        "WHERE" in upper or "JOIN" in upper
+    ):
+        return True
+    return False
 
 
 def normalize_structured_rewrite(
@@ -621,6 +756,17 @@ def normalize_structured_rewrite(
             rw.sql_query = question.strip()
             notes.append("sql_query_autofill:from_raw_question")
 
+    # flash 偶发把 sql_query 写成 SELECT…FROM orders 等伪 SQL，导致 Vanna 拒答
+    if needs_sql and _looks_like_raw_sql(rw.sql_query):
+        rw.sql_query = question.strip()
+        notes.append("sql_query_sanitized:reject_raw_sql")
+
+    # 订单号主诉求：强制使用原问句，保证订单号完整进入 Text-to-SQL
+    if needs_sql and is_order_no_primary_sql(question):
+        if rw.sql_query.strip() != question.strip():
+            rw.sql_query = question.strip()
+            notes.append("sql_query_autofill:order_no_primary_force")
+
     if final_intent == Intent.MIXED and rw.rag_query.strip() and rw.sql_query.strip():
         if rw.rag_query.strip() == rw.sql_query.strip():
             if is_colloquial_mixed(question):
@@ -642,7 +788,7 @@ def confirm_intent(
     question: str,
     rewrite: StructuredRewrite | FallbackRewrite,
 ) -> tuple[Intent, str]:
-    """规则与 intent_hint 交叉校验；订单号主诉求、口语 mixed 优先"""
+    """规则与 intent_hint 交叉校验；订单号主诉求、口语 mixed、订单聚合兜底优先"""
     if is_order_no_primary_sql(question):
         return Intent.SQL, "intent_override:order_no_primary"
     if is_colloquial_mixed(question):
@@ -651,7 +797,15 @@ def confirm_intent(
     rule = classify_intent_rules(question)
 
     if isinstance(rewrite, FallbackRewrite):
-        final = rule or classify_intent(question)
+        if rule is not None:
+            return rule, ""
+        # 方案 B：规则空时订单聚合兜底
+        if (
+            _ir.when_rules_none_policy() == "prefer_sql_if_order_agg"
+            and _ir.is_order_agg_sql_candidate(question)
+        ):
+            return Intent.SQL, "intent_override:order_agg_when_rules_none"
+        final = classify_intent(question)
         return final, ""
 
     hint_map = {
@@ -665,6 +819,26 @@ def confirm_intent(
         if rule != hint:
             return rule, f"intent_override: rule_wins ({rule.value} vs hint {hint.value})"
         return rule, ""
+
+    # 方案 B：规则 None 时优先订单聚合 SQL，避免 flash 误判 rag
+    if (
+        _ir.when_rules_none_policy() == "prefer_sql_if_order_agg"
+        and _ir.is_order_agg_sql_candidate(question)
+    ):
+        return Intent.SQL, "intent_override:order_agg_when_rules_none"
+
+    # raw SQL 风险 + 订单聚合语义 → 强制 SQL，不吞 SQL 轨
+    if (
+        _ir.raw_sql_risk_force_sql_if_order_agg()
+        and isinstance(rewrite, StructuredRewrite)
+        and _ir.is_order_agg_sql_candidate(question)
+    ):
+        risks = audit_structured_rewrite_risks(question, rewrite)
+        if "sql_query_is_raw_sql" in risks or (
+            rewrite.sql_query.strip()
+            and rewrite.sql_query.strip().upper().startswith("SELECT")
+        ):
+            return Intent.SQL, "intent_override:raw_sql_risk_order_agg"
 
     return hint, ""
 
@@ -782,8 +956,12 @@ def decompose_question(question: str, intent: Intent) -> list[SubTask]:
             "将混合问题拆分为 rag 与 sql 子问题，输出 JSON 数组。",
         )
     )
+    if str(AGENT_DIR) not in sys.path:
+        sys.path.insert(0, str(AGENT_DIR))
+    from trust_boundary import wrap_user_query
+
     user = prompts.get("decompose_user_template", "用户问题：{question}").format(
-        question=question
+        question=wrap_user_query(question)
     )
     try:
         raw = call_llm(system, user, profile="agentic_classify")
@@ -835,9 +1013,9 @@ def decompose_question(question: str, intent: Intent) -> list[SubTask]:
 
 def _needs_bm25_boost(query: str) -> bool:
     return bool(
-        SKU_CODE_RE.search(query)
-        or BARCODE_RE.search(query)
-        or ORDER_NO_RE.search(query)
+        _ir.sku_code_re().search(query)
+        or _ir.barcode_re().search(query)
+        or _ir.order_no_re().search(query)
     )
 
 
@@ -862,6 +1040,68 @@ def evaluate_rag(
     if top_score < threshold:
         return False, top_score, direct_count, f"top rerank {top_score:.3f} < {threshold}"
     return True, top_score, direct_count, ""
+
+
+def _log_rag_recall(
+    *,
+    attempt: int,
+    query: str,
+    sufficient: bool,
+    top_score: float,
+    threshold: float,
+    direct_count: int,
+    reason: str,
+    results: list[Any],
+    elapsed_ms: float,
+    use_bm25: bool,
+    top_k: int,
+    retrieve_k: int,
+) -> None:
+    """isLogQA 开启时，将 RAG 召回判断与分数打印到控制台"""
+    from nanobot_config import is_log_qa_enabled, pipeline_trace
+
+    if not is_log_qa_enabled():
+        return
+
+    status = "充分" if sufficient else "不足"
+    pipeline_trace(
+        "rag.recall.judge",
+        attempt=attempt,
+        query=query,
+        status=status,
+        top_rerank=f"{top_score:.3f}",
+        threshold=f"{threshold:.3f}",
+        direct_hits=direct_count,
+        reason=reason or "-",
+        use_bm25=use_bm25,
+        top_k=top_k,
+        retrieve_k=retrieve_k,
+        elapsed_ms=int(elapsed_ms),
+    )
+    if not results:
+        pipeline_trace("rag.recall.hit", attempt=attempt, rank=0, note="无召回结果")
+        return
+
+    for i, item in enumerate(results, 1):
+        is_parent = bool(getattr(item, "is_parent_context", False))
+        row_number = getattr(item, "row_number", None)
+        heading = getattr(item, "heading_path", None) or ""
+        text = str(getattr(item, "text", "") or "")
+        pipeline_trace(
+            "rag.recall.hit",
+            attempt=attempt,
+            rank=i,
+            rerank=f"{float(getattr(item, 'score', 0.0) or 0.0):.3f}",
+            vector=f"{float(getattr(item, 'vector_score', 0.0) or 0.0):.3f}",
+            bm25=f"{float(getattr(item, 'bm25_score', 0.0) or 0.0):.3f}",
+            hybrid=f"{float(getattr(item, 'hybrid_score', 0.0) or 0.0):.3f}",
+            parent=is_parent,
+            source=str(getattr(item, "source_file", "") or ""),
+            row=row_number if row_number is not None else "-",
+            date_range=str(getattr(item, "date_range", "") or "-"),
+            heading=heading or "-",
+            preview=text,
+        )
 
 
 def expand_rag_query(task: SubTask, attempt: int, reason: str, keywords: str = "") -> str:
@@ -989,6 +1229,21 @@ def run_rag_subtask(
         elapsed = (time.perf_counter() - t0) * 1000
 
         sufficient, top_score, direct_count, reason = evaluate_rag(results, trace, cfg)
+        threshold = float(cfg.get("rerank_threshold", 0.35))
+        _log_rag_recall(
+            attempt=attempt,
+            query=query,
+            sufficient=sufficient,
+            top_score=top_score,
+            threshold=threshold,
+            direct_count=direct_count,
+            reason=reason,
+            results=results,
+            elapsed_ms=elapsed,
+            use_bm25=use_bm25,
+            top_k=top_k,
+            retrieve_k=retrieve_k,
+        )
         attempt_trace = RagAttemptTrace(
             attempt=attempt,
             query=query,
@@ -1032,19 +1287,49 @@ def run_sql_subtask(
     sql_vanna: Any,
     vn: Any,
     cfg: dict[str, Any],
+    *,
+    intent: Intent | None = None,
 ) -> SubTaskResult:
     """SQL 子任务：查询 + 失败精炼重试"""
-    max_attempts = int(cfg.get("max_sql_attempts", 2))
+    max_attempts = int(cfg.get("max_sql_attempts", 1))
+    resolved_intent = intent or Intent.SQL
     result = SubTaskResult(task=task)
     query = task.query
+
+    if vn is None:
+        vn, conn_exc = _try_verify_sql_backend(sql_vanna, vn)
+        if conn_exc is not None:
+            if _is_db_connection_failure(conn_exc, sql_vanna):
+                return _build_db_unavailable_sql_result(task, sql_vanna, resolved_intent)
+            msg = f"订单库未就绪: {conn_exc}"
+            result.sql_output = msg
+            result.context = msg
+            result.error = msg
+            return result
+
+    if vn is not None:
+        try:
+            sql_vanna.verify_vanna_mysql(vn)
+        except sql_vanna.DatabaseUnavailableError:
+            return _build_db_unavailable_sql_result(task, sql_vanna, resolved_intent)
 
     for attempt in range(1, max_attempts + 1):
         t0 = time.perf_counter()
         try:
             output = sql_vanna.query_database(vn, query)
+        except sql_vanna.DatabaseUnavailableError as exc:
+            output = exc.user_message
         except Exception as exc:
             output = f"订单库查询失败: {exc}"
         elapsed = (time.perf_counter() - t0) * 1000
+
+        if sql_vanna.is_db_unavailable_output(output):
+            return _build_db_unavailable_sql_result(
+                task,
+                sql_vanna,
+                resolved_intent,
+                elapsed_ms=elapsed,
+            )
 
         success = evaluate_sql(output)
         attempt_trace = SqlAttemptTrace(
@@ -1057,8 +1342,9 @@ def run_sql_subtask(
         result.sql_attempts.append(attempt_trace)
 
         if success:
-            result.sql_output = output
-            result.context = output
+            clean = _sanitize_sql_context(output)
+            result.sql_output = clean
+            result.context = clean
             return result
 
         if attempt < max_attempts:
@@ -1070,10 +1356,30 @@ def run_sql_subtask(
                 source_question=task.source_question,
             )
 
-    result.sql_output = output
-    result.context = output
+    result.sql_output = _sanitize_sql_context(output)
+    result.context = result.sql_output
     result.error = "订单库查询未得到有效结果"
     return result
+
+
+def _finalize_tool_output(trace_text: str, context: str, citations: str = "") -> str:
+    """信任边界包裹 + 工具回传扫描"""
+    if str(AGENT_DIR) not in sys.path:
+        sys.path.insert(0, str(AGENT_DIR))
+    from prompt_guard import scan_tool_result
+    from trust_boundary import wrap_evidence_tool_output
+
+    wrapped = wrap_evidence_tool_output(trace_text, context, citations)
+    return scan_tool_result(wrapped)
+
+
+def _sanitize_sql_context(output: str) -> str:
+    if str(AGENT_DIR) not in sys.path:
+        sys.path.insert(0, str(AGENT_DIR))
+    from prompt_guard import scan_tool_result
+    from trust_boundary import sanitize_sql_result_text
+
+    return scan_tool_result(sanitize_sql_result_text(output))
 
 
 def fuse_evidence(sub_results: list[SubTaskResult]) -> tuple[str, str]:
@@ -1154,6 +1460,13 @@ def _format_structured_rewrite_block(trace: SearchTrace) -> list[str]:
             lines.append(f"  risk_notes: {hints.risk_notes}")
     if rw.partial:
         lines.append("  partial: true")
+    risk_notes = [
+        n.replace("flash_rewrite_risk:", "", 1)
+        for n in trace.notes
+        if str(n).startswith("flash_rewrite_risk:")
+    ]
+    if risk_notes:
+        lines.append(f"  flash_rewrite_risks: {', '.join(risk_notes)}")
     return lines
 
 
@@ -1215,6 +1528,50 @@ def _append_trace_step(trace: SearchTrace, node_name: str, elapsed_ms: float, su
     )
 
 
+def _pipeline_langgraph(node: str, phase: str, **fields: Any) -> None:
+    """LangGraph 节点 pipeline 埋点（控制台 [PIPELINE] langgraph.*）"""
+    from nanobot_config import pipeline_trace
+
+    pipeline_trace(f"langgraph.{node}.{phase}", **fields)
+
+
+def _run_langgraph_node_span(
+    node: str,
+    question: str,
+    fn: Callable[[], SearchGraphState],
+    *,
+    span_input: dict[str, Any] | None = None,
+) -> SearchGraphState:
+    """在 Langfuse 节点 span 内执行 LangGraph 节点（原生 span，不用 CallbackHandler）。"""
+    from nanobot_config import is_langfuse_enabled, langgraph_node_context
+
+    if not is_langfuse_enabled():
+        return fn()
+
+    payload = {"question": question}
+    if span_input:
+        payload.update(span_input)
+
+    with langgraph_node_context(node, input_data=payload):
+        result = fn()
+        from langfuse import get_client
+
+        trace = result["trace"]
+        output: dict[str, Any] = {"intent": getattr(trace, "intent", "")}
+        if node == "structured_rewrite":
+            rewrite = result.get("rewrite")
+            summary = "fallback"
+            if rewrite is not None and not getattr(rewrite, "fallback", True):
+                summary = "structured"
+            output["summary"] = summary
+            output["intent_hint"] = getattr(trace, "intent_hint", "")
+        elif node == "execute":
+            output["result_count"] = len(result.get("sub_results") or [])
+            output["db_unavailable_abort"] = bool(result.get("db_unavailable_abort"))
+        get_client().update_current_span(output=output)
+        return result
+
+
 def _execute_subtask(
     task: SubTask,
     rag_qa: Any,
@@ -1222,46 +1579,103 @@ def _execute_subtask(
     vn: Any,
     cfg: dict[str, Any],
     keywords: str = "",
+    *,
+    intent: Intent | None = None,
 ) -> SubTaskResult:
     if task.task_type == TaskType.RAG:
         return run_rag_subtask(task, rag_qa, cfg, keywords=keywords)
-    return run_sql_subtask(task, sql_vanna, vn, cfg)
+    return run_sql_subtask(task, sql_vanna, vn, cfg, intent=intent)
 
 
 def _node_preprocess(state: SearchGraphState) -> SearchGraphState:
     t0 = time.perf_counter()
     trace = state["trace"]
     question = state["question"].strip()
+    _pipeline_langgraph("preprocess", "start", question=question)
     if not question:
         trace.notes.append("问题为空")
-    _append_trace_step(trace, "preprocess", (time.perf_counter() - t0) * 1000, "预处理完成")
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    _append_trace_step(trace, "preprocess", elapsed_ms, "预处理完成")
+    _pipeline_langgraph("preprocess", "done", question=question, elapsed_ms=elapsed_ms)
     return {**state, "question": question, "trace": trace}
 
 
 def _node_structured_rewrite(state: SearchGraphState) -> SearchGraphState:
-    t0 = time.perf_counter()
-    trace = state["trace"]
-    cfg = state["cfg"]
     question = state["question"]
 
-    if cfg.get("structured_rewrite", True):
-        rewrite = structured_rewrite_query(question)
-        trace.planner_calls += 1
-    else:
-        rewrite = FallbackRewrite(rewritten_query=question)
+    def _body() -> SearchGraphState:
+        t0 = time.perf_counter()
+        trace = state["trace"]
+        cfg = state["cfg"]
+        _pipeline_langgraph(
+            "structured_rewrite",
+            "start",
+            question=question,
+            enabled=bool(cfg.get("structured_rewrite", True)),
+        )
 
-    trace.structured_rewrite = rewrite
-    if isinstance(rewrite, StructuredRewrite):
-        trace.intent_hint = rewrite.intent_hint
+        if cfg.get("structured_rewrite", True):
+            hint = {}
+            try:
+                from intent_rules import get_turn_funnel_hint
 
-    summary = "structured" if not getattr(rewrite, "fallback", False) else "fallback"
-    _append_trace_step(
-        trace,
-        "structured_rewrite",
-        (time.perf_counter() - t0) * 1000,
-        summary,
-    )
-    return {**state, "rewrite": rewrite, "trace": trace}
+                hint = get_turn_funnel_hint()
+            except Exception:
+                hint = {}
+            if hint.get("skip_as_rewrite") and hint.get("as_intent") in (
+                "rag",
+                "sql",
+                "mixed",
+            ):
+                intent_hint = str(hint["as_intent"])
+                q = str(hint.get("enriched_question") or question).strip() or question
+                rewrite = StructuredRewrite(
+                    intent_hint=intent_hint,
+                    rag_query=q if intent_hint in ("rag", "mixed") else "",
+                    sql_query=q if intent_hint in ("sql", "mixed") else "",
+                    keywords=[],
+                    time_range=None,
+                    entities=None,
+                    answer_hints=None,
+                    fallback=False,
+                )
+                if "funnel_skip_rewrite" not in trace.notes:
+                    trace.notes.append("funnel_skip_rewrite")
+            else:
+                rewrite = structured_rewrite_query(question)
+                trace.planner_calls += 1
+        else:
+            rewrite = FallbackRewrite(rewritten_query=question)
+
+        risk_notes = audit_structured_rewrite_risks(question, rewrite)
+        if risk_notes:
+            for note in risk_notes:
+                tagged = f"flash_rewrite_risk:{note}"
+                if tagged not in trace.notes:
+                    trace.notes.append(tagged)
+            print(f"[flash_rewrite_risk] {'; '.join(risk_notes)}", flush=True)
+
+        trace.structured_rewrite = rewrite
+        if isinstance(rewrite, StructuredRewrite):
+            trace.intent_hint = rewrite.intent_hint
+
+        summary = "structured" if not getattr(rewrite, "fallback", False) else "fallback"
+        if risk_notes:
+            summary = f"{summary}|risks={len(risk_notes)}"
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        _append_trace_step(trace, "structured_rewrite", elapsed_ms, summary)
+        _pipeline_langgraph(
+            "structured_rewrite",
+            "done",
+            question=question,
+            summary=summary,
+            intent_hint=getattr(trace, "intent_hint", ""),
+            flash_rewrite_risks=",".join(risk_notes) if risk_notes else "",
+            elapsed_ms=elapsed_ms,
+        )
+        return {**state, "rewrite": rewrite, "trace": trace}
+
+    return _run_langgraph_node_span("structured_rewrite", question, _body)
 
 
 def _node_confirm_intent(state: SearchGraphState) -> SearchGraphState:
@@ -1269,6 +1683,7 @@ def _node_confirm_intent(state: SearchGraphState) -> SearchGraphState:
     trace = state["trace"]
     question = state["question"]
     rewrite = state["rewrite"]
+    _pipeline_langgraph("confirm_intent", "start", question=question)
 
     rule = classify_intent_rules(question)
     final_intent, override_note = confirm_intent(question, rewrite)
@@ -1282,11 +1697,16 @@ def _node_confirm_intent(state: SearchGraphState) -> SearchGraphState:
     else:
         state_rule = ""
 
-    _append_trace_step(
-        trace,
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    _append_trace_step(trace, "confirm_intent", elapsed_ms, f"final={final_intent.value}")
+    _pipeline_langgraph(
         "confirm_intent",
-        (time.perf_counter() - t0) * 1000,
-        f"final={final_intent.value}",
+        "done",
+        question=question,
+        intent=final_intent.value,
+        rule_intent=state_rule,
+        override_note=override_note,
+        elapsed_ms=elapsed_ms,
     )
     return {
         **state,
@@ -1303,6 +1723,13 @@ def _node_normalize_rewrite(state: SearchGraphState) -> SearchGraphState:
     rewrite = state["rewrite"]
     cfg = state["cfg"]
     final_intent = Intent(state["final_intent"])
+    _pipeline_langgraph(
+        "normalize_rewrite",
+        "start",
+        question=question,
+        intent=final_intent.value,
+        enabled=bool(cfg.get("normalize_rewrite", True)),
+    )
 
     if cfg.get("normalize_rewrite", True) and not isinstance(rewrite, FallbackRewrite):
         rewrite, norm_notes = normalize_structured_rewrite(question, rewrite, final_intent)
@@ -1311,11 +1738,14 @@ def _node_normalize_rewrite(state: SearchGraphState) -> SearchGraphState:
                 trace.notes.append(note)
         trace.structured_rewrite = rewrite
 
-    _append_trace_step(
-        trace,
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    _append_trace_step(trace, "normalize_rewrite", elapsed_ms, "done")
+    _pipeline_langgraph(
         "normalize_rewrite",
-        (time.perf_counter() - t0) * 1000,
         "done",
+        question=question,
+        intent=final_intent.value,
+        elapsed_ms=elapsed_ms,
     )
     return {**state, "rewrite": rewrite, "trace": trace}
 
@@ -1344,6 +1774,12 @@ def _node_build_subtasks(state: SearchGraphState) -> SearchGraphState:
     question = state["question"]
     rewrite = state["rewrite"]
     final_intent = Intent(state["final_intent"])
+    _pipeline_langgraph(
+        "build_subtasks",
+        "start",
+        question=question,
+        intent=final_intent.value,
+    )
 
     if cfg.get("structured_rewrite", True):
         sub_tasks = build_subtasks_from_structured(
@@ -1357,91 +1793,226 @@ def _node_build_subtasks(state: SearchGraphState) -> SearchGraphState:
     _apply_freshness_warnings(trace, rewrite, final_intent)
 
     trace.sub_tasks = sub_tasks
-    _append_trace_step(
-        trace,
+    task_types = ",".join(sorted({t.task_type.value for t in sub_tasks}))
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    _append_trace_step(trace, "build_subtasks", elapsed_ms, f"count={len(sub_tasks)}")
+    _pipeline_langgraph(
         "build_subtasks",
-        (time.perf_counter() - t0) * 1000,
-        f"count={len(sub_tasks)}",
+        "done",
+        question=question,
+        intent=final_intent.value,
+        subtask_count=len(sub_tasks),
+        task_types=task_types,
+        elapsed_ms=elapsed_ms,
     )
     return {**state, "sub_tasks": sub_tasks, "trace": trace}
 
 
 def _node_execute(state: SearchGraphState) -> SearchGraphState:
-    t0 = time.perf_counter()
-    trace = state["trace"]
-    cfg = state["cfg"]
-    sub_tasks = state["sub_tasks"]
-    rag_qa = state["rag_qa"]
-    sql_vanna = state["sql_vanna"]
-    vn = state.get("vn")
+    question = state["question"]
+    preview_tasks = state["sub_tasks"]
+    preview_intent = _resolve_intent(state.get("final_intent"), state["trace"].intent)
+    span_input = {
+        "intent": preview_intent.value,
+        "subtask_count": len(preview_tasks),
+        "task_types": ",".join(sorted({t.task_type.value for t in preview_tasks})),
+    }
 
-    keywords_str = ""
-    rewrite = state.get("rewrite")
-    if isinstance(rewrite, StructuredRewrite):
-        keywords_str = ", ".join(rewrite.keywords)
+    def _body() -> SearchGraphState:
+        t0 = time.perf_counter()
+        trace = state["trace"]
+        cfg = state["cfg"]
+        sub_tasks = state["sub_tasks"]
+        rag_qa = state["rag_qa"]
+        sql_vanna = state["sql_vanna"]
+        vn = state.get("vn")
 
-    needs_sql = any(t.task_type == TaskType.SQL for t in sub_tasks)
-    if needs_sql and vn is None:
-        try:
-            from tools import get_vanna_instance
+        keywords_str = ""
+        rewrite = state.get("rewrite")
+        if isinstance(rewrite, StructuredRewrite):
+            keywords_str = ", ".join(rewrite.keywords)
 
-            vn = get_vanna_instance()
-        except Exception as exc:
-            trace.notes.append(f"订单库未就绪: {exc}")
-            sub_tasks = [t for t in sub_tasks if t.task_type != TaskType.SQL]
-            trace.sub_tasks = sub_tasks
+        final_intent = _resolve_intent(state.get("final_intent"), trace.intent)
+        needs_sql = any(t.task_type == TaskType.SQL for t in sub_tasks)
+        parallel = bool(cfg.get("parallel_mixed", True)) and len(sub_tasks) > 1
+        task_types = ",".join(sorted({t.task_type.value for t in sub_tasks}))
+        _pipeline_langgraph(
+            "execute",
+            "start",
+            question=question,
+            intent=final_intent.value,
+            subtask_count=len(sub_tasks),
+            task_types=task_types,
+            parallel=parallel,
+            needs_sql=needs_sql,
+        )
 
-    sub_results: list[SubTaskResult] = []
-    parallel = bool(cfg.get("parallel_mixed", True)) and len(sub_tasks) > 1
+        if needs_sql and final_intent == Intent.SQL:
+            vn_local, conn_exc = _try_verify_sql_backend(sql_vanna, vn)
+            vn = vn_local
+            if conn_exc is not None and _is_db_connection_failure(conn_exc, sql_vanna):
+                trace.notes.append("订单库连接失败，纯 SQL 问题已短路")
+                elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                _append_trace_step(trace, "execute", elapsed_ms, "db_unavailable_abort")
+                _pipeline_langgraph(
+                    "execute",
+                    "done",
+                    question=question,
+                    summary="db_unavailable_abort",
+                    elapsed_ms=elapsed_ms,
+                )
+                return {
+                    **state,
+                    "sub_results": [],
+                    "db_unavailable_abort": True,
+                    "trace": trace,
+                    "vn": vn,
+                }
 
-    if parallel and len(sub_tasks) > 1:
-        with ThreadPoolExecutor(max_workers=min(len(sub_tasks), 4)) as pool:
-            futures = {
-                pool.submit(
-                    _execute_subtask, task, rag_qa, sql_vanna, vn, cfg, keywords_str
-                ): task
-                for task in sub_tasks
-            }
-            for fut in as_completed(futures):
-                sub_results.append(fut.result())
-        sub_results.sort(key=lambda r: r.task.task_id)
-    else:
-        for task in sub_tasks:
-            sub_results.append(
-                _execute_subtask(task, rag_qa, sql_vanna, vn, cfg, keywords_str)
+        if needs_sql and vn is None:
+            try:
+                from tools import get_vanna_instance
+
+                vn = get_vanna_instance()
+            except Exception as exc:
+                if _is_db_connection_failure(exc, sql_vanna):
+                    if final_intent == Intent.MIXED:
+                        trace.notes.append("订单库连接失败，混合问题将跳过订单库子任务")
+                    else:
+                        trace.notes.append("订单库连接失败，纯 SQL 问题已短路")
+                        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                        _append_trace_step(trace, "execute", elapsed_ms, "db_unavailable_abort")
+                        _pipeline_langgraph(
+                            "execute",
+                            "done",
+                            question=question,
+                            summary="db_unavailable_abort",
+                            elapsed_ms=elapsed_ms,
+                        )
+                        return {
+                            **state,
+                            "sub_results": [],
+                            "db_unavailable_abort": True,
+                            "trace": trace,
+                            "vn": vn,
+                        }
+                else:
+                    trace.notes.append(f"订单库未就绪: {exc}")
+                    sub_tasks = [t for t in sub_tasks if t.task_type != TaskType.SQL]
+                    trace.sub_tasks = sub_tasks
+
+        sub_results: list[SubTaskResult] = []
+        from nanobot_config import get_langfuse_link_context, run_with_langfuse_link
+
+        execute_link = get_langfuse_link_context()
+
+        def _run_subtask(task: SubTask) -> SubTaskResult:
+            return run_with_langfuse_link(
+                lambda: _execute_subtask(
+                    task,
+                    rag_qa,
+                    sql_vanna,
+                    vn,
+                    cfg,
+                    keywords_str,
+                    intent=final_intent,
+                ),
+                execute_link,
             )
 
-    trace.sub_results = sub_results
-    _append_trace_step(
-        trace,
-        "execute",
-        (time.perf_counter() - t0) * 1000,
-        f"results={len(sub_results)}",
-    )
-    return {**state, "sub_results": sub_results, "trace": trace, "vn": vn}
+        if parallel and len(sub_tasks) > 1:
+            with ThreadPoolExecutor(max_workers=min(len(sub_tasks), 4)) as pool:
+                futures = {pool.submit(_run_subtask, task): task for task in sub_tasks}
+                for fut in as_completed(futures):
+                    sub_results.append(fut.result())
+            sub_results.sort(key=lambda r: r.task.task_id)
+        else:
+            for task in sub_tasks:
+                sub_results.append(_run_subtask(task))
+
+        if final_intent == Intent.SQL:
+            sql_results = [sr for sr in sub_results if sr.task.task_type == TaskType.SQL]
+            if sql_results and all(
+                _is_db_unavailable_sql_result(sr, sql_vanna) for sr in sql_results
+            ):
+                trace.notes.append("订单库连接失败，纯 SQL 问题已短路")
+                elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                _append_trace_step(trace, "execute", elapsed_ms, "db_unavailable_abort")
+                _pipeline_langgraph(
+                    "execute",
+                    "done",
+                    question=question,
+                    summary="db_unavailable_abort",
+                    result_count=len(sub_results),
+                    elapsed_ms=elapsed_ms,
+                )
+                return {
+                    **state,
+                    "sub_results": sub_results,
+                    "db_unavailable_abort": True,
+                    "trace": trace,
+                    "vn": vn,
+                }
+
+        trace.sub_results = sub_results
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        _append_trace_step(trace, "execute", elapsed_ms, f"results={len(sub_results)}")
+        _pipeline_langgraph(
+            "execute",
+            "done",
+            question=question,
+            result_count=len(sub_results),
+            elapsed_ms=elapsed_ms,
+        )
+        return {**state, "sub_results": sub_results, "trace": trace, "vn": vn}
+
+    return _run_langgraph_node_span("execute", question, _body, span_input=span_input)
 
 
 def _node_finalize(state: SearchGraphState) -> SearchGraphState:
     t0 = time.perf_counter()
     trace = state["trace"]
     sub_results = state["sub_results"]
+    sql_vanna = state["sql_vanna"]
     start = state.get("t0", time.perf_counter())
+    question = state["question"]
+    _pipeline_langgraph("finalize", "start", question=question)
 
     trace.total_elapsed_ms = (time.perf_counter() - start) * 1000
+
+    if state.get("db_unavailable_abort"):
+        reply = sql_vanna.get_db_unavailable_reply()
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        _append_trace_step(trace, "finalize", elapsed_ms, "db_unavailable_abort")
+        _pipeline_langgraph(
+            "finalize",
+            "done",
+            question=question,
+            summary="db_unavailable_abort",
+            result_len=len(reply),
+            elapsed_ms=elapsed_ms,
+        )
+        return {
+            **state,
+            "trace": trace,
+            "context": "",
+            "citations": "",
+            "tool_output": reply,
+        }
+
     context, citations = fuse_evidence(sub_results)
     trace_text = format_search_trace(trace)
 
-    tool_output_parts = [
-        trace_text,
-        "",
-        "===检索与查询证据===",
-        context,
-    ]
-    if citations:
-        tool_output_parts.extend(["", "===引用来源===", citations])
-
-    tool_output = "\n".join(tool_output_parts)
-    _append_trace_step(trace, "finalize", (time.perf_counter() - t0) * 1000, "done")
+    tool_output = _finalize_tool_output(trace_text, context, citations)
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    _append_trace_step(trace, "finalize", elapsed_ms, "done")
+    _pipeline_langgraph(
+        "finalize",
+        "done",
+        question=question,
+        result_len=len(tool_output),
+        elapsed_ms=elapsed_ms,
+    )
 
     return {
         **state,
@@ -1483,28 +2054,72 @@ def run_langgraph_search(
     cfg: dict[str, Any],
 ) -> tuple[str, str, SearchTrace]:
     """LangGraph 方案二总入口"""
+    from nanobot_config import is_langfuse_enabled, langgraph_invoke_context, pipeline_trace
+
     if not question or not question.strip():
         trace = SearchTrace(question=question or "", intent="")
         trace.notes.append("问题为空")
-        out = format_search_trace(trace) + "\n\n===检索与查询证据===\n未检索到有效证据。"
+        out = _finalize_tool_output(format_search_trace(trace), "未检索到有效证据。")
+        pipeline_trace("agentic_search.empty", question=question or "")
         return "", out, trace
 
+    q = question.strip()
+    started = time.perf_counter()
+    pipeline_trace("agentic_search.start", question=q, mode="langgraph")
+    t_build = time.perf_counter()
     graph = build_langgraph_search_graph()
+    pipeline_trace(
+        "langgraph.build.done",
+        question=q,
+        elapsed_ms=int((time.perf_counter() - t_build) * 1000),
+    )
     initial: SearchGraphState = {
-        "question": question.strip(),
+        "question": q,
         "cfg": cfg,
-        "trace": SearchTrace(question=question.strip(), intent=""),
+        "trace": SearchTrace(question=q, intent=""),
         "rag_qa": rag_qa,
         "sql_vanna": sql_vanna,
         "vn": vn,
         "t0": time.perf_counter(),
         "sub_results": [],
     }
-    final = graph.invoke(initial)
+    langfuse_on = is_langfuse_enabled()
+    pipeline_trace(
+        "langgraph.invoke.start",
+        question=q,
+        callback_count=0,
+        langfuse_enabled=langfuse_on,
+    )
+    t_invoke = time.perf_counter()
+    with langgraph_invoke_context(q):
+        final = graph.invoke(initial, config={"run_name": "LangGraph"})
+        trace = final["trace"]
+        if langfuse_on:
+            from langfuse import get_client
+
+            get_client().update_current_span(
+                output={
+                    "intent": getattr(trace, "intent", ""),
+                    "result_len": len(final.get("tool_output", "") or ""),
+                }
+            )
+    pipeline_trace(
+        "langgraph.invoke.done",
+        question=q,
+        elapsed_ms=int((time.perf_counter() - t_invoke) * 1000),
+    )
+    pipeline_trace(
+        "agentic_search.done",
+        question=q,
+        mode="langgraph",
+        intent=getattr(trace, "intent", ""),
+        elapsed_ms=int((time.perf_counter() - started) * 1000),
+        result_len=len(final.get("tool_output", "") or ""),
+    )
     return (
         final.get("context", ""),
         final.get("tool_output", ""),
-        final["trace"],
+        trace,
     )
 
 
@@ -1522,6 +2137,7 @@ def agentic_search(
         (merged_context, formatted_tool_output, search_trace)
     """
     from tools import get_rag_qa_module, get_sql_vanna_module, get_vanna_instance
+    from nanobot_config import pipeline_trace
 
     cfg = get_agentic_search_config()
     rag_qa = (get_rag_qa or get_rag_qa_module)()
@@ -1544,6 +2160,7 @@ def agentic_search(
 
     # legacy 非 LangGraph 路径（structured_rewrite=false 且 langgraph_enabled=false）
     t0 = time.perf_counter()
+    pipeline_trace("agentic_search.start", question=question, mode="legacy")
     trace = SearchTrace(question=question, intent="")
     intent = classify_intent(question)
     trace.intent = intent.value
@@ -1554,20 +2171,60 @@ def agentic_search(
     trace.sub_tasks = sub_tasks
 
     needs_sql = any(t.task_type == TaskType.SQL for t in sub_tasks)
-    if needs_sql and vn is None:
+    db_unavailable_abort = False
+    if needs_sql and intent == Intent.SQL:
+        sql_vanna_mod = get_sql_vanna or get_sql_vanna_module
+        sql_vanna = sql_vanna_mod()
+        vn_probe, conn_exc = _try_verify_sql_backend(sql_vanna, vn)
+        if conn_exc is not None and _is_db_connection_failure(conn_exc, sql_vanna):
+            trace.notes.append("订单库连接失败，纯 SQL 问题已短路")
+            db_unavailable_abort = True
+            vn = vn_probe
+    if needs_sql and vn is None and not db_unavailable_abort:
         try:
             vn = (get_vanna or get_vanna_instance)()
         except Exception as exc:
-            trace.notes.append(f"订单库未就绪: {exc}")
-            sub_tasks = [t for t in sub_tasks if t.task_type != TaskType.SQL]
-            trace.sub_tasks = sub_tasks
+            sql_vanna_mod = get_sql_vanna or get_sql_vanna_module
+            sql_vanna = sql_vanna_mod()
+            if _is_db_connection_failure(exc, sql_vanna):
+                if intent == Intent.MIXED:
+                    trace.notes.append("订单库连接失败，混合问题将跳过订单库子任务")
+                else:
+                    trace.notes.append("订单库连接失败，纯 SQL 问题已短路")
+                    db_unavailable_abort = True
+            else:
+                trace.notes.append(f"订单库未就绪: {exc}")
+                sub_tasks = [t for t in sub_tasks if t.task_type != TaskType.SQL]
+                trace.sub_tasks = sub_tasks
+
+    if db_unavailable_abort:
+        trace.total_elapsed_ms = (time.perf_counter() - t0) * 1000
+        sql_vanna_mod = get_sql_vanna or get_sql_vanna_module
+        reply = sql_vanna_mod().get_db_unavailable_reply()
+        pipeline_trace(
+            "agentic_search.done",
+            question=question,
+            mode="legacy",
+            intent=trace.intent,
+            elapsed_ms=int(trace.total_elapsed_ms),
+            result_len=len(reply),
+        )
+        return "", reply, trace
 
     sub_results: list[SubTaskResult] = []
     parallel = bool(cfg.get("parallel_mixed", True)) and len(sub_tasks) > 1
     if parallel and len(sub_tasks) > 1:
         with ThreadPoolExecutor(max_workers=min(len(sub_tasks), 4)) as pool:
             futures = {
-                pool.submit(_execute_subtask, task, rag_qa, sql_vanna, vn, cfg): task
+                pool.submit(
+                    _execute_subtask,
+                    task,
+                    rag_qa,
+                    sql_vanna,
+                    vn,
+                    cfg,
+                    intent=intent,
+                ): task
                 for task in sub_tasks
             }
             for fut in as_completed(futures):
@@ -1575,13 +2232,41 @@ def agentic_search(
         sub_results.sort(key=lambda r: r.task.task_id)
     else:
         for task in sub_tasks:
-            sub_results.append(_execute_subtask(task, rag_qa, sql_vanna, vn, cfg))
+            sub_results.append(
+                _execute_subtask(task, rag_qa, sql_vanna, vn, cfg, intent=intent)
+            )
+
+    if intent == Intent.SQL:
+        sql_vanna_mod = get_sql_vanna or get_sql_vanna_module
+        sql_vanna_check = sql_vanna_mod()
+        sql_results = [sr for sr in sub_results if sr.task.task_type == TaskType.SQL]
+        if sql_results and all(
+            _is_db_unavailable_sql_result(sr, sql_vanna_check) for sr in sql_results
+        ):
+            trace.sub_results = sub_results
+            trace.total_elapsed_ms = (time.perf_counter() - t0) * 1000
+            reply = sql_vanna_check.get_db_unavailable_reply()
+            pipeline_trace(
+                "agentic_search.done",
+                question=question,
+                mode="legacy",
+                intent=trace.intent,
+                elapsed_ms=int(trace.total_elapsed_ms),
+                result_len=len(reply),
+            )
+            return "", reply, trace
 
     trace.sub_results = sub_results
     trace.total_elapsed_ms = (time.perf_counter() - t0) * 1000
     context, citations = merge_evidence(sub_results)
     trace_text = format_search_trace(trace)
-    tool_output_parts = [trace_text, "", "===检索与查询证据===", context]
-    if citations:
-        tool_output_parts.extend(["", "===引用来源===", citations])
-    return context, "\n".join(tool_output_parts), trace
+    tool_output = _finalize_tool_output(trace_text, context, citations)
+    pipeline_trace(
+        "agentic_search.done",
+        question=question,
+        mode="legacy",
+        intent=trace.intent,
+        elapsed_ms=int(trace.total_elapsed_ms),
+        result_len=len(tool_output or ""),
+    )
+    return context, tool_output, trace

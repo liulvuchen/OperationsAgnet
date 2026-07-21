@@ -11,8 +11,8 @@ from pathlib import Path
 import yaml
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-CONFIG_TOML_PATH = PROJECT_ROOT / "config.toml"
-PROMPT_YAML_PATH = PROJECT_ROOT / "prompt.yaml"
+CONFIG_TOML_PATH = PROJECT_ROOT / "config" / "config.toml"
+PROMPT_YAML_PATH = PROJECT_ROOT / "config" / "prompt.yaml"
 SQL_VANNA_PATH = PROJECT_ROOT / "data" / "sql" / "sql_vanna.py"
 RAG_QA_PATH = PROJECT_ROOT / "data" / "rag" / "rag_qa.py"
 
@@ -47,7 +47,12 @@ class TestConfigToml:
             cfg = tomllib.load(f)
         tables = cfg["business_tables"]
         assert "order_product_item" in tables
-        assert len(cfg["sample_sql_pairs"]) >= 1
+        # 方案 B：样例外置 sql_examples.yaml；toml 可为空占位
+        examples_path = PROJECT_ROOT / "config" / "sql_examples.yaml"
+        assert examples_path.is_file()
+        with examples_path.open(encoding="utf-8") as f:
+            examples = yaml.safe_load(f) or {}
+        assert len(examples.get("pairs") or []) >= 30
         assert "example_question" in cfg["demo"]
 
 

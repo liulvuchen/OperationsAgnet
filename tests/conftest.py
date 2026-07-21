@@ -3,6 +3,11 @@
 
 from __future__ import annotations
 
+import os
+
+# pytest 进程默认关闭 Langfuse，避免单测/集成测调用 LLM 时污染 Langfuse 平台
+os.environ.setdefault("OPS_DISABLE_LANGFUSE", "1")
+
 import asyncio
 import importlib.util
 import os
@@ -155,8 +160,8 @@ def store_config() -> dict[str, str]:
 def rag_project_root(rag_qa, tmp_path: Path, monkeypatch):
     """将 rag_qa.PROJECT_ROOT 指向临时目录，使相对路径与 spec 一致"""
     monkeypatch.setattr(rag_qa, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr(rag_qa, "CONFIG_TOML_PATH", PROJECT_ROOT / "config.toml")
-    monkeypatch.setattr(rag_qa, "PROMPT_YAML_PATH", PROJECT_ROOT / "prompt.yaml")
+    monkeypatch.setattr(rag_qa, "CONFIG_TOML_PATH", PROJECT_ROOT / "config" / "config.toml")
+    monkeypatch.setattr(rag_qa, "PROMPT_YAML_PATH", PROJECT_ROOT / "config" / "prompt.yaml")
     return tmp_path
 
 
@@ -295,7 +300,7 @@ def mini_persistence(rag_qa, tmp_path: Path):
     metadata, page_info = rag_qa._build_metadata_and_page_info(chunks)
     bm25_data = rag_qa.build_bm25_index(chunks)
     stores = rag_qa.build_stores_summary(chunks)
-    index = rag_qa.build_faiss_index(vectors, use_gpu=False)
+    index = rag_qa.build_faiss_index(vectors)
 
     base = tmp_path / "faiss_index"
     base.mkdir(parents=True)

@@ -27,6 +27,7 @@ from prompt_runtime import (  # noqa: E402
     compress_system_text,
     is_enabled,
     pick_prompt_block,
+    resolve_main_agent_model,
     resolve_main_agent_profile,
 )
 
@@ -34,6 +35,12 @@ from prompt_runtime import (  # noqa: E402
 class TestPromptRuntimeProfiles:
     def test_enabled_default_true(self):
         assert is_enabled() is True
+
+    def test_main_agent_models_by_profile(self):
+        assert resolve_main_agent_profile(0) == PROFILE_MAIN_TURN1
+        assert resolve_main_agent_profile(1) == PROFILE_MAIN_TOOL_LOOP
+        assert resolve_main_agent_model(PROFILE_MAIN_TURN1) == "qwen3.7-plus"
+        assert resolve_main_agent_model(PROFILE_MAIN_TOOL_LOOP) == "qwen-flash"
 
     def test_classify_compact_block(self):
         text = pick_prompt_block("agentic_search", "classify_prompt", compact=True)
@@ -76,16 +83,19 @@ class TestPromptRuntimeProfiles:
         missing = assert_redlines(compressed, PROFILE_SQL)
         assert missing == [], f"missing redlines: {missing}"
 
-    def test_prompt_yaml_line_reduction(self):
-        lines = len((PROJECT_ROOT / "prompt.yaml").read_text(encoding="utf-8").splitlines())
-        assert lines <= 400, f"prompt.yaml still {lines} lines, expected <=400 after dedup"
+    def test_prompt_block_sizes(self):
+        """单条 prompt 体积门禁：精简且可表达意图，不限制 yaml 总行数"""
+        from prompt_runtime import check_prompt_block_sizes
+
+        violations = check_prompt_block_sizes()
+        assert violations == [], "prompt 体积违规:\n" + "\n".join(violations)
 
     def test_no_hardcoded_store_id_in_prompt_yaml(self):
-        text = (PROJECT_ROOT / "prompt.yaml").read_text(encoding="utf-8")
+        text = (PROJECT_ROOT / "config" / "prompt.yaml").read_text(encoding="utf-8")
         assert "29800447" not in text
 
     def test_cot_four_steps(self):
-        with (PROJECT_ROOT / "prompt.yaml").open(encoding="utf-8") as f:
+        with (PROJECT_ROOT / "config" / "prompt.yaml").open(encoding="utf-8") as f:
             data = yaml.safe_load(f)
         cot = data.get("operations_agent", {}).get("cot_protocol", "")
         assert "Step 1" in cot and "Step 4" in cot
@@ -93,9 +103,18 @@ class TestPromptRuntimeProfiles:
         assert "Step 8" not in cot
 
     def test_resolve_main_agent_profile(self):
+        from prompt_runtime import PROFILE_MAIN_DINGTALK_GROUP
+
         assert resolve_main_agent_profile(0) == PROFILE_MAIN_TURN1
         assert resolve_main_agent_profile(1) == PROFILE_MAIN_TOOL_LOOP
         assert resolve_main_agent_profile(3) == PROFILE_MAIN_TOOL_LOOP
+        assert (
+            resolve_main_agent_profile(
+                0,
+                session_key="dingtalk_group_cidQ+MW3c2lygPI7odrc05RTg==_036827205221147129",
+            )
+            == PROFILE_MAIN_DINGTALK_GROUP
+        )
 
     def test_runner_prompt_runtime_patch(self):
         from nanobot.agent.runner import AgentRunner
@@ -106,11 +125,9 @@ class TestPromptRuntimeProfiles:
     def test_soul_md_uses_tool_loop_variant(self):
         from nanobot_config import prepare_nanobot_runtime, build_system_prompt
 
-        prepare_nanobot_runtime()
-        soul = (PROJECT_ROOT / "agent" / "nanobot_workspace" / "SOUL.md").read_text(
-            encoding="utf-8"
-        )
-        expected = build_system_prompt("tool_loop")
+        _config_path, workspace = prepare_nanobot_runtime()
+        soul = (workspace / "SOUL.md").read_text(encoding="utf-8")
+        expected = build_system_prompt("tool_loop", workspace=workspace)
         assert soul.strip() == expected.strip()
         assert "Step 5" not in soul
         assert "温暖事务风" in soul

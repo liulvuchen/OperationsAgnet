@@ -1,7 +1,7 @@
 # sql_vanna -- 规格文档 (Specification)
 
 > 本文档是项目的「一等公民」。所有实现代码都是本规格的可执行表达。  
-> 修改本文档时必须同步更新 [`data/sql/sql_vanna.py`](../data/sql/sql_vanna.py)、[`config.toml`](../config.toml) 与测试。
+> 修改本文档时必须同步更新 [`data/sql/sql_vanna.py`](../data/sql/sql_vanna.py)、[`config/config.toml`](../config/config.toml)、[`config/sql_examples.yaml`](../config/sql_examples.yaml) 与 TDD 测试。
 
 ## 功能目标
 
@@ -10,11 +10,12 @@
 | 项目 | 说明 |
 | --- | --- |
 | 源文件 | [`data/sql/sql_vanna.py`](../data/sql/sql_vanna.py) |
-| 核心模式 | **LanceDB 训练 + SQL few-shot 召回 + 紧凑 Prompt 生成 SQL + MySQL 执行** |
-| 配置 | [`config.toml`](../config.toml) → `[vanna_sql]`、`business_tables`、`sample_sql_pairs` |
+| 核心模式 | **方案 B：NL-SQL 样例库向量召回（few-shot）+ 静态紧凑 schema + MySQL 执行** |
+| 配置 | [`config/config.toml`](../config/config.toml) → `[vanna_sql]`、`business_tables`；样例 [`config/sql_examples.yaml`](../config/sql_examples.yaml) |
 | 交互形式 | Web（Vanna Flask）/ CLI demo / Agent 工具 `query_operations_db` |
 
-**模块边界**：仅连接 MySQL 白名单 4 表，不访问 `美团/` 报表、不调用 rag_qa 向量库。
+**模块边界**：仅连接 MySQL 白名单 4 表，不访问 `美团/` 报表、不调用 rag_qa 向量库。  
+**方案 B 边界**：`generate_sql` **不**注入整表 DDL；DDL/documentation 可训练供 stale 校验，问答时仅召回 `sql` 表样例。
 
 ## 系统架构
 
@@ -22,19 +23,19 @@
 用户自然语言问题
       |
       v
-  LanceDB 召回 SQL 样例（few-shot）
+  bge-m3 嵌入问句
       |
       v
-  紧凑 Prompt（schema + 样例 + 业务规则）
+  LanceDB sql 表召回 top-N 样例（few-shot）
       |
       v
-  AGICTO LLM 生成 SQL
+  紧凑 Prompt（-- language: SQL + sql_prompt_schema + 样例）
       |
       v
-  MySQL operationsdb（4 张白名单表）
+  AGICTO LLM 生成 SELECT
       |
       v
-  查询结果（DataFrame / 文本）
+  列名白名单校验（可工具内纠错）→ MySQL 执行
 ```
 
 ---
@@ -71,16 +72,28 @@
 | 订单 ↔ 问题单 | `order_product_item.order_no = order_problem.order_no` |
 | 三表联查 | `p LEFT JOIN order_after_sales a ... LEFT JOIN order_problem pr ...`，推荐别名 `p/a/pr` |
 
-### 2.4 SQL 样例（few-shot 训练与召回）
+### 2.4 SQL 样例（方案 B：NL-SQL 样例库）
 
-`config.toml → sample_sql_pairs` 数组，每项含 `question` + `sql`：
+主切片来源：[`config/sql_examples.yaml`](../config/sql_examples.yaml) → `pairs[]`（`intent` + `question` + `sql`）。  
+`config.toml` 中 `sample_sql_pairs` 可为空占位；加载优先 YAML。
 
-| 样例问题 | 用途 |
-|----------|------|
-| 按订单号查询商品、售后和问题订单信息 | 三表 LEFT JOIN + 精确订单号 |
-| 统计每个城市的订单商品记录数 | 单表 GROUP BY 聚合 |
+| 意图族 `intent` | 覆盖问法 | SQL 模式 |
+| --- | --- | --- |
+| `order_join` | 订单号商品/售后/问题联查 | `p/a/pr` LEFT JOIN |
+| `daily_orders` | 按日/区间订单数 | `order_date` + `COUNT(DISTINCT order_no)` |
+| `refund` | 退款原因/金额/单数 | `order_after_sales` |
+| `problem` | 问题描述/问题单统计 | `order_problem` |
+| `city_agg` | 城市聚合 | `GROUP BY store_city` |
+| `import_log` | 导入日志 | `data_import_log` |
 
-训练时写入 LanceDB `sql` 表；问答时按问题向量相似度召回，最多注入 **2 条** few-shot（`MAX_SQL_FEW_SHOT = 2`）。
+**切片规则**：
+
+- 规模：去重后 **≥ 30** 条；六类意图族均须至少 1 条（C8）。
+- 嵌入：`normalize_sql_question(question)`；`sql` 仅作 few-shot 正文，不作为主向量。
+- 去重：`hash(规范问句 + 规范 SQL)`；训练写入 LanceDB `sql` 表。
+- 召回：`n_results_sql` / `max_sql_few_shot` 读自 `[vanna_sql]`（默认 4/4，C9）。
+
+训练时写入 LanceDB `sql` 表；问答时按**问句向量**相似度召回，注入至多 `max_sql_few_shot` 条 few-shot。
 
 ---
 
@@ -92,7 +105,7 @@
 
 | 组成部分 | 来源 | 说明 |
 |----------|------|------|
-| 系统规则 | `build_sql_system_prompt()` | `sql_system_prompt` + 注入日期的 `date_time_rules` |
+| 系统规则 | `build_sql_system_prompt()` | `-- language: SQL` + `sql_system_prompt` + `date_time_rules` |
 | 表字段说明 | `get_sql_prompt_schema()` | `prompt.yaml → sql_prompt_schema`（fallback：`table_documentation`） |
 | 召回文档（可选） | `doc_list` | 仅 `intermediate_sql` 二次推理时注入中间查询结果 |
 | 回复规范 | `get_sql_response_guidelines()` | LIMIT、反幻觉、intermediate_sql 规则 |
@@ -201,8 +214,8 @@ data/sql/
 
 | 常量 | 值 | 用途 |
 |------|-----|------|
-| `N_RESULTS_SQL` | 2 | `get_similar_question_sql` 向量检索 top-K |
-| `MAX_SQL_FEW_SHOT` | 2 | Prompt 实际注入 few-shot 上限（按 question 去重） |
+| `N_RESULTS_SQL` | 默认 4，可被 `[vanna_sql].n_results_sql` 覆盖 | `get_similar_question_sql` 向量检索 top-K |
+| `MAX_SQL_FEW_SHOT` | 默认 4，可被 `[vanna_sql].max_sql_few_shot` 覆盖 | Prompt 实际注入 few-shot 上限（按 question 去重） |
 | `N_RESULTS_DDL` | 2 | 配置保留；**问答阶段不再调用** |
 | `N_RESULTS_DOCUMENTATION` | 5 | 配置保留；**问答阶段不再调用** |
 
@@ -216,7 +229,7 @@ data/sql/
 flowchart TB
     A[fetch_table_ddls] --> B[clear ddl + add_ddl x N]
     C[get_table_documentation] --> D[clear documentation + add_documentation]
-    E[get_sample_sql_pairs] --> F[clear sql + add_question_sql x N]
+    E[get_sample_sql_pair_records] --> F[clear sql + add_question_sql x N]
     B & D & F --> G[打印训练统计]
 ```
 
@@ -224,7 +237,7 @@ flowchart TB
 
 1. 从 MySQL 拉取白名单表 `SHOW CREATE TABLE`（缺失表打印警告并跳过）。
 2. 按类型**先清空再写入**（`clear_training_data_by_type`），非增量合并。
-3. DDL → `ddl` 表；`table_documentation` → `documentation` 表；`sample_sql_pairs` → `sql` 表。
+3. DDL → `ddl` 表；`table_documentation` → `documentation` 表；`sql_examples.yaml` → `sql` 表（问句嵌入）。
 4. 打印总条数与前 10 条预览。
 
 **触发方式**：
@@ -241,7 +254,9 @@ flowchart TB
 | DDL 文本缺少某表名 | 过期 |
 | 无 documentation 记录 | 过期 |
 
-**不检测**：`sample_sql_pairs` 内容变更、`table_documentation` / `sql_prompt_schema` 正文变更、Embedding 模型路径变更。
+**检测**：DDL 表数量/表名、documentation 非空、**sql 样例条数与问句集合**相对 `sql_examples.yaml` 是否变化（方案 B / C8）。
+
+**不检测**：`table_documentation` / `sql_prompt_schema` 正文微调、Embedding 模型路径变更（仍建议变更后手动 `train`）。
 
 ### 6.3 失败与边界
 
@@ -437,8 +452,8 @@ allow_llm_see_data = false
 | `LLM_MODEL` | qwen3.7-plus |
 | `LLM_TEMPERATURE` | 0.2 |
 | `EMBEDDING_DIM` | 1024 |
-| `N_RESULTS_SQL` | 2 |
-| `MAX_SQL_FEW_SHOT` | 2 |
+| `N_RESULTS_SQL` | 默认 4（`[vanna_sql].n_results_sql`） |
+| `MAX_SQL_FEW_SHOT` | 默认 4（`[vanna_sql].max_sql_few_shot`） |
 | Web 默认端口 | 8084 |
 
 ---
@@ -456,7 +471,10 @@ allow_llm_see_data = false
 | `load_prompts()` | 读取 `prompt.yaml`，按 mtime 缓存 |
 | `load_language()` | 读取 `language.yaml`，按 mtime 缓存 |
 | `get_business_tables()` | 返回 `config.toml → business_tables` |
-| `get_sample_sql_pairs()` | 返回 `config.toml → sample_sql_pairs` |
+| `get_sample_sql_pairs()` | 返回 `(question, sql)` 列表 |
+| `get_sample_sql_pair_records()` | 返回含 `intent` 的样例记录（优先 `sql_examples.yaml`） |
+| `get_n_results_sql()` / `get_max_sql_few_shot()` | 读取 `[vanna_sql]` 召回配置 |
+| `normalize_sql_question()` | 问句规范化（嵌入用） |
 | `get_demo_example_question()` | 返回 `config.toml → demo.example_question` |
 | `get_agicto_credentials()` | 环境变量 + config fallback，`@lru_cache` |
 | `require_agicto_credentials()` | 凭证校验，缺失抛 `ValueError` |
@@ -648,7 +666,8 @@ classDiagram
 
 ```text
 OperationsAgnet/
-├── config.toml              # business_tables、sample_sql_pairs、vanna_sql
+├── config.toml              # business_tables、vanna_sql
+├── sql_examples.yaml        # 方案 B NL-SQL 样例库
 ├── prompt.yaml              # sql_system_prompt、sql_prompt_schema、table_documentation
 ├── language.yaml            # Web 中文化
 ├── data/sql/
@@ -668,19 +687,41 @@ OperationsAgnet/
 - 仅 `business_tables` 配置的 4 张表允许训练、生成 SQL 与执行
 
 ### C2: 只读查询
-- 生成的 SQL 必须为 SELECT；禁止 INSERT/UPDATE/DELETE/DROP
+- 生成的 SQL 必须为 SELECT/WITH；禁止 INSERT/UPDATE/DELETE/DROP
 
 ### C3: 订单号联查
 - 三表 JOIN 须以 `order_no` / `display_order_no` 为键，见 [`spec/数据.md`](数据.md)
 
 ### C4: 紧凑 Prompt
-- Web/CLI 统一走 Vanna `generate_sql` + `submit_prompt`，禁止回退 LangChain Agent 双路径
+- Web/CLI 统一走 Vanna `generate_sql` + `submit_prompt`；禁止 LangChain Agent
+- `generate_sql` 组装时 `ddl_list=[]`，不以完整 DDL 注入 Prompt；schema 用 `sql_prompt_schema`
 
 ### C5: 凭证
 - LLM 凭证优先环境变量 `DEV_AGI_API_KEY`、`DEV_AGI_URL`
 
 ### C6: allow_llm_see_data
 - 默认 `false`；仅当配置显式开启时 LLM 可见查询结果样本
+
+### C7: 列名白名单
+- 限定列（`alias.column`）必须落在业务表列目录；违规可工具内纠错重生成
+
+### C8: NL-SQL 样例覆盖
+- 配置样例去重后 ≥ 30；须覆盖意图族：`order_join` / `daily_orders` / `refund` / `problem` / `city_agg` / `import_log`
+- 训练后 LanceDB `sql` 行数与配置去重条数一致（`is_training_stale` 检测）
+
+### C9: Few-shot 召回配置化
+- `n_results_sql` / `max_sql_few_shot` 读自 `[vanna_sql]`，均 ≥ 3（默认 4）
+- `generate_sql` 仅召回 `sql` 表；向量嵌入规范化问句，不以整段 JSON 为主向量
+
+---
+
+## 16.1 TDD 红-绿-重构（方案 B）
+
+| 阶段 | 内容 | 通过标准 |
+| --- | --- | --- |
+| 红 | `TestSqlVanna_C7`～`C9` + registry 登记 | 缺样例/缺配置时失败 |
+| 绿 | 扩 `sql_examples.yaml`；配置化 N；问句嵌入 | C1～C9 harness 全绿 |
+| 重构 | stale 含样例变更；去重与加载单一职责 | 行为不变；单元无回归 |
 
 ---
 
@@ -693,8 +734,14 @@ OperationsAgnet/
 | 约束 ID | 标题 | Harness 测试类 / Lint |
 | --- | --- | --- |
 | `sql_vanna.C1` | 表白名单 | `TestSqlVanna_C1_TableWhitelist` |
-| `sql_vanna.C2` | 只读 SELECT | `TestSqlVanna_C2_Readonly`；[`harness/verify/sql_vanna.py`](../harness/verify/sql_vanna.py) `assert_readonly_sql` |
-| `sql_vanna.C3`～`C6` | 订单号联查、紧凑 Prompt、凭证、allow_llm_see_data | `tests/test_harness_verify_sql.py` |
+| `sql_vanna.C2` | 只读 SELECT | `TestSqlVanna_C2_Readonly`；`assert_readonly_sql` |
+| `sql_vanna.C3` | 订单号联查 | `TestSqlVanna_C3_OrderJoin` |
+| `sql_vanna.C4` | 紧凑 Prompt | `TestSqlVanna_C4_CompactPrompt` |
+| `sql_vanna.C5` | 凭证 | `TestSqlVanna_C5_Credentials` |
+| `sql_vanna.C6` | allow_llm_see_data | `TestSqlVanna_C6_AllowLlmSeeData` |
+| `sql_vanna.C7` | 列名白名单 | `TestSqlVanna_C7_ColumnWhitelist`；`validate_sql_columns` |
+| `sql_vanna.C8` | NL-SQL 样例覆盖 | `TestSqlVanna_C8_SampleCoverage`；`validate_sample_sql_coverage` |
+| `sql_vanna.C9` | Few-shot 配置化 | `TestSqlVanna_C9_FewShotConfig`；`validate_few_shot_config` |
 
 Constrain Lint：禁止 LangChain SQL Agent 双路径（C4）；`run_sql` 执行前强制只读校验（C2）。
 
@@ -702,7 +749,7 @@ Constrain Lint：禁止 LangChain SQL Agent 双路径（C4）；`run_sql` 执行
 
 | 场景 | 命令 |
 | --- | --- |
-| 修改 `sql_vanna.py` / `[vanna_sql]` / SQL 相关 prompt 后 | `python harness/run.py --all` |
+| 修改 `sql_vanna.py` / `[vanna_sql]` / `sql_examples.yaml` / SQL prompt 后 | `python harness/run.py --all` |
 | 仅 SQL 约束快速验证 | `python -m pytest tests/test_harness_verify_sql.py tests/test_config_prompt_split.py -q` |
 | 日常启动 Web 助手或 `sql_vanna web` | **不强制**跑 Harness |
 
@@ -719,7 +766,8 @@ Constrain Lint：禁止 LangChain SQL Agent 双路径（C4）；`run_sql` 执行
 | 2026-06-29 | MySQL 连接改读 `config.toml → vanna_sql`；AGICTO 凭证环境变量优先 |
 | 2026-06-29 | `N_RESULTS_SQL=2`、`MAX_SQL_FEW_SHOT=2`；`query_database` 走 Vanna 原生链路 |
 | 2026-07-08 | §Harness 门禁：`run_sql` 前 `assert_readonly_sql`；C1～C6 注册 registry |
+| 2026-07-21 | **方案 B**：`sql_examples.yaml` ≥30 样例；问句嵌入；`n_results_sql`/`max_sql_few_shot` 配置化；约束扩展 C1～C9；TDD 红-绿-重构 |
 
 ---
 
-*文档版本：与 `data/sql/sql_vanna.py` 当前实现（约 965 行）同步。*
+*文档版本：与 `data/sql/sql_vanna.py` 当前实现（方案 B）同步。*

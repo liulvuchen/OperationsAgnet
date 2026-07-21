@@ -1,0 +1,233 @@
+# NL-SQL 样例库（方案 B）：向量训练与 few-shot 召回
+# intent 意图族：order_join / daily_orders / refund / problem / city_agg / import_log
+
+pairs:
+  # --- order_join ---
+  - intent: order_join
+    question: 按订单号查询商品、售后和问题订单信息
+    sql: |
+      SELECT p.order_no, p.product_name, p.product_actual_sales, a.refund_reason, a.refund_success_amount, pr.merchant_service_issue
+      FROM order_product_item p
+      LEFT JOIN order_after_sales a ON p.order_no = a.display_order_no
+      LEFT JOIN order_problem pr ON p.order_no = pr.order_no
+      WHERE p.order_no = '1902125673135767127'
+      LIMIT 10
+  - intent: order_join
+    question: 查询订单号 1902125673135767127 的商品名称、实付销售额、退款原因和问题描述
+    sql: |
+      SELECT p.order_no, p.product_name, p.product_actual_sales, a.refund_reason, pr.merchant_service_issue
+      FROM order_product_item p
+      LEFT JOIN order_after_sales a ON p.order_no = a.display_order_no
+      LEFT JOIN order_problem pr ON p.order_no = pr.order_no
+      WHERE p.order_no = '1902125673135767127'
+      LIMIT 100
+  - intent: order_join
+    question: 订单 1902125673135767127 有哪些商品和售后信息
+    sql: |
+      SELECT p.order_no, p.product_name, p.product_qty, a.refund_reason, a.refund_success_amount
+      FROM order_product_item p
+      LEFT JOIN order_after_sales a ON p.order_no = a.display_order_no
+      WHERE p.order_no = '1902125673135767127'
+      LIMIT 100
+  - intent: order_join
+    question: 根据订单号联查商品明细与问题单
+    sql: |
+      SELECT p.order_no, p.product_name, p.product_actual_sales, pr.merchant_service_issue, pr.refund_amount
+      FROM order_product_item p
+      LEFT JOIN order_problem pr ON p.order_no = pr.order_no
+      WHERE p.order_no = '1902125673135767127'
+      LIMIT 100
+  - intent: order_join
+    question: 查一下这个订单的三表联查详情
+    sql: |
+      SELECT p.order_no, p.product_name, p.product_actual_sales, a.refund_reason, pr.merchant_service_issue
+      FROM order_product_item p
+      LEFT JOIN order_after_sales a ON p.order_no = a.display_order_no
+      LEFT JOIN order_problem pr ON p.order_no = pr.order_no
+      WHERE p.order_no = '1902125673135767127'
+      LIMIT 50
+
+  # --- daily_orders ---
+  - intent: daily_orders
+    question: 5月31日当天的订单数量是多少
+    sql: |
+      SELECT COUNT(DISTINCT order_no) AS order_count
+      FROM order_product_item
+      WHERE order_date = '2026-05-31'
+  - intent: daily_orders
+    question: 4月23日与4月24日的订单数比对是多少
+    sql: |
+      SELECT order_date, COUNT(DISTINCT order_no) AS order_count
+      FROM order_product_item
+      WHERE order_date IN ('2026-04-23', '2026-04-24')
+      GROUP BY order_date
+      ORDER BY order_date
+  - intent: daily_orders
+    question: 6月1日到6月7日每天的订单数分别是多少
+    sql: |
+      SELECT order_date, COUNT(DISTINCT order_no) AS order_count
+      FROM order_product_item
+      WHERE order_date BETWEEN '2026-06-01' AND '2026-06-07'
+      GROUP BY order_date
+      ORDER BY order_date
+  - intent: daily_orders
+    question: 统计2026年4月整月每天订单数
+    sql: |
+      SELECT order_date, COUNT(DISTINCT order_no) AS order_count
+      FROM order_product_item
+      WHERE order_date BETWEEN '2026-04-01' AND '2026-04-30'
+      GROUP BY order_date
+      ORDER BY order_date
+  - intent: daily_orders
+    question: 本月按日统计订单量
+    sql: |
+      SELECT order_date, COUNT(DISTINCT order_no) AS order_count
+      FROM order_product_item
+      WHERE order_date BETWEEN '2026-07-01' AND '2026-07-31'
+      GROUP BY order_date
+      ORDER BY order_date
+
+  # --- refund ---
+  - intent: refund
+    question: 统计每个退款原因对应的售后单数
+    sql: |
+      SELECT refund_reason, COUNT(*) AS refund_count
+      FROM order_after_sales
+      GROUP BY refund_reason
+      ORDER BY refund_count DESC
+      LIMIT 100
+  - intent: refund
+    question: 4月份退款成功金额合计
+    sql: |
+      SELECT SUM(a.refund_success_amount) AS refund_total
+      FROM order_after_sales a
+      INNER JOIN order_product_item p ON p.order_no = a.display_order_no
+      WHERE p.order_date BETWEEN '2026-04-01' AND '2026-04-30'
+  - intent: refund
+    question: 查询有退款的订单号与退款原因
+    sql: |
+      SELECT display_order_no, refund_reason, refund_success_amount
+      FROM order_after_sales
+      WHERE refund_success_amount > 0
+      ORDER BY refund_success_amount DESC
+      LIMIT 100
+  - intent: refund
+    question: 5月退款订单数是多少
+    sql: |
+      SELECT COUNT(DISTINCT a.display_order_no) AS refund_order_count
+      FROM order_after_sales a
+      INNER JOIN order_product_item p ON p.order_no = a.display_order_no
+      WHERE p.order_date BETWEEN '2026-05-01' AND '2026-05-31'
+  - intent: refund
+    question: 按退款原因汇总退款成功金额
+    sql: |
+      SELECT refund_reason, SUM(refund_success_amount) AS refund_sum
+      FROM order_after_sales
+      GROUP BY refund_reason
+      ORDER BY refund_sum DESC
+      LIMIT 100
+
+  # --- problem ---
+  - intent: problem
+    question: 查询问题订单的商家服务问题描述
+    sql: |
+      SELECT order_no, merchant_service_issue, refund_amount
+      FROM order_problem
+      WHERE merchant_service_issue IS NOT NULL AND merchant_service_issue <> ''
+      LIMIT 100
+  - intent: problem
+    question: 统计问题单数量
+    sql: |
+      SELECT COUNT(*) AS problem_count
+      FROM order_problem
+  - intent: problem
+    question: 按商家服务问题类型汇总问题单
+    sql: |
+      SELECT merchant_service_issue, COUNT(*) AS cnt
+      FROM order_problem
+      GROUP BY merchant_service_issue
+      ORDER BY cnt DESC
+      LIMIT 100
+  - intent: problem
+    question: 订单号对应的问题描述和退款金额
+    sql: |
+      SELECT order_no, merchant_service_issue, refund_amount
+      FROM order_problem
+      WHERE order_no = '1902125673135767127'
+      LIMIT 10
+  - intent: problem
+    question: 问题单退款金额合计
+    sql: |
+      SELECT SUM(refund_amount) AS problem_refund_total
+      FROM order_problem
+
+  # --- city_agg ---
+  - intent: city_agg
+    question: 统计每个城市的订单商品记录数
+    sql: |
+      SELECT store_city, COUNT(*) AS item_count
+      FROM order_product_item
+      GROUP BY store_city
+      ORDER BY item_count DESC
+  - intent: city_agg
+    question: 各城市订单数是多少
+    sql: |
+      SELECT store_city, COUNT(DISTINCT order_no) AS order_count
+      FROM order_product_item
+      GROUP BY store_city
+      ORDER BY order_count DESC
+  - intent: city_agg
+    question: 上海门店订单商品行数
+    sql: |
+      SELECT COUNT(*) AS item_count
+      FROM order_product_item
+      WHERE store_city = '上海'
+  - intent: city_agg
+    question: 按城市汇总实付销售额
+    sql: |
+      SELECT store_city, SUM(product_actual_sales) AS sales_sum
+      FROM order_product_item
+      GROUP BY store_city
+      ORDER BY sales_sum DESC
+  - intent: city_agg
+    question: 哪个城市订单商品记录最多
+    sql: |
+      SELECT store_city, COUNT(*) AS item_count
+      FROM order_product_item
+      GROUP BY store_city
+      ORDER BY item_count DESC
+      LIMIT 1
+
+  # --- import_log ---
+  - intent: import_log
+    question: 查询数据导入日志最近记录
+    sql: |
+      SELECT file_path, table_name, row_count
+      FROM data_import_log
+      ORDER BY file_path DESC
+      LIMIT 50
+  - intent: import_log
+    question: 统计各表累计导入行数
+    sql: |
+      SELECT table_name, SUM(row_count) AS total_rows
+      FROM data_import_log
+      GROUP BY table_name
+      ORDER BY total_rows DESC
+  - intent: import_log
+    question: order_product_item 表导入了多少行
+    sql: |
+      SELECT SUM(row_count) AS total_rows
+      FROM data_import_log
+      WHERE table_name = 'order_product_item'
+  - intent: import_log
+    question: 查看导入文件路径与行数
+    sql: |
+      SELECT file_path, table_name, row_count
+      FROM data_import_log
+      WHERE row_count > 0
+      LIMIT 100
+  - intent: import_log
+    question: 导入日志一共有多少条
+    sql: |
+      SELECT COUNT(*) AS log_count
+      FROM data_import_log

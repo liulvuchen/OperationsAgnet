@@ -77,6 +77,7 @@ if str(AGENT_DIR) not in sys.path:
 import tools as agent_tools  # noqa: E402
 from nanobot_config import (  # noqa: E402
     get_nanobot_agent_config,
+    pipeline_trace,
     prepare_nanobot_runtime,
     validate_llm_credentials,
 )
@@ -703,6 +704,35 @@ def _build_dead_loop_hook() -> Any:
     )
 
 
+def _build_agentic_search_fence_hook() -> Any:
+    """B2：同轮拦截第二次相似 agentic_search"""
+    from dead_loop_detector import AgenticSearchTurnFenceHook
+
+    nb_cfg = get_nanobot_agent_config()
+    fence_prompts = (
+        agent_tools.load_operations_agent_prompts().get("agentic_search_fence") or {}
+    )
+    return AgenticSearchTurnFenceHook(
+        enabled=bool(nb_cfg.get("agentic_search_once_per_turn", True)),
+        similarity_threshold=float(nb_cfg.get("agentic_search_once_similarity", 0.85)),
+        blocked_message=str(fence_prompts.get("blocked_message", "")),
+    )
+
+
+def _build_external_fetch_fence_hook() -> Any:
+    """W2/W4：同轮外链抓取围栏 + 天气证据够用停工具提示"""
+    from dead_loop_detector import ExternalFetchTurnFenceHook
+
+    nb_cfg = get_nanobot_agent_config()
+    fence_prompts = (
+        agent_tools.load_operations_agent_prompts().get("weather_fetch_fence") or {}
+    )
+    return ExternalFetchTurnFenceHook(
+        enabled=bool(nb_cfg.get("external_fetch_once_per_turn", True)),
+        evidence_stop_hint=str(fence_prompts.get("evidence_stop_hint", "")),
+    )
+
+
 def _make_trace_hook(builder: ExecutionTraceBuilder) -> Any:
     from nanobot.agent import AgentHook
     from nanobot.agent.hook import CompositeHook
@@ -712,7 +742,147 @@ def _make_trace_hook(builder: ExecutionTraceBuilder) -> Any:
             AgentHook.__init__(self)
             TraceCaptureHook.__init__(self, builder)
 
-    return CompositeHook([_Hook(), _build_dead_loop_hook()])
+    return CompositeHook([_Hook(), *_build_gateway_agent_hooks()])
+
+
+def _build_tool_fencing_hook() -> Any:
+    from prompt_guard import build_tool_result_fencing_hook
+
+    return build_tool_result_fencing_hook()
+
+
+def _build_langfuse_iteration_hook() -> Any:
+    """每轮 Agent 迭代打开 Langfuse span，使 nanobot LLM generation 挂到 agent_turn trace。"""
+    from nanobot.agent.hook import AgentHook, AgentHookContext
+    from nanobot_config import _start_langfuse_span, is_langfuse_enabled
+
+    class LangfuseIterationHook(AgentHook):
+        def __init__(self) -> None:
+            self._span_ctx: Any = None
+
+        async def before_iteration(self, context: AgentHookContext) -> None:
+            if not is_langfuse_enabled():
+                return
+            self._span_ctx = _start_langfuse_span(f"agent_iteration_{context.iteration}")
+            self._span_ctx.__enter__()
+
+        async def after_iteration(self, context: AgentHookContext) -> None:
+            if self._span_ctx is not None:
+                self._span_ctx.__exit__(None, None, None)
+                self._span_ctx = None
+
+    return LangfuseIterationHook()
+
+
+def _build_gateway_agent_hooks() -> list[Any]:
+    """Gateway AgentLoop 全局 Hook（与 Web 流式 Hook 中业务 Hook 对齐）"""
+    from nanobot_config import is_langfuse_enabled, is_log_qa_enabled
+
+    hooks: list[Any] = [
+        _build_dead_loop_hook(),
+        _build_agentic_search_fence_hook(),
+        _build_external_fetch_fence_hook(),
+        _build_tool_fencing_hook(),
+    ]
+    if is_langfuse_enabled():
+        hooks.append(_build_langfuse_iteration_hook())
+    if is_log_qa_enabled():
+        hooks.insert(0, _build_pipeline_trace_hook())
+    return hooks
+
+
+def _build_pipeline_trace_hook() -> Any:
+    """Gateway 全流程节点日志 Hook"""
+    from nanobot.agent.hook import AgentHook, AgentHookContext, AgentRunHookContext
+
+    class PipelineTraceHook(AgentHook):
+        async def before_run(self, context: AgentRunHookContext) -> None:
+            pipeline_trace("agent.run.start", msg_count=len(context.messages))
+
+        async def before_iteration(self, context: AgentHookContext) -> None:
+            pipeline_trace(
+                "agent.iteration.start",
+                iteration=context.iteration,
+                session_key=context.session_key,
+            )
+
+        async def before_execute_tools(self, context: AgentHookContext) -> None:
+            names = [call.name for call in context.tool_calls]
+            pipeline_trace(
+                "agent.tools.start",
+                iteration=context.iteration,
+                session_key=context.session_key,
+                tools=",".join(names),
+            )
+
+        async def after_iteration(self, context: AgentHookContext) -> None:
+            if context.tool_calls:
+                result_chars = sum(len(str(item)) for item in context.tool_results)
+                pipeline_trace(
+                    "agent.tools.done",
+                    iteration=context.iteration,
+                    session_key=context.session_key,
+                    result_chars=result_chars,
+                    stop_reason=context.stop_reason,
+                )
+            elif context.response is not None:
+                pipeline_trace(
+                    "agent.llm.response",
+                    iteration=context.iteration,
+                    session_key=context.session_key,
+                    content_len=len(context.response.content or ""),
+                    stop_reason=context.stop_reason,
+                )
+
+        async def after_run(self, context: AgentRunHookContext) -> None:
+            pipeline_trace(
+                "agent.run.done",
+                stop_reason=context.stop_reason,
+                tools=",".join(context.tools_used),
+                reply_len=len(context.final_content or ""),
+                error=context.error,
+            )
+            from nanobot_config import is_langfuse_enabled
+
+            if is_langfuse_enabled() and context.final_content:
+                from langfuse import get_client
+
+                get_client().update_current_span(
+                    output={"reply": context.final_content},
+                )
+
+        async def on_error(self, context: AgentRunHookContext) -> None:
+            pipeline_trace(
+                "agent.run.error",
+                stop_reason=context.stop_reason,
+                error=str(context.exception or context.error or ""),
+            )
+
+    return PipelineTraceHook()
+
+
+def _patch_agent_runner_dead_loop_abort() -> Any:
+    """Gateway：DeadLoopAbort 转为正常回复，避免 generic error"""
+    from copy import deepcopy
+
+    from dead_loop_detector import DeadLoopAbort
+    from nanobot.agent.runner import AgentRunResult, AgentRunner
+
+    original_run = AgentRunner.run
+
+    async def _run(self: Any, spec: Any) -> Any:
+        try:
+            return await original_run(self, spec)
+        except DeadLoopAbort as exc:
+            pipeline_trace("agent.run.dead_loop_abort", message=exc.user_message)
+            return AgentRunResult(
+                final_content=exc.user_message,
+                messages=deepcopy(spec.initial_messages),
+                stop_reason="dead_loop_abort",
+            )
+
+    AgentRunner.run = _run  # type: ignore[method-assign]
+    return original_run
 
 
 def _empty_trace_html() -> str:
@@ -745,13 +915,13 @@ def create_nanobot():
     return bot
 
 
-async def stream_agent_turn(
+async def _stream_agent_turn_impl(
     bot: Any,
     message: str,
     session_key: str,
     builder: ExecutionTraceBuilder | None = None,
 ) -> AsyncIterator[tuple[str, str]]:
-    """流式执行一轮对话，yield (assistant_content, trace_html)"""
+    """流式执行一轮对话（内部实现），yield (assistant_content, trace_html)"""
     from nanobot import (
         STREAM_EVENT_RUN_COMPLETED,
         STREAM_EVENT_RUN_FAILED,
@@ -763,17 +933,48 @@ async def stream_agent_turn(
     )
 
     builder = builder or ExecutionTraceBuilder(message)
-    need_amap = agent_tools.requires_amap_mcp(message)
-    forbid_amap = agent_tools.forbids_amap_mcp(message)
-    if need_amap:
+
+    if str(AGENT_DIR) not in sys.path:
+        sys.path.insert(0, str(AGENT_DIR))
+
+    inbound = agent_tools.prepare_guarded_inbound_message(
+        message, session_key=session_key
+    )
+    if inbound.block_reply:
+        blocked = agent_tools.format_user_visible_reply(inbound.block_reply)
+        builder.mark_done()
+        yield blocked, builder.render_html()
+        return
+
+    # 漏斗高分：通知 agentic_search 可跳过 structured_rewrite
+    try:
+        from intent_rules import set_turn_funnel_hint
+
+        set_turn_funnel_hint(
+            skip_as_rewrite=bool(getattr(inbound, "skip_as_rewrite", False)),
+            as_intent=str(getattr(inbound, "as_intent", "") or ""),
+            enriched_question=str(getattr(inbound, "enriched_question", "") or ""),
+        )
+    except Exception:
+        pass
+
+    # W6：纯天气快路径，跳过多轮 Agent 工具循环
+    weather_q = getattr(inbound, "enriched_question", None) or message
+    weather_reply = await agent_tools.try_pure_weather_fast_path(weather_q)
+    if weather_reply is not None:
+        final = agent_tools.format_user_visible_reply(weather_reply)
+        builder.set_tools_used(["weather_fast_path"])
+        builder.set_current_step("天气快路径已完成")
+        builder.mark_done()
+        yield final, builder.render_html()
+        return
+
+    if inbound.need_amap_mcp:
         await bot._loop._connect_mcp()
 
-    if need_amap:
-        pass_message = agent_tools.augment_message_for_amap(message)
-    elif forbid_amap:
-        pass_message = agent_tools.augment_message_ops_no_amap(message)
-    else:
-        pass_message = message
+    pass_message = inbound.pass_message
+    need_amap = inbound.need_amap_mcp
+    forbid_amap = agent_tools.forbids_amap_mcp(message)
     amap_retries = 0
     final_content = ""
     dead_loop_aborted = False
@@ -855,10 +1056,11 @@ async def stream_agent_turn(
         if dead_loop_aborted:
             break
 
-        if (
-            not need_amap
-            or agent_tools.amap_tool_was_used(builder.tools_used_names, builder.tools)
-            or amap_retries >= agent_tools.MAX_AMAP_ENFORCE_RETRIES
+        if not agent_tools.should_retry_amap_enforcement(
+            need_amap=need_amap,
+            tools_used=builder.tools_used_names,
+            amap_retries=amap_retries,
+            tools=builder.tools,
         ):
             break
 
@@ -869,6 +1071,23 @@ async def stream_agent_turn(
     builder.finalize_running_tools()
     builder.mark_done()
     yield final_content, builder.render_html()
+
+
+async def stream_agent_turn(
+    bot: Any,
+    message: str,
+    session_key: str,
+    builder: ExecutionTraceBuilder | None = None,
+) -> AsyncIterator[tuple[str, str]]:
+    """流式执行一轮对话，yield (assistant_content, trace_html)"""
+    from nanobot_config import agent_turn_context, is_langfuse_enabled
+
+    builder = builder or ExecutionTraceBuilder(message)
+    with agent_turn_context(message, session_id=session_key if is_langfuse_enabled() else None):
+        async for chunk in _stream_agent_turn_impl(
+            bot, message, session_key, builder=builder
+        ):
+            yield chunk
 
 
 async def run_agent_stream(
@@ -938,15 +1157,38 @@ def _load_prompt_suggestions() -> list[str]:
 def run_gradio(bot: Any, host: str, port: int) -> None:
     """Gradio Web 界面"""
     import gradio as gr
+    import uuid
 
-    session_key = SESSION_KEY_WEB
     suggestions = _load_prompt_suggestions()
 
-    async def respond(message: str, history: list[dict[str, str]] | None):
+    def _web_session_key(request: gr.Request | None = None) -> str:
+        """按浏览器会话隔离，避免 web:default 串话。"""
+        try:
+            headers = getattr(request, "headers", None) or {}
+            cookie = str(headers.get("cookie") or headers.get("Cookie") or "")
+            # 优先 Gradio session hash
+            session_hash = str(getattr(request, "session_hash", "") or "").strip()
+            if session_hash:
+                return f"web:{session_hash}"
+            if "gradio_session" in cookie:
+                for part in cookie.split(";"):
+                    part = part.strip()
+                    if part.startswith("gradio_session="):
+                        return f"web:{part.split('=', 1)[1][:64]}"
+        except Exception:
+            pass
+        return f"web:{uuid.uuid4().hex[:16]}"
+
+    async def respond(
+        message: str,
+        history: list[dict[str, str]] | None,
+        request: gr.Request | None = None,
+    ):
         if not message.strip():
             yield history or [], _empty_trace_html()
             return
 
+        session_key = _web_session_key(request)
         history = list(history or [])
         history.append({"role": "user", "content": message})
         placeholder = {"role": "assistant", "content": "思考中..."}
@@ -1040,6 +1282,12 @@ async def _dingtalk_busy_reply_if_active(agent: Any, msg: Any, effective_key: st
         return False
     meta = dict(msg.metadata or {})
     eta = agent_tools.dingtalk_busy_remaining_seconds(effective_key, agent=agent)
+    pipeline_trace(
+        "dingtalk.inbound.busy_skip",
+        session_key=effective_key,
+        question=raw,
+        eta=eta,
+    )
     await agent.bus.publish_outbound(
         OutboundMessage(
             channel=msg.channel,
@@ -1067,6 +1315,12 @@ def _patch_dingtalk_channel_group_quote_reply() -> Any:
 
     async def _send_with_group_quote(self: Any, msg: OutboundMessage) -> None:
         meta = dict(msg.metadata or {})
+        pipeline_trace(
+            "dingtalk.outbound.send",
+            chat_id=msg.chat_id,
+            content_len=len(msg.content or ""),
+            sender_id=str(meta.get("sender_id") or ""),
+        )
         wrapped = agent_tools.wrap_dingtalk_outbound_content(
             msg.content,
             chat_id=msg.chat_id,
@@ -1075,9 +1329,45 @@ def _patch_dingtalk_channel_group_quote_reply() -> Any:
         if wrapped != msg.content:
             msg = replace(msg, content=wrapped, metadata={**meta, "_dingtalk_quote_applied": True})
         await original_send(self, msg)
+        pipeline_trace(
+            "dingtalk.outbound.sent",
+            chat_id=msg.chat_id,
+            content_len=len(msg.content or ""),
+        )
 
     DingTalkChannel.send = _send_with_group_quote  # type: ignore[method-assign]
     return original_send
+
+
+def _patch_message_bus_pipeline_trace() -> tuple[Any, Any]:
+    """MessageBus 入站/出站队列节点日志"""
+    from nanobot.bus.queue import MessageBus
+
+    original_publish_inbound = MessageBus.publish_inbound
+    original_publish_outbound = MessageBus.publish_outbound
+
+    async def _publish_inbound(self: Any, msg: Any) -> None:
+        if getattr(msg, "channel", None) == "dingtalk":
+            pipeline_trace(
+                "dingtalk.inbound.queued",
+                chat_id=msg.chat_id,
+                sender_id=msg.sender_id,
+                question=str(getattr(msg, "content", "") or "").strip(),
+            )
+        await original_publish_inbound(self, msg)
+
+    async def _publish_outbound(self: Any, msg: Any) -> None:
+        if getattr(msg, "channel", None) == "dingtalk":
+            pipeline_trace(
+                "dingtalk.outbound.queued",
+                chat_id=msg.chat_id,
+                content_len=len(getattr(msg, "content", "") or ""),
+            )
+        await original_publish_outbound(self, msg)
+
+    MessageBus.publish_inbound = _publish_inbound  # type: ignore[method-assign]
+    MessageBus.publish_outbound = _publish_outbound  # type: ignore[method-assign]
+    return original_publish_inbound, original_publish_outbound
 
 
 def _patch_agent_loop_for_dingtalk_single_turn() -> tuple[Any, Any]:
@@ -1098,10 +1388,26 @@ def _patch_agent_loop_for_dingtalk_single_turn() -> tuple[Any, Any]:
 
         session_key = self._effective_session_key(msg)
         scope_key = agent_tools.dingtalk_busy_scope_key(msg.channel, msg.chat_id, msg.sender_id)
+        original_question = str(msg.content or "").strip()
+        pipeline_trace(
+            "dingtalk.dispatch.start",
+            session_key=session_key,
+            scope_key=scope_key,
+            chat_id=msg.chat_id,
+            sender_id=msg.sender_id,
+            question=original_question,
+        )
         acquired = await _dingtalk_single_chat_gate.try_acquire(scope_key)
         if not acquired:
             meta = dict(msg.metadata or {})
             eta = agent_tools.dingtalk_busy_remaining_seconds(session_key, agent=self)
+            pipeline_trace(
+                "dingtalk.dispatch.busy",
+                session_key=session_key,
+                scope_key=scope_key,
+                eta=eta,
+                question=original_question,
+            )
             await self.bus.publish_outbound(
                 OutboundMessage(
                     channel=msg.channel,
@@ -1118,12 +1424,115 @@ def _patch_agent_loop_for_dingtalk_single_turn() -> tuple[Any, Any]:
             return
 
         meta = dict(msg.metadata or {})
-        meta["dingtalk_quote_question"] = str(msg.content or "").strip()
-        msg = dataclasses.replace(msg, metadata=meta)
-        agent_tools.start_dingtalk_turn(session_key, msg.content)
+        meta["dingtalk_quote_question"] = original_question
+        inbound = agent_tools.prepare_guarded_inbound_message(
+            original_question, session_key=session_key
+        )
+        if inbound.block_reply:
+            pipeline_trace(
+                "dingtalk.dispatch.blocked",
+                session_key=session_key,
+                question=original_question,
+            )
+            await self.bus.publish_outbound(
+                OutboundMessage(
+                    channel=msg.channel,
+                    chat_id=msg.chat_id,
+                    content=agent_tools.wrap_dingtalk_outbound_content(
+                        inbound.block_reply,
+                        chat_id=msg.chat_id,
+                        sender_name=str(meta.get("sender_name") or ""),
+                        question=original_question,
+                        metadata=meta,
+                    ),
+                    metadata={**meta, "_dingtalk_quote_applied": True},
+                )
+            )
+            await _dingtalk_single_chat_gate.release(scope_key)
+            return
+
         try:
-            return await original_dispatch(self, msg)
+            from intent_rules import set_turn_funnel_hint
+
+            set_turn_funnel_hint(
+                skip_as_rewrite=bool(getattr(inbound, "skip_as_rewrite", False)),
+                as_intent=str(getattr(inbound, "as_intent", "") or ""),
+                enriched_question=str(getattr(inbound, "enriched_question", "") or ""),
+            )
+        except Exception:
+            pass
+
+        # W6：钉钉纯天气快路径
+        weather_q = getattr(inbound, "enriched_question", None) or original_question
+        weather_reply = await agent_tools.try_pure_weather_fast_path(weather_q)
+        if weather_reply is not None:
+            pipeline_trace(
+                "dingtalk.dispatch.weather_fast_path",
+                session_key=session_key,
+                question=original_question,
+            )
+            await self.bus.publish_outbound(
+                OutboundMessage(
+                    channel=msg.channel,
+                    chat_id=msg.chat_id,
+                    content=agent_tools.wrap_dingtalk_outbound_content(
+                        weather_reply,
+                        chat_id=msg.chat_id,
+                        sender_name=str(meta.get("sender_name") or ""),
+                        question=original_question,
+                        metadata=meta,
+                    ),
+                    metadata={**meta, "_dingtalk_quote_applied": True},
+                )
+            )
+            await _dingtalk_single_chat_gate.release(scope_key)
+            return
+
+        if inbound.need_amap_mcp:
+            pipeline_trace("dingtalk.dispatch.connect_mcp", session_key=session_key)
+            await self._connect_mcp()
+
+        msg = dataclasses.replace(msg, content=inbound.pass_message, metadata=meta)
+        agent_tools.start_dingtalk_turn(session_key, original_question)
+        pipeline_trace(
+            "dingtalk.turn.start",
+            session_key=session_key,
+            need_amap_mcp=inbound.need_amap_mcp,
+            eta=agent_tools.estimate_dingtalk_query_seconds(original_question),
+            question=original_question,
+        )
+        try:
+            from nanobot_config import agent_turn_context, is_langfuse_enabled
+
+            with agent_turn_context(
+                original_question,
+                session_id=session_key if is_langfuse_enabled() else None,
+            ):
+                pass_message = inbound.pass_message
+                need_amap = inbound.need_amap_mcp
+                current_msg = dataclasses.replace(msg, content=pass_message, metadata=meta)
+                amap_retries = 0
+                while True:
+                    await original_dispatch(self, current_msg)
+                    if not agent_tools.should_retry_amap_enforcement(
+                        need_amap=need_amap,
+                        tools_used=agent_tools.tools_used_in_latest_turn(self, session_key),
+                        amap_retries=amap_retries,
+                        tools=self.tools,
+                    ):
+                        break
+                    amap_retries += 1
+                    pipeline_trace(
+                        "dingtalk.turn.amap_retry",
+                        session_key=session_key,
+                        retry=amap_retries,
+                    )
+                    current_msg = dataclasses.replace(
+                        current_msg,
+                        content=agent_tools.build_amap_retry_message(),
+                    )
         finally:
+            pipeline_trace("dingtalk.turn.end", session_key=session_key, question=original_question)
             agent_tools.clear_dingtalk_turn(session_key)
             await _dingtalk_single_chat_gate.release(scope_key)
 
@@ -1153,6 +1562,14 @@ def _patch_agent_loop_for_dingtalk_single_turn() -> tuple[Any, Any]:
 
                 raw = msg.content.strip()
                 effective_key = self._effective_session_key(msg)
+                if msg.channel == "dingtalk":
+                    pipeline_trace(
+                        "dingtalk.inbound.received",
+                        session_key=effective_key,
+                        chat_id=msg.chat_id,
+                        sender_id=msg.sender_id,
+                        question=raw,
+                    )
                 if await agent_context.handle_runtime_control(self, msg, self.tools):
                     continue
                 if self.commands.is_priority(raw):
@@ -1242,10 +1659,13 @@ def run_gateway(
     )
 
     original_from_config = AgentLoop.from_config.__func__
+    original_agent_runner_run = _patch_agent_runner_dead_loop_abort()
 
     @classmethod
     def _from_config_with_operations_tools(cls, config: Any, bus: Any, **extra: Any) -> Any:
-        agent = original_from_config(cls, config, bus, **extra)
+        hooks = list(extra.pop("hooks", None) or [])
+        hooks.extend(_build_gateway_agent_hooks())
+        agent = original_from_config(cls, config, bus, hooks=hooks, **extra)
         names = agent_tools.register_operations_tools(agent.tools)
         print(f"已注册运营工具: {', '.join(names)}", flush=True)
         return agent
@@ -1253,6 +1673,12 @@ def run_gateway(
     AgentLoop.from_config = _from_config_with_operations_tools  # type: ignore[method-assign]
     original_dispatch, original_run = _patch_agent_loop_for_dingtalk_single_turn()
     original_dingtalk_send = _patch_dingtalk_channel_group_quote_reply()
+    from nanobot_config import is_log_qa_enabled
+
+    original_publish_inbound: Any = None
+    original_publish_outbound: Any = None
+    if is_log_qa_enabled():
+        original_publish_inbound, original_publish_outbound = _patch_message_bus_pipeline_trace()
     try:
         from nanobot.config.loader import resolve_config_env_vars, set_config_path
 
@@ -1261,12 +1687,19 @@ def run_gateway(
         print("Gateway 启动中（钉钉等通道）...", flush=True)
         _run_gateway(config, port=port)
     finally:
+        from nanobot.bus.queue import MessageBus
         from nanobot.channels.dingtalk import DingTalkChannel
 
+        if original_publish_inbound is not None and original_publish_outbound is not None:
+            MessageBus.publish_inbound = original_publish_inbound  # type: ignore[method-assign]
+            MessageBus.publish_outbound = original_publish_outbound  # type: ignore[method-assign]
         DingTalkChannel.send = original_dingtalk_send  # type: ignore[method-assign]
         AgentLoop._dispatch = original_dispatch  # type: ignore[method-assign]
         AgentLoop.run = original_run  # type: ignore[method-assign]
         AgentLoop.from_config = classmethod(original_from_config)  # type: ignore[method-assign]
+        from nanobot.agent.runner import AgentRunner
+
+        AgentRunner.run = original_agent_runner_run  # type: ignore[method-assign]
 
 
 async def _shutdown_bot(bot: Any) -> None:

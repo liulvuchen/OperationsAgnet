@@ -1,0 +1,240 @@
+# 项目全局配置（TOML 管配置，YAML 管长文本 prompt）
+
+# 允许参与训练与查询的业务表（fetch_table_ddls 仅拉取这些表的 DDL）
+business_tables = [
+    "order_product_item",
+    "order_after_sales",
+    "order_problem",
+    "data_import_log",
+]
+
+# 历史 SQL 样例已外置到 config/sql_examples.yaml（方案 B NL-SQL 样例库）
+# 保留空数组占位，实际加载优先读 sql_examples.yaml
+sample_sql_pairs = []
+
+# 命令行 demo 默认示例问题
+[demo]
+example_question = "查询订单号 1902125673135767127 的商品名称、实付销售额、退款原因和问题描述"
+
+# rag_qa 模块（data/rag/rag_qa.py）
+[rag_qa]
+default_store_id = "29800447"
+embedding_model = "D:/dev/models/BAAI/bge-m3"
+embedding_dim = 1024
+normalize_embeddings = true
+# 建库 Embedding 批大小；64 约 4GB 内存，128 约 6~8GB，OOM 时可改回 64
+batch_size = 128
+rerank_model = "D:/dev/models/BAAI/bge-reranker-base"
+rerank_batch_size = 16
+hybrid_alpha = 0.5
+retrieve_k = 20
+top_k = 5
+lancedb_path = "data/rag/lancedb_data"
+faiss_index_path = "data/rag/faiss_index"
+scan_root = "美团"
+scan_exclude = ["美团/订单数据"]
+build_stages = [
+    "美团/交易数据",
+    "美团/商品数据/商品分类销售",
+    "美团/商品数据/商品销售",
+    "美团/服务数据",
+    "美团/流量数据",
+    "美团/商品列表.xlsx",
+]
+score_threshold = 0.0
+max_context_tokens = 6000
+parent_recall_enabled = true
+# LLM（AGICTO 接口）；凭证从环境变量读取，与 at/DEV_AGI进行LLM请求.py 一致
+# DEV_AGI_API_KEY、DEV_AGI_URL
+llm_model = "qwen3.7-plus"
+# 主 Agent tool_loop（iteration>=1 成文）专用；turn1 规划仍用上方 llm_model
+main_agent_tool_loop_model = "qwen-flash"
+# Text-to-SQL（vanna）专用模型；RAG 成文仍用上方 llm_model
+sql_llm_model = "qwen-flash"
+# classify / structured_rewrite / 单句改写 / guard 专用（agentic_classify|agentic_rewrite|guard_classify）
+agentic_llm_model = "qwen-flash"
+# 意图漏斗上下文层轻量分类（延续 vs 新意图）；profile: intent_context_classify
+intent_context_model = "qwen-turbo"
+xlsx_header_row = 1
+xlsx_data_start_row = 3
+
+# 渐进置信度意图漏斗（方案二）
+[intent_funnel]
+enabled = true
+rule_high = 0.92
+rule_mid = 0.55
+context_high = 0.85
+embedding_enabled = true
+# 语义相似度复用 [rag_qa].embedding_model（本地 bge-m3），不用云端 embedding
+similarity_threshold = 0.82
+
+[rag_qa.store]
+store_name = "鲸条甄选超市（大居店）"
+store_id = "29800447"
+store_city = "上海"
+
+# Agentic Search 编排器（agent/agentic_search.py）
+[agentic_search]
+max_rag_attempts = 3
+# C′：同一 execute_worker 对外仍一轮 query_database；列名非法时在其内部纠错
+max_sql_attempts = 1
+# B4：列名白名单失败后在 Text-to-SQL 内再生成次数（不含首次）
+sql_column_refine_attempts = 1
+max_planner_calls = 2
+rerank_threshold = 0.35
+top_k = 5
+retrieve_k = 20
+top_k_boost = 8
+retrieve_k_boost = 30
+parallel_mixed = true
+use_llm_classify = true
+# 方案二：检索前结构化改写（rag_query / sql_query 双轨），LangGraph 编排
+structured_rewrite = true
+langgraph_enabled = true
+normalize_rewrite = true
+
+# vanna_sql 模块（data/sql/sql_vanna.py）
+[vanna_sql]
+db_user = "root"
+db_password = ""
+db_host = "127.0.0.1:3306"
+db_name = "operationsdb"
+embedding_model = "D:/dev/models/BAAI/bge-m3"
+vanna_debug = false
+allow_llm_see_data = false
+# B：SQL 生成路径独立 max_tokens（与主 Agent 8192 解耦），压缩 completion 长度
+sql_max_tokens = 512
+# SQL 路径关闭 Qwen 思考链（经 extra_body.enable_thinking 下发；默认 false）
+sql_enable_thinking = false
+# 方案 B：LanceDB sql 表召回条数 / Prompt few-shot 上限
+n_results_sql = 4
+max_sql_few_shot = 4
+# AGICTO 接口；凭证从环境变量读取，与 at/DEV_AGI进行LLM请求.py 一致
+# DEV_AGI_API_KEY、DEV_AGI_URL
+
+# 美团运营 AI 助手（agent/meituan_assistant.py，nanobot + Gradio）
+[nanobot_agent]
+workspace = "agent/nanobot_workspace"
+timezone = "Asia/Shanghai"
+bot_name = "美团运营AI助手"
+temperature = 0.1
+max_tokens = 8192
+dream_enabled = true
+restrict_to_workspace = true
+gradio_host = "127.0.0.1"
+gradio_port = 7860
+gateway_port = 18790
+# 全流程 QA 日志（控制台 [PIPELINE] 前缀，见 agent/nanobot_config.py pipeline_trace）
+isLogQA = true
+# nanobot AgentLoop 跨会话最大并行请求数（同 session 仍串行）；<=0 表示不限制
+max_concurrent_requests = 5
+# 死循环检测（agent/dead_loop_detector.py）
+dead_loop_enabled = true
+dead_loop_similarity_threshold = 0.85
+dead_loop_window = 3
+# B2：同一 agent_turn 内相似 agentic_search 只允许一次
+agentic_search_once_per_turn = true
+agentic_search_once_similarity = 0.85
+# W2：同一 agent_turn 内相同 web_fetch/exec 目标只允许一次
+external_fetch_once_per_turn = true
+# W6：纯天气走服务端 wttr + 一层润色，跳过多轮 Agent
+weather_fast_path_enabled = true
+# W5：会话历史与 idle 压缩（写入 nanobot_config.json）
+idle_compact_after_minutes = 10
+max_session_messages = 40
+max_tool_result_chars = 8000
+context_window_tokens = 32000
+
+# nanobot gateway 通道（生成 agent/nanobot_config.json -> channels）
+[nanobot_agent.channels]
+# 不在用户可见回复中展示工具调用行（如 agentic_search("...")、$ curl ...）；详情见右侧「执行过程」
+send_tool_hints = false
+send_max_retries = 1
+
+# 钉钉 Stream 机器人；client_secret 优先读环境变量 DINGTALK_CLIENT_SECRET
+[nanobot_agent.dingtalk]
+enabled = true
+client_id = "ding61ujl41cecj0ee63"
+client_secret = "7uFDoeo1ZAO25ridviaCLvIDcfZyB-I7AHaV9x6_6RabSvl6xzChw9EJ4WuCPgoR"
+allow_from = ["036827205221147129"]
+group_user_isolation = true
+
+# 提示词注入防护（agent/prompt_guard.py）
+[nanobot_agent.prompt_guard]
+enabled = true
+llm_guard_enabled = false
+# 仅 medium_risk 入站时启用 guard_classify（qwen-flash）
+medium_risk_llm = true
+# 同会话短时越狱/泄密命中次数达到后升级 block
+abuse_threshold = 3
+scan_tool_results = true
+
+# 请求时 Prompt 压缩（agent/prompt_runtime.py）
+[prompt_runtime]
+enabled = true
+[prompt_runtime.max_system_chars]
+classify = 800
+rewrite = 2500
+rag_answer = 1200
+sql_generate = 1500
+sql_refine = 1200
+main_agent_turn1 = 6000
+main_agent_tool_loop = 2800
+main_agent_dingtalk_group = 2200
+guard_classify = 1200
+intent_context_classify = 800
+weather_polish = 1600
+[prompt_runtime.max_tool_chars]
+default = 8000
+main_agent_tool_loop = 6000
+main_agent_dingtalk_group = 3500
+
+# 单条 prompt 体积门禁（字符数）；不限制 prompt.yaml 总行数
+# default = 未单独配置的叶节点上限；过长须拆块或写 *_compact
+[prompt_runtime.max_prompt_block_chars]
+default = 1200
+"_shared.routing_table" = 800
+"operations_agent.system_prompt" = 600
+"operations_agent.cot_protocol" = 800
+"operations_agent.response_guidelines" = 600
+"operations_agent.response_guidelines_compact" = 400
+"rag_qa.system_prompt" = 500
+"sql_system_prompt" = 500
+"sql_system_prompt_compact" = 400
+"sql_prompt_schema" = 500
+"table_documentation" = 1200
+"agentic_search.rewrite_structured_prompt" = 1800
+"agentic_search.rewrite_structured_prompt_compact" = 400
+"agentic_search.classify_prompt" = 400
+"agentic_search.rewrite_sql_prompt" = 400
+"agentic_search.refine_sql_prompt" = 400
+"operations_agent.weather_polish_system" = 700
+"operations_agent.weather_polish_user_template" = 200
+
+# 关键 prompt 下限：防过度裁剪导致模型看不懂意图
+[prompt_runtime.min_prompt_block_chars]
+"_shared.routing_table" = 200
+"operations_agent.system_prompt_compact" = 50
+"operations_agent.cot_protocol" = 200
+"operations_agent.cot_protocol_compact" = 30
+"operations_agent.anti_hallucination_rules" = 40
+"rag_qa.system_prompt_compact" = 40
+"sql_system_prompt_compact" = 80
+"agentic_search.classify_prompt_compact" = 40
+"agentic_search.rewrite_structured_prompt_compact" = 80
+
+# MCP 服务（stdio）；写入 agent/nanobot_config.json -> tools.mcpServers
+[nanobot_agent.mcp_servers.amap-maps]
+command = "npx"
+args = ["-y", "@amap/amap-maps-mcp-server"]
+# 优先读环境变量 AMAP_MAPS_API_KEY，未设置时使用下方默认值
+api_key_env = "AMAP_MAPS_API_KEY"
+api_key = "b063da63f655d757b8b5c3faa8aeb431"
+
+# Langfuse 可观测（agent/nanobot_config.py 读取；不创建 .env）
+[langfuse]
+# true 开启 / false 关闭
+enabled = true
+secret_key = "sk-lf-1a07d574-d834-4214-b1a5-582a87463d29"
+public_key = "pk-lf-8a439457-dd20-4838-836d-0a3eaad9a254"
+base_url = "https://cloud.langfuse.com"

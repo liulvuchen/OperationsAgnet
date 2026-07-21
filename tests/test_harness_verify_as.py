@@ -16,9 +16,13 @@ from harness.verify.agentic_search import (
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 AS_PATH = PROJECT_ROOT / "agent" / "agentic_search.py"
+AGENT_DIR = PROJECT_ROOT / "agent"
 
 
 def _load_as():
+    agent_dir = str(AGENT_DIR)
+    if agent_dir not in sys.path:
+        sys.path.insert(0, agent_dir)
     spec = importlib.util.spec_from_file_location("agentic_search_harness", AS_PATH)
     mod = importlib.util.module_from_spec(spec)
     sys.modules["agentic_search_harness"] = mod

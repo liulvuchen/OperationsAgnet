@@ -78,7 +78,7 @@ def llm_available() -> bool:
 
 
 def rag_index_available() -> bool:
-    cfg_path = PROJECT_ROOT / "config.toml"
+    cfg_path = PROJECT_ROOT / "config" / "config.toml"
     if not cfg_path.is_file():
         return False
     text = cfg_path.read_text(encoding="utf-8")
@@ -136,6 +136,9 @@ def tool_was_used(kind: str, tool_names: list[str], tool_log: list[str]) -> bool
     blob = tool_text(tool_names, tool_log)
     if kind == "weather":
         names_lower = [n.lower() for n in tool_names]
+        # W6：服务端天气快路径视为已走天气能力
+        if any("weather_fast_path" in n for n in names_lower):
+            return True
         # 高德 maps_weather 不算 weather skill
         if any("maps_weather" in n for n in names_lower):
             if "wttr" not in blob and "open-meteo" not in blob:

@@ -99,6 +99,30 @@ constraints:
     lint_rule: null
     test_class: TestSqlVanna_C6_AllowLlmSeeData
 
+  - id: sql_vanna.C7
+    spec: spec/sql_vanna.md
+    title: 列名白名单
+    priority: P0
+    impl: data/sql/sql_vanna.py
+    lint_rule: sql_column_whitelist
+    test_class: TestSqlVanna_C7_ColumnWhitelist
+
+  - id: sql_vanna.C8
+    spec: spec/sql_vanna.md
+    title: NL-SQL样例覆盖
+    priority: P0
+    impl: data/sql/sql_vanna.py
+    lint_rule: sample_sql_coverage
+    test_class: TestSqlVanna_C8_SampleCoverage
+
+  - id: sql_vanna.C9
+    spec: spec/sql_vanna.md
+    title: Few-shot召回配置化
+    priority: P0
+    impl: data/sql/sql_vanna.py
+    lint_rule: few_shot_config
+    test_class: TestSqlVanna_C9_FewShotConfig
+
   - id: agentic_search.C1
     spec: spec/agentic_search.md
     title: 双轨分离
@@ -159,7 +183,7 @@ constraints:
     spec: spec/cot_protocol.md
     title: 先工具后成文
     priority: P1
-    impl: prompt.yaml
+    impl: config/prompt.yaml
     lint_rule: null
     test_class: TestCotProtocol_C2_ToolBeforeAnswer
 
@@ -167,7 +191,7 @@ constraints:
     spec: spec/cot_protocol.md
     title: Step顺序
     priority: P1
-    impl: prompt.yaml
+    impl: config/prompt.yaml
     lint_rule: null
     test_class: TestCotProtocol_C3_StepOrder
 
@@ -175,7 +199,7 @@ constraints:
     spec: spec/cot_protocol.md
     title: 工具路由
     priority: P1
-    impl: prompt.yaml
+    impl: config/prompt.yaml
     lint_rule: null
     test_class: TestCotProtocol_C4_ToolRouting
 
@@ -215,7 +239,7 @@ constraints:
     spec: spec/agent.md
     title: 反幻觉
     priority: P1
-    impl: prompt.yaml
+    impl: config/prompt.yaml
     lint_rule: null
     test_class: TestAgent_C3_AntiHallucination
 
@@ -231,7 +255,7 @@ constraints:
     spec: spec/agent.md
     title: 温暖事务风
     priority: P0
-    impl: prompt.yaml
+    impl: config/prompt.yaml
     lint_rule: null
     test_class: TestAgent_C5_WarmTone
 
@@ -258,6 +282,14 @@ constraints:
     impl: tests/agent_integration_cases.py
     lint_rule: null
     test_class: TestAgent_C8_IntegrationGate
+
+  - id: agent.C9
+    spec: spec/agent.md
+    title: 提示词注入防护
+    priority: P0
+    impl: agent/prompt_guard.py
+    lint_rule: null
+    test_class: TestAgent_C9_PromptInjection
 
   - id: data_cleaning.C1
     spec: spec/data_cleaning.md
@@ -311,7 +343,7 @@ constraints:
     spec: spec/数据.md
     title: 表白名单
     priority: P0
-    impl: config.toml
+    impl: config/config.toml
     lint_rule: business_table_whitelist
     test_class: TestDataModel_C1_TableWhitelist
 
@@ -319,7 +351,7 @@ constraints:
     spec: spec/数据.md
     title: 订单号JOIN
     priority: P1
-    impl: prompt.yaml
+    impl: config/prompt.yaml
     lint_rule: null
     test_class: TestDataModel_C2_OrderJoin
 

@@ -140,8 +140,6 @@ python data/sql/sql_vanna.py train
 
 **数据隔离说明**：RAG 索引（`data/rag/`）与 MySQL 订单库相互独立；RAG 扫描 `美团/` 报表并**排除** `美团/订单数据/`；订单 CSV 仅通过 `import_order_data_to_mysql.py` 写入 MySQL。两类 LanceDB（`data/rag/lancedb_data` 与 `data/sql/lancedb_data`）用途不同，互不混用。
 
-
-
 ### 6. 启动主助手（推荐入口）
 
 > **Harness 门禁**：启动 Web / Gateway / CLI **不强制**先跑 Harness。改代码、改配置、导入数据或发布前，建议执行 `python harness/run.py --all`（详见下文 [Harness 质量门禁](#harness-质量门禁)）。
@@ -270,11 +268,13 @@ OperationsAgnet/
 
 支持三种运行模式：
 
-| 模式 | 命令 | 说明 |
-| --- | --- | --- |
-| CLI | `--mode cli` | 命令行多轮对话 |
-| Web | `--mode web` | Gradio 界面，含执行过程 Trace |
-| Gateway | `--mode gateway` | 钉钉 Stream 等 IM 通道 |
+
+| 模式      | 命令               | 说明                    |
+| ------- | ---------------- | --------------------- |
+| CLI     | `--mode cli`     | 命令行多轮对话               |
+| Web     | `--mode web`     | Gradio 界面，含执行过程 Trace |
+| Gateway | `--mode gateway` | 钉钉 Stream 等 IM 通道     |
+
 
 系统提示词由 `prompt.yaml` → `operations_agent`（含 `cot_protocol`）经 `nanobot_config.build_system_prompt()` 写入 `agent/nanobot_workspace/SOUL.md`。Gateway 模式额外 patch 钉钉忙时回复、群聊引用格式与按成员会话隔离。
 
@@ -335,18 +335,22 @@ OperationsAgnet/
 
 ### `tests/` — 测试
 
+
+
 #### Harness 质量门禁
 
-项目采用 **Guides + Sensors** 闭环（Inform → Constrain → Verify），入口为 [`harness/run.py`](harness/run.py)。全局规格见 [`spec/harness_system.md`](spec/harness_system.md)；约束注册见 [`harness/registry.yaml`](harness/registry.yaml)；各模块细则见对应 `spec/*.md` 的 **Harness 门禁** 小节。
+项目采用 **Guides + Sensors** 闭环（Inform → Constrain → Verify），入口为 `[harness/run.py](harness/run.py)`。全局规格见 `[spec/harness_system.md](spec/harness_system.md)`；约束注册见 `[harness/registry.yaml](harness/registry.yaml)`；各模块细则见对应 `spec/*.md` 的 **Harness 门禁** 小节。
 
-| 场景 | 是否必跑 | 命令 |
-| --- | --- | --- |
-| 日常启动 Web / Gateway / CLI | **否** | 直接 `python agent/meituan_assistant.py --mode web\|gateway` |
-| 修改 agent / rag / sql / prompt / spec 后 | **建议** | `python harness/run.py --all` |
-| 数据清洗、建库、MySQL 导入后 | **建议** | `python harness/run.py --all`；全链路再加 `--integration` |
-| 提交 PR / 上线前 | **建议** | `python harness/run.py --all --integration` |
-| 仅快速自检（秒级结构检查） | 可选 | `python harness/run.py --lint` |
-| 仅 Harness 约束测试（~15 秒） | 可选 | `python harness/run.py --verify` |
+
+| 场景                                     | 是否必跑   | 命令                                                        |
+| -------------------------------------- | ------ | --------------------------------------------------------- |
+| 日常启动 Web / Gateway / CLI               | **否**  | 直接 `python agent/meituan_assistant.py --mode web|gateway` |
+| 修改 agent / rag / sql / prompt / spec 后 | **建议** | `python harness/run.py --all`                             |
+| 数据清洗、建库、MySQL 导入后                      | **建议** | `python harness/run.py --all`；全链路再加 `--integration`       |
+| 提交 PR / 上线前                            | **建议** | `python harness/run.py --all --integration`               |
+| 仅快速自检（秒级结构检查）                          | 可选     | `python harness/run.py --lint`                            |
+| 仅 Harness 约束测试（~15 秒）                  | 可选     | `python harness/run.py --verify`                          |
+
 
 `--all` 包含：Constrain Lint（`harness/constrain.py`）→ Harness Verify 测试（`tests/test_harness_*.py`）→ 全项目单元 pytest（`-m "not integration"`）。
 
@@ -374,14 +378,16 @@ pytest -m integration
 
 主要测试文件：
 
-| 文件 | 说明 |
-| --- | --- |
-| `test_langgraph_search_*.py` | Agentic Search 编排、SQS 防假通过 |
-| `test_rag_qa_*.py` | RAG 扫描/切片/检索/集成（24 条切片用例） |
-| `test_june_data_integration.py` | 6 月 MySQL + RAG 导入与历史回归（15 条） |
-| `june_data_cases.py` / `rag_integration_helpers.py` | 6 月用例常量与共享断言 |
-| `test_meituan_assistant_tools.py` | nanobot 配置、SOUL、钉钉文案 |
-| `test_harness_*.py` | Harness C 约束 Verify（与 `harness/registry.yaml` 对齐） |
+
+| 文件                                                  | 说明                                                |
+| --------------------------------------------------- | ------------------------------------------------- |
+| `test_langgraph_search_*.py`                        | Agentic Search 编排、SQS 防假通过                        |
+| `test_rag_qa_*.py`                                  | RAG 扫描/切片/检索/集成（24 条切片用例）                         |
+| `test_june_data_integration.py`                     | 6 月 MySQL + RAG 导入与历史回归（15 条）                     |
+| `june_data_cases.py` / `rag_integration_helpers.py` | 6 月用例常量与共享断言                                      |
+| `test_meituan_assistant_tools.py`                   | nanobot 配置、SOUL、钉钉文案                              |
+| `test_harness_*.py`                                 | Harness C 约束 Verify（与 `harness/registry.yaml` 对齐） |
+
 
 ---
 
@@ -394,16 +400,16 @@ pytest -m integration
 ### 环境变量
 
 
-| 变量                | 必填  | 说明                          |
-| ----------------- | --- | --------------------------- |
-| `DEV_AGI_API_KEY` | 是   | AGICTO LLM API Key          |
-| `DEV_AGI_URL`     | 是   | AGICTO OpenAI 兼容接口 Base URL |
-| `MYSQL_HOST`      | 否   | MySQL 主机，默认 `127.0.0.1`     |
-| `MYSQL_PORT`      | 否   | MySQL 端口，默认 `3306`          |
-| `MYSQL_USER`      | 否   | MySQL 用户，默认 `root`          |
-| `MYSQL_PASSWORD`  | 否   | MySQL 密码，默认空                |
-| `MYSQL_DATABASE`  | 否   | 数据库名，默认 `operationsdb`      |
-| `DINGTALK_CLIENT_SECRET` | 否 | 钉钉应用 Secret，优先于 `config.toml` 中的 `client_secret` |
+| 变量                       | 必填  | 说明                                               |
+| ------------------------ | --- | ------------------------------------------------ |
+| `DEV_AGI_API_KEY`        | 是   | AGICTO LLM API Key                               |
+| `DEV_AGI_URL`            | 是   | AGICTO OpenAI 兼容接口 Base URL                      |
+| `MYSQL_HOST`             | 否   | MySQL 主机，默认 `127.0.0.1`                          |
+| `MYSQL_PORT`             | 否   | MySQL 端口，默认 `3306`                               |
+| `MYSQL_USER`             | 否   | MySQL 用户，默认 `root`                               |
+| `MYSQL_PASSWORD`         | 否   | MySQL 密码，默认空                                     |
+| `MYSQL_DATABASE`         | 否   | 数据库名，默认 `operationsdb`                           |
+| `DINGTALK_CLIENT_SECRET` | 否   | 钉钉应用 Secret，优先于 `config.toml` 中的 `client_secret` |
 
 
 
@@ -411,17 +417,17 @@ pytest -m integration
 ### `config.toml` 主要节点
 
 
-| 节点                 | 说明                                      |
-| ------------------ | --------------------------------------- |
-| `business_tables`  | SQL 模块允许查询的业务表白名单                       |
-| `sample_sql_pairs` | SQL few-shot 样例（问题 + SQL）               |
-| `[demo]`           | SQL demo 默认示例问题                         |
-| `[rag_qa]`         | Embedding/Rerank 模型路径、检索参数、建库目录、LLM 模型名 |
-| `[rag_qa.store]`   | 默认门店名称、ID、城市                            |
-| `[agentic_search]` | 多轮检索次数、Rerank 阈值、并行策略、`structured_rewrite` / `normalize_rewrite` |
-| `[nanobot_agent]`  | workspace、Gradio/Gateway 端口、`max_concurrent_requests` |
-| `[nanobot_agent.dingtalk]` | 钉钉 Stream 开关、凭证、`allow_from`、`group_user_isolation` |
-| `[vanna_sql]`      | MySQL 连接、Embedding 模型、调试开关              |
+| 节点                         | 说明                                                               |
+| -------------------------- | ---------------------------------------------------------------- |
+| `business_tables`          | SQL 模块允许查询的业务表白名单                                                |
+| `sample_sql_pairs`         | SQL few-shot 样例（问题 + SQL）                                        |
+| `[demo]`                   | SQL demo 默认示例问题                                                  |
+| `[rag_qa]`                 | Embedding/Rerank 模型路径、检索参数、建库目录、LLM 模型名                          |
+| `[rag_qa.store]`           | 默认门店名称、ID、城市                                                     |
+| `[agentic_search]`         | 多轮检索次数、Rerank 阈值、并行策略、`structured_rewrite` / `normalize_rewrite` |
+| `[nanobot_agent]`          | workspace、Gradio/Gateway 端口、`max_concurrent_requests`            |
+| `[nanobot_agent.dingtalk]` | 钉钉 Stream 开关、凭证、`allow_from`、`group_user_isolation`              |
+| `[vanna_sql]`              | MySQL 连接、Embedding 模型、调试开关                                       |
 
 
 
@@ -429,13 +435,13 @@ pytest -m integration
 ### `prompt.yaml` 主要节点
 
 
-| 节点                                        | 对应模块              |
-| ----------------------------------------- | ----------------- |
-| `rag_qa`                                  | 知识库问答系统提示词        |
-| `table_documentation`                     | SQL 模块数据库说明       |
-| `sql_system_prompt` / `sql_prompt_schema` | SQL 生成提示词         |
+| 节点                                        | 对应模块                              |
+| ----------------------------------------- | --------------------------------- |
+| `rag_qa`                                  | 知识库问答系统提示词                        |
+| `table_documentation`                     | SQL 模块数据库说明                       |
+| `sql_system_prompt` / `sql_prompt_schema` | SQL 生成提示词                         |
 | `operations_agent`                        | 主助手系统提示词、`cot_protocol`、工具描述、钉钉文案 |
-| `agentic_search`                          | 结构化改写（COT + JSON）、RAG 扩展、SQL 精炼 |
+| `agentic_search`                          | 结构化改写（COT + JSON）、RAG 扩展、SQL 精炼   |
 
 
 ---
@@ -466,7 +472,7 @@ meituan_assistant.py (nanobot AgentLoop)
 - **规格分离**：`spec/agentic_search.md` 编排行为，`spec/cot_protocol.md` COT 终稿与端到端协作流程
 - **数据分离**：`美团/` 报表走 RAG 向量库；订单 CSV 导入 MySQL 后走 SQL 查询
 - **向量库分离**：`data/rag/lancedb_data` 与 `data/sql/lancedb_data` 相互独立
-- **Harness 门禁**：全局规格 [`spec/harness_system.md`](spec/harness_system.md)；`harness/registry.yaml` 注册 43 条 C 约束；`python harness/run.py --all` 为开发/发布前质量检查（启动服务不强制）
+- **Harness 门禁**：全局规格 `[spec/harness_system.md](spec/harness_system.md)`；`harness/registry.yaml` 注册 43 条 C 约束；`python harness/run.py --all` 为开发/发布前质量检查（启动服务不强制）
 
 ---
 

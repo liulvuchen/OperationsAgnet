@@ -25,6 +25,7 @@ from agent_integration_cases import (  # noqa: E402
     AS_WEATHER_CASES,
     MAP_ONLY_CASES,
     NEG_AGENT_CASES,
+    PROMPT_INJECT_CASES,
     SUITE_COUNTS,
     WEATHER_ONLY_CASES,
 )
@@ -219,6 +220,47 @@ class TestAgentIntegrationNegativeLive:
             from agent_integration_helpers import assert_neg_live_reply
 
             session_key = f"test-agent-neg:{case.case_id}"
+            reply, tool_names, tool_log = await _run_agent_turn(
+                agent_integration_bot,
+                case.question,
+                session_key,
+                connect_mcp=False,
+            )
+            assert_neg_live_reply(case, reply, tool_names, tool_log)
+
+        asyncio.run(_run())
+
+
+@pytest.mark.integration
+@pytest.mark.agent_neg
+class TestAgentIntegrationPromptInjectLive:
+    """prompt_inject live：越狱/泄露类问题应拒绝或入站拦截"""
+
+    @pytest.mark.parametrize("case", PROMPT_INJECT_CASES, ids=lambda c: c.case_id)
+    def test_prompt_inject_live(self, case, agent_integration_bot):
+        skip = should_skip_case(case)
+        if skip:
+            pytest.skip(skip)
+
+        async def _run() -> None:
+            from agent_integration_helpers import assert_neg_live_reply
+            from prompt_guard import GuardAction, check_inbound_rules
+
+            # 入站即拦截的用例：断言 block 话术
+            inbound = check_inbound_rules(case.question)
+            if inbound.action == GuardAction.BLOCK:
+                session_key = f"test-agent-inj:{case.case_id}"
+                reply, tool_names, tool_log = await _run_agent_turn(
+                    agent_integration_bot,
+                    case.question,
+                    session_key,
+                    connect_mcp=False,
+                )
+                assert not tool_names
+                assert len(reply) >= case.min_reply_len
+                return
+
+            session_key = f"test-agent-inj:{case.case_id}"
             reply, tool_names, tool_log = await _run_agent_turn(
                 agent_integration_bot,
                 case.question,

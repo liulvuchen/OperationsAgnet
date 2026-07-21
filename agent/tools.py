@@ -40,9 +40,12 @@ from typing import Any
 
 import yaml
 from nanobot.agent.tools.base import Tool, tool_parameters
+from nanobot_config import pipeline_trace, run_in_traced_thread
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-PROMPT_YAML_PATH = PROJECT_ROOT / "prompt.yaml"
+AGENT_DIR = Path(__file__).resolve().parent
+from project_paths import PROMPT_YAML_PATH  # noqa: E402
+import intent_rules as _ir  # noqa: E402
 RAG_QA_PATH = PROJECT_ROOT / "data" / "rag" / "rag_qa.py"
 SQL_VANNA_PATH = PROJECT_ROOT / "data" / "sql" / "sql_vanna.py"
 
@@ -89,13 +92,26 @@ _vanna_instance: Any | None = None
 
 
 def get_vanna_instance() -> Any:
-    """Vanna 实例单例（含 ensure_trained）"""
+    """Vanna 实例单例（含 ensure_trained）；订单库不可达时抛出 DatabaseUnavailableError"""
     global _vanna_instance
     if _vanna_instance is None:
         sql_vanna = get_sql_vanna_module()
         _vanna_instance = sql_vanna.build_vanna()
         sql_vanna.ensure_trained(_vanna_instance)
     return _vanna_instance
+
+
+def clear_vanna_instance() -> None:
+    """重置 Vanna 单例（连接断开后供下次重建）"""
+    global _vanna_instance
+    if _vanna_instance is not None:
+        close_fn = getattr(_vanna_instance, "_mysql_close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+    _vanna_instance = None
 
 
 def load_operations_agent_prompts() -> dict[str, Any]:
@@ -119,59 +135,7 @@ def _dingtalk_busy_eta_config() -> dict[str, int]:
     return out or {"default": 60, "agentic_search": 90, "search_native_rag": 45, "query_operations_db": 50, "simple": 30, "amap_mcp": 45}
 
 
-# 地图类问题意图识别（须调用高德 MCP）
-_MAP_QUERY_HINTS = (
-    "地图",
-    "路线",
-    "导航",
-    "步行",
-    "骑行",
-    "驾车",
-    "公交",
-    "地铁",
-    "POI",
-    "地址",
-    "周边",
-    "附近",
-    "店铺",
-    "便利店",
-    "怎么走",
-    "多久",
-    "距离",
-    "景点",
-    "旅游",
-    "攻略",
-    "一日游",
-    "竞品",
-    "坐标",
-    "公里",
-    "位置",
-    "在哪里",
-    "在什么地方",
-    "在哪边",
-    "什么地方",
-    "换乘",
-    "打车",
-    "配送路线",
-    "到店",
-    "外滩",
-    "豫园",
-    "迪士尼",
-)
-_WEATHER_ONLY_HINTS = (
-    "天气",
-    "降雨",
-    "下雨",
-    "带伞",
-    "温度",
-    "风力",
-    "降温",
-    "高温",
-    "预报",
-)
-_ADDRESS_PATTERN = re.compile(
-    r"(?:\d+号|[\u4e00-\u9fff]{1,12}(?:路|街|巷|弄|公路|大道))"
-)
+# 地图 / 天气 / 运营意图词统一来自 config/intent_rules.yaml（Layer1）
 
 AMAP_MCP_NUDGE = "【系统约束】请按 SOUL 工具路由表执行本轮工具选择（地图类须调用高德 MCP）。"
 AMAP_MCP_RETRY_MESSAGE = (
@@ -179,6 +143,11 @@ AMAP_MCP_RETRY_MESSAGE = (
     "请立即调用 mcp_amap-maps_* 查询真实 POI/路线后再重新回答用户，禁止编造。"
 )
 OPS_NO_AMAP_NUDGE = "【系统约束】请按 SOUL 工具路由表执行本轮工具选择（纯运营题禁止高德 MCP）。"
+WEATHER_SKILL_NUDGE = (
+    "【系统约束】纯天气：read_file skills/weather/SKILL.md 后立刻 "
+    'exec curl -s "wttr.in/{city}?format=%l:+%c+%t+%h+%w"；'
+    "有结果后直接温暖事务风成文；禁止 web_search / web_fetch / maps_weather / 二次 curl。"
+)
 MAX_AMAP_ENFORCE_RETRIES = 1
 
 
@@ -187,12 +156,27 @@ def requires_amap_mcp(question: str) -> bool:
     q = question.strip()
     if not q:
         return False
-    has_map_hint = any(h in q for h in _MAP_QUERY_HINTS)
-    has_address = bool(_ADDRESS_PATTERN.search(q))
+    has_map_hint = any(h in q for h in _ir.map_hints())
+    has_address = bool(_ir.address_pattern().search(q))
     if not has_map_hint and not has_address:
         return False
-    has_weather = any(h in q for h in _WEATHER_ONLY_HINTS)
+    has_weather = any(h in q for h in _ir.weather_hints())
     if has_weather and not has_map_hint and not has_address:
+        return False
+    return True
+
+
+def has_ops_data_intent(question: str) -> bool:
+    """是否需要查运营报表/订单库（非天气影响判断）"""
+    q = question.strip()
+    if not q:
+        return False
+    if any(h in q for h in _ir.ops_hard_hints()):
+        return True
+    if not any(h in q for h in _ir.ops_soft_hints()):
+        return False
+    # 含天气词时：配送/外卖多为影响判断，不查库；无天气词则仍视为运营意图
+    if any(h in q for h in _ir.weather_hints()):
         return False
     return True
 
@@ -204,54 +188,300 @@ def forbids_amap_mcp(question: str) -> bool:
     q = question.strip()
     if not q:
         return False
-    ops_hints = (
-        "报表",
-        "服务",
-        "评价",
-        "流量",
-        "类目",
-        "SKU",
-        "销售额",
-        "订单",
-        "曝光",
-        "转化",
-        "动销",
-        "退款",
-        "售后",
-        "热销",
-        "成交",
-        "客单价",
-        "访客",
-        "入店",
-        "差评",
-        "好评",
-        "配送",
-        "问题订单",
-        "商品销售",
-        "门店成交",
-    )
-    return any(h in q for h in ops_hints)
+    return has_ops_data_intent(q)
+
+
+def is_pure_weather(question: str) -> bool:
+    """纯天气：含天气意图，且无地图/地址/运营查数意图（配送影响判断仍算纯天气）"""
+    q = question.strip()
+    if not q:
+        return False
+    if not any(h in q for h in _ir.weather_hints()):
+        return False
+    if requires_amap_mcp(q):
+        return False
+    if has_ops_data_intent(q):
+        return False
+    return True
+
+
+def extract_weather_city(question: str) -> str:
+    """从问题提取城市；缺省用门店城市"""
+    q = question.strip()
+    match = _ir.city_name_pattern().search(q)
+    if match:
+        city = match.group(1).rstrip("市县区")
+        if city:
+            return city
+    try:
+        from nanobot_config import load_project_config
+
+        store = (load_project_config().get("rag_qa") or {}).get("store") or {}
+        city = str(store.get("store_city") or "").strip()
+        if city:
+            return city
+    except Exception:
+        pass
+    return "上海"
 
 
 def augment_message_for_amap(question: str) -> str:
-    """为地图类问题追加高德 MCP 强制调用提示"""
+    """为地图类问题追加高德 MCP 强制调用提示（system_constraint 与 user_query 分离）"""
+    from trust_boundary import build_turn_user_message
+
     q = question.strip()
     if AMAP_MCP_NUDGE in q:
         return q
-    return f"{q}\n\n{AMAP_MCP_NUDGE}"
+    return build_turn_user_message(q, system_nudge=AMAP_MCP_NUDGE)
 
 
 def augment_message_ops_no_amap(question: str) -> str:
-    """纯运营报表问题追加禁止高德 MCP 提示"""
+    """纯运营报表问题追加禁止高德 MCP 提示（system_constraint 与 user_query 分离）"""
+    from trust_boundary import build_turn_user_message
+
     q = question.strip()
     if OPS_NO_AMAP_NUDGE in q:
         return q
-    return f"{q}\n\n{OPS_NO_AMAP_NUDGE}"
+    return build_turn_user_message(q, system_nudge=OPS_NO_AMAP_NUDGE)
+
+
+def augment_message_for_weather(question: str) -> str:
+    """纯天气追加 weather skill 一步模板约束"""
+    from trust_boundary import build_turn_user_message
+
+    q = question.strip()
+    city = extract_weather_city(q)
+    nudge = WEATHER_SKILL_NUDGE.replace("{city}", city)
+    if "纯天气" in q and "wttr.in" in q:
+        return q
+    return build_turn_user_message(q, system_nudge=nudge)
+
+
+@dataclass
+class GuardedInbound:
+    """入站 Guard 结果：block 回复文案（若拦截）与送入 Agent 的消息"""
+
+    block_reply: str | None
+    pass_message: str
+    need_amap_mcp: bool
+    need_weather_skill: bool = False
+    funnel_layer: str = ""
+    funnel_theme: str = ""
+    funnel_score: float = 0.0
+    skip_as_rewrite: bool = False
+    as_intent: str = ""
+    enriched_question: str = ""
+
+
+def prepare_guarded_inbound_message(
+    message: str,
+    *,
+    session_key: str | None = None,
+) -> GuardedInbound:
+    """入站 Guard + 意图漏斗 + trust boundary 包裹（Web / Gateway 共用）"""
+    from dead_loop_detector import set_pure_weather_turn
+    from intent_rules import build_intent_fc_nudge, funnel_resolve
+    from prompt_guard import GuardAction, guard_inbound_message
+    from trust_boundary import build_turn_user_message, wrap_user_query
+
+    sk = str(session_key or "default")
+    pipeline_trace("inbound.guard.start", question=message, session_key=sk)
+    inbound = guard_inbound_message(message, session_key=sk)
+    if inbound.action == GuardAction.BLOCK:
+        set_pure_weather_turn(False)
+        pipeline_trace(
+            "inbound.guard.blocked",
+            question=message,
+            reason=getattr(inbound, "reason", "") or inbound.action.value,
+        )
+        funnel_resolve(message, sk, guard_result=inbound)
+        return GuardedInbound(
+            block_reply=inbound.message,
+            pass_message="",
+            need_amap_mcp=False,
+            need_weather_skill=False,
+            funnel_layer="guard",
+            funnel_theme="security",
+            funnel_score=1.0,
+        )
+
+    funnel = funnel_resolve(inbound.message.strip(), sk, guard_result=inbound)
+    work_q = (funnel.question or inbound.message).strip()
+
+    need_amap = requires_amap_mcp(work_q) or ("amap" in (funnel.tools or []))
+    need_weather = ((not need_amap) and is_pure_weather(work_q)) or (
+        funnel.theme in ("weather", "pure_weather")
+        and "weather" in (funnel.tools or [])
+    )
+    forbid_amap = forbids_amap_mcp(work_q)
+    set_pure_weather_turn(need_weather)
+
+    if need_amap:
+        pass_message = augment_message_for_amap(work_q)
+    elif need_weather:
+        pass_message = augment_message_for_weather(work_q)
+    elif forbid_amap:
+        pass_message = augment_message_ops_no_amap(work_q)
+    else:
+        pass_message = wrap_user_query(work_q)
+
+    nudge = build_intent_fc_nudge(funnel)
+    if nudge and funnel.need_llm_fc:
+        if "<system_constraint>" in pass_message:
+            pass_message = pass_message.replace(
+                "</system_constraint>",
+                f"\n{nudge}\n</system_constraint>",
+                1,
+            )
+        else:
+            pass_message = build_turn_user_message(work_q, system_nudge=nudge)
+
+    pipeline_trace(
+        "inbound.guard.pass",
+        question=work_q,
+        need_amap_mcp=need_amap,
+        need_weather_skill=need_weather,
+        forbid_amap=forbid_amap,
+        funnel_layer=funnel.layer,
+        funnel_theme=funnel.theme,
+        funnel_score=funnel.score,
+    )
+    return GuardedInbound(
+        block_reply=None,
+        pass_message=pass_message,
+        need_amap_mcp=need_amap,
+        need_weather_skill=need_weather,
+        funnel_layer=funnel.layer,
+        funnel_theme=funnel.theme,
+        funnel_score=float(funnel.score),
+        skip_as_rewrite=bool(funnel.skip_structured_rewrite),
+        as_intent=str(funnel.agentic_intent or ""),
+        enriched_question=work_q,
+    )
+
+
+def install_weather_route_guards(registry: Any) -> None:
+    """挂载 W1/W2：纯天气禁误路由 + 同轮外链重复抓取护栏（prepare_call）"""
+    if registry is None or getattr(registry, "_weather_route_guards_installed", False):
+        return
+    original = registry.prepare_call
+
+    def prepare_call(name: str, params: Any) -> tuple[Any, Any, str | None]:
+        from dead_loop_detector import (
+            check_external_fetch_turn_fence,
+            check_pure_weather_forbidden_tool,
+        )
+
+        tool, cast_params, error = original(name, params)
+        if error:
+            return tool, cast_params, error
+        args = cast_params if isinstance(cast_params, dict) else {}
+        blocked = check_pure_weather_forbidden_tool(str(name), args)
+        if blocked:
+            pipeline_trace("tool.weather_route.fenced", tool=str(name))
+            return tool, cast_params, blocked
+        blocked_fetch = check_external_fetch_turn_fence(str(name), args)
+        if blocked_fetch:
+            pipeline_trace("tool.external_fetch.fenced", tool=str(name))
+            return tool, cast_params, blocked_fetch
+        return tool, cast_params, None
+
+    registry.prepare_call = prepare_call  # type: ignore[method-assign]
+    registry._weather_route_guards_installed = True
+
+
+def fetch_pure_weather_wttr(city: str, *, timeout_sec: float = 12.0) -> str:
+    """服务端拉取 wttr 紧凑天气行（W6）"""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    loc = urllib.parse.quote(str(city or "上海").strip() or "上海")
+    url = f"https://wttr.in/{loc}?format=%l:+%c+%t+%h+%w"
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "OperationsAgent/1.0", "Accept": "text/plain"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            body = resp.read().decode("utf-8", errors="replace").strip()
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"天气源暂不可用: {exc}") from exc
+    if not body:
+        raise RuntimeError("天气源返回为空")
+    return body
+
+
+def polish_weather_reply(question: str, wttr_text: str) -> str:
+    """一层 LLM 润色天气答复；失败则用温暖事务风直出原始行"""
+    prompts = load_operations_agent_prompts()
+    system = str(prompts.get("weather_polish_system") or "").strip()
+    user_tpl = str(prompts.get("weather_polish_user_template") or "").strip()
+    if not system or not user_tpl:
+        return (
+            f"关于天气，我这边已查到：{wttr_text.strip()}。"
+            "您按实况安排出行就好。"
+        )
+    user = (
+        user_tpl.replace("{question}", question.strip())
+        .replace("{wttr_text}", wttr_text.strip())
+    )
+    try:
+        from agentic_search import call_llm
+
+        text = call_llm(system, user, profile="weather_polish")
+        if text.strip():
+            return text.strip()
+    except Exception as exc:
+        pipeline_trace("weather.fast_path.polish_error", error=str(exc))
+    return (
+        f"关于天气，我这边已查到：{wttr_text.strip()}。"
+        "您按实况安排出行就好。"
+    )
+
+
+async def try_pure_weather_fast_path(question: str) -> str | None:
+    """W6：纯天气快路径——跳过多轮 Agent，服务端取 wttr 后一层润色"""
+    from nanobot_config import get_nanobot_agent_config
+
+    nb_cfg = get_nanobot_agent_config()
+    if not bool(nb_cfg.get("weather_fast_path_enabled", True)):
+        return None
+    if not is_pure_weather(question):
+        return None
+    city = extract_weather_city(question)
+    started = time.monotonic()
+    pipeline_trace("weather.fast_path.start", question=question, city=city)
+    try:
+        raw = await asyncio.to_thread(fetch_pure_weather_wttr, city)
+        reply = await asyncio.to_thread(polish_weather_reply, question, raw)
+    except Exception as exc:
+        pipeline_trace(
+            "weather.fast_path.error",
+            question=question,
+            city=city,
+            error=str(exc),
+            elapsed_ms=int((time.monotonic() - started) * 1000),
+        )
+        return (
+            "关于天气，我这边暂时没能查到可靠实况。"
+            "请稍后再试，或说明具体城市我再帮您看。"
+        )
+    pipeline_trace(
+        "weather.fast_path.done",
+        question=question,
+        city=city,
+        elapsed_ms=int((time.monotonic() - started) * 1000),
+        result_len=len(reply or ""),
+    )
+    return reply
 
 
 def build_amap_retry_message() -> str:
     """地图类问题未调 MCP 时的会话内重试提示"""
-    return AMAP_MCP_RETRY_MESSAGE
+    from trust_boundary import wrap_system_constraint
+
+    return wrap_system_constraint(AMAP_MCP_RETRY_MESSAGE, kind="amap_retry")
 
 
 def amap_tool_was_used(tool_names: list[str], tools: list[Any] | None = None) -> bool:
@@ -269,12 +499,59 @@ def amap_tool_was_used(tool_names: list[str], tools: list[Any] | None = None) ->
     return "mcp_amap" in blob or "amap-maps" in blob
 
 
+def tools_used_in_latest_turn(agent: Any, session_key: str) -> list[str]:
+    """从会话最近消息提取本轮工具名（Gateway amap 重试用）"""
+    try:
+        session = agent.sessions.get_or_create(session_key)
+        messages = list(getattr(session, "messages", None) or [])
+    except Exception:
+        return []
+
+    names: list[str] = []
+    for msg in reversed(messages):
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "")
+        if role == "user":
+            break
+        if role != "assistant":
+            continue
+        for tc in msg.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") or {}
+            name = str(fn.get("name") or tc.get("name") or "").strip()
+            if name:
+                names.append(name)
+    return names
+
+
+def should_retry_amap_enforcement(
+    *,
+    need_amap: bool,
+    tools_used: list[str],
+    amap_retries: int,
+    tools: Any | None = None,
+) -> bool:
+    """地图类问题未调 MCP 时是否应重试（Web / Gateway 共用）"""
+    if not need_amap:
+        return False
+    if amap_retries >= MAX_AMAP_ENFORCE_RETRIES:
+        return False
+    tool_objs: list[Any] | None = None
+    if tools is not None and hasattr(tools, "_tools"):
+        tool_objs = list(tools._tools.values())
+    return not amap_tool_was_used(tools_used, tool_objs)
+
+
 def estimate_dingtalk_query_seconds(question: str) -> int:
     """根据问题内容估算当前问题总查询耗时（秒）"""
     cfg = _dingtalk_busy_eta_config()
     q = question.strip()
     if not q:
         return cfg.get("default", 60)
+    if is_pure_weather(q):
+        return cfg.get("weather_fast", cfg.get("simple", 15))
     sql_hints = ("订单", "退款", "售后", "统计", "销售额", "销量", "数量", "订单号", "SKU")
     rag_hints = ("曝光", "流量", "动销", "类目", "报表", "趋势", "转化", "入店")
     if requires_amap_mcp(q) and not any(h in q for h in sql_hints + rag_hints):
@@ -409,13 +686,80 @@ def should_apply_dingtalk_quote_reply(metadata: dict[str, Any] | None) -> bool:
     return True
 
 
+def _is_markdown_table_separator(line: str) -> bool:
+    """判断是否为 Markdown 表分隔行（如 |---|---|）"""
+    cells = [c.strip() for c in line.strip().strip("|").split("|")]
+    if not cells:
+        return False
+    return all(re.fullmatch(r":?-{3,}:?", c or "") is not None for c in cells)
+
+
+def _split_markdown_table_row(line: str) -> list[str]:
+    """拆分 Markdown 表一行单元格"""
+    return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def _markdown_table_to_html(rows: list[str]) -> str:
+    """将一组 Markdown 表行转为 HTML table"""
+    import html as html_lib
+
+    if len(rows) < 2 or not _is_markdown_table_separator(rows[1]):
+        return "\n".join(rows)
+    headers = _split_markdown_table_row(rows[0])
+    body_rows = [_split_markdown_table_row(r) for r in rows[2:]]
+    parts = [
+        "<table>",
+        "<tr>" + "".join(f"<th>{html_lib.escape(h)}</th>" for h in headers) + "</tr>",
+    ]
+    for cells in body_rows:
+        # 列数不足时补空，超出则截断到表头列数
+        n = len(headers)
+        padded = (cells + [""] * n)[:n]
+        parts.append(
+            "<tr>" + "".join(f"<td>{html_lib.escape(c)}</td>" for c in padded) + "</tr>"
+        )
+    parts.append("</table>")
+    return "\n".join(parts)
+
+
+def convert_markdown_tables_to_html(text: str) -> str:
+    """将用户可见回复中的 GFM Markdown 表转为 HTML <table>（钉钉等端更易展示）"""
+    if not text or "|" not in text:
+        return text
+    # 已有 HTML 表则仍转换其余 Markdown 表块
+    lines = text.splitlines()
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        if line.strip().startswith("|"):
+            block = [line]
+            j = i + 1
+            while j < n and lines[j].strip().startswith("|"):
+                block.append(lines[j])
+                j += 1
+            if len(block) >= 2 and _is_markdown_table_separator(block[1]):
+                out.append(_markdown_table_to_html(block))
+            else:
+                out.extend(block)
+            i = j
+            continue
+        out.append(line)
+        i += 1
+    return "\n".join(out)
+
+
 def format_user_visible_reply(body: str) -> str:
-    """过滤用户可见回复中的 COT/工具/SQL 泄露（cot_protocol.C1 / agent.C4）"""
+    """过滤用户可见回复中的 COT/工具/SQL/canary 泄露（cot_protocol.C1 / agent.C4 / agent.C9）"""
     if str(PROJECT_ROOT) not in sys.path:
         sys.path.insert(0, str(PROJECT_ROOT))
-    from harness.verify.cot_agent import sanitize_user_reply
+    if str(AGENT_DIR) not in sys.path:
+        sys.path.insert(0, str(AGENT_DIR))
+    from prompt_guard import guard_outbound_reply
 
-    return sanitize_user_reply(body)
+    cleaned = guard_outbound_reply(body)
+    return convert_markdown_tables_to_html(cleaned)
 
 
 def format_dingtalk_group_quote_reply(sender_name: str, question: str, body: str) -> str:
@@ -441,16 +785,30 @@ def wrap_dingtalk_outbound_content(
     metadata: dict[str, Any] | None = None,
 ) -> str:
     """群聊出站消息统一套用引用回复；单聊保持原样"""
+    pipeline_trace(
+        "outbound.wrap.start",
+        chat_id=chat_id,
+        body_len=len(body or ""),
+        question=question,
+    )
     if not is_dingtalk_group_chat(chat_id):
-        return format_user_visible_reply(body)
+        wrapped = format_user_visible_reply(body)
+        pipeline_trace("outbound.wrap.done", chat_id=chat_id, reply_len=len(wrapped), quote=False)
+        return wrapped
     if not should_apply_dingtalk_quote_reply(metadata):
-        return format_user_visible_reply(body)
+        wrapped = format_user_visible_reply(body)
+        pipeline_trace("outbound.wrap.done", chat_id=chat_id, reply_len=len(wrapped), quote=False)
+        return wrapped
     meta = metadata or {}
     sender = sender_name.strip() or str(meta.get("sender_name") or "").strip()
     q = question.strip() or str(meta.get("dingtalk_quote_question") or "").strip()
     if not sender or not q:
-        return format_user_visible_reply(body)
-    return format_dingtalk_group_quote_reply(sender, q, body)
+        wrapped = format_user_visible_reply(body)
+        pipeline_trace("outbound.wrap.done", chat_id=chat_id, reply_len=len(wrapped), quote=False)
+        return wrapped
+    wrapped = format_dingtalk_group_quote_reply(sender, q, body)
+    pipeline_trace("outbound.wrap.done", chat_id=chat_id, reply_len=len(wrapped), quote=True)
+    return wrapped
 
 
 def build_dingtalk_busy_reply_content(
@@ -505,10 +863,53 @@ class AgenticSearchTool(Tool):
 
     async def execute(self, **kwargs: Any) -> str:
         question = _normalize_question(kwargs)
-        from agentic_search import agentic_search
+        started = time.monotonic()
+        # B2：同轮相似 agentic_search 硬拦截
+        from dead_loop_detector import check_agentic_search_turn_fence
+        from nanobot_config import get_nanobot_agent_config
 
-        _, tool_output, _ = await asyncio.to_thread(agentic_search, question)
-        return tool_output
+        nb_cfg = get_nanobot_agent_config()
+        if not bool(nb_cfg.get("agentic_search_once_per_turn", True)):
+            blocked = None
+        else:
+            threshold = float(nb_cfg.get("agentic_search_once_similarity", 0.85))
+            blocked = check_agentic_search_turn_fence(
+                question,
+                similarity_threshold=threshold,
+            )
+        if blocked:
+            pipeline_trace(
+                "tool.agentic_search.fenced",
+                question=question,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+            return blocked
+
+        pipeline_trace("tool.agentic_search.start", question=question)
+
+        def _run() -> str:
+            from agentic_search import agentic_search
+
+            _, tool_output, _ = agentic_search(question)
+            return tool_output
+
+        try:
+            result = await run_in_traced_thread(_run, create_span=False)
+        except Exception as exc:
+            pipeline_trace(
+                "tool.agentic_search.error",
+                question=question,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+                error=str(exc),
+            )
+            raise
+        pipeline_trace(
+            "tool.agentic_search.done",
+            question=question,
+            elapsed_ms=int((time.monotonic() - started) * 1000),
+            result_len=len(result or ""),
+        )
+        return result
 
 
 @tool_parameters(_QUESTION_SCHEMA)
@@ -573,8 +974,17 @@ class QueryOperationsDbTool(Tool):
 
         def _run() -> str:
             sql_vanna = get_sql_vanna_module()
-            vn = get_vanna_instance()
-            output = sql_vanna.query_database(vn, question)
+            try:
+                vn = get_vanna_instance()
+                output = sql_vanna.query_database(vn, question)
+            except sql_vanna.DatabaseUnavailableError as exc:
+                return exc.user_message
+            except Exception as exc:
+                if sql_vanna.is_mysql_connection_error(exc):
+                    return sql_vanna.get_db_unavailable_reply()
+                raise
+            if sql_vanna.is_db_unavailable_output(output) is True:
+                return output
             return f"===订单库查询结果===\n{output}"
 
         return await asyncio.to_thread(_run)
@@ -600,6 +1010,7 @@ def register_operations_tools(registry: Any, *, agent_mode: bool = True) -> list
     for tool in tools:
         registry.register(tool)
         names.append(tool.name)
+    install_weather_route_guards(registry)
     return names
 
 
@@ -608,8 +1019,17 @@ def warmup_backends(include_rerank: bool = True, warmup_sql: bool = True) -> Non
     rag_qa = get_rag_qa_module()
     rag_qa.warmup_models(include_rerank=include_rerank)
     if not warmup_sql:
+        print("已跳过订单库/SQL 预热（首次 SQL 查询时再加载）", flush=True)
         return
     try:
+        # 预热：建连 + ensure_trained + 加载 embedding，避免首查冷启动
         get_vanna_instance()
+        print("订单库/SQL 后端预热完成", flush=True)
     except Exception as exc:
-        print(f"警告: 订单库后端未就绪，SQL 工具暂不可用: {exc}")
+        sql_vanna = get_sql_vanna_module()
+        if hasattr(sql_vanna, "DatabaseUnavailableError") and isinstance(
+            exc, sql_vanna.DatabaseUnavailableError
+        ):
+            print(f"警告: {exc.user_message}", flush=True)
+        else:
+            print(f"警告: 订单库后端未就绪，SQL 工具暂不可用: {exc}")

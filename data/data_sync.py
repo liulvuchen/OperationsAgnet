@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-CONFIG_TOML_PATH = PROJECT_ROOT / "config.toml"
+CONFIG_TOML_PATH = PROJECT_ROOT / "config" / "config.toml"
 SYNC_STATE_PATH = PROJECT_ROOT / "data" / "sync_state.json"
 ORDER_ROW_REGISTRY_PATH = PROJECT_ROOT / "data" / "sync" / "order_row_registry.json"
 DATA_MANIFEST_PATH = PROJECT_ROOT / "data" / "data_manifest.json"
