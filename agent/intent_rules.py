@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import calendar
 import json
 import logging
 import re
 import tomllib
 from dataclasses import dataclass, field
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -267,14 +269,111 @@ def has_data_category_signal(question: str) -> bool:
 
 
 def build_category_dual_queries(question: str, category: str | None = None) -> tuple[str, str]:
-    """按 data_category 生成 RAG/SQL 双句（口径分离）"""
+    """按 data_category 生成 RAG/SQL 双句（口径分离），并尽量带上时间 token"""
     q = str(question or "").strip()
     cat = (category or infer_data_category(q) or "").strip()
     hints = data_category_rag_hints()
     rag_hint = hints.get(cat, cat or "运营报表")
     rag_query = f"{q} {rag_hint}".strip() if q else rag_hint
     sql_query = f"{q}（订单库对照：订单量与实付销售额）".strip() if q else "订单量与实付销售额统计"
+    tr = parse_question_time_range(q)
+    if tr:
+        suffix = format_time_query_suffix(tr["start"], tr["end"])
+        if suffix and suffix.split()[-1] not in rag_query:
+            rag_query = f"{rag_query} {suffix}".strip()
+        if suffix and tr["start"][:7] not in sql_query and "年" not in sql_query:
+            # SQL 侧补简明中文时间，避免丢月份
+            sql_query = f"{sql_query} {suffix.split()[0]}".strip()
     return rag_query, sql_query
+
+
+def _default_year() -> int:
+    return datetime.now().year
+
+
+def parse_question_time_range(
+    question: str, *, default_year: int | None = None
+) -> dict[str, str] | None:
+    """从问句解析时间区间，返回 {start,end} 为 YYYY-MM-DD；无法解析则 None"""
+    q = str(question or "").strip()
+    if not q:
+        return None
+    year = int(default_year or _default_year())
+
+    # 紧凑文件名区间：20260501-20260530
+    m_compact = re.search(r"(20\d{2})(\d{2})(\d{2})\s*[-_~至到]\s*(20\d{2})?(\d{2})(\d{2})", q)
+    if m_compact:
+        y1, mo1, d1 = int(m_compact.group(1)), int(m_compact.group(2)), int(m_compact.group(3))
+        y2 = int(m_compact.group(4) or m_compact.group(1))
+        mo2, d2 = int(m_compact.group(5)), int(m_compact.group(6))
+        return {
+            "start": f"{y1:04d}-{mo1:02d}-{d1:02d}",
+            "end": f"{y2:04d}-{mo2:02d}-{d2:02d}",
+        }
+
+    # 2026年5月1日-30日 / 2026年5月1日-5月30日 / 5月1日到5月30日
+    m_span = re.search(
+        r"(?:(20\d{2})\s*年)?\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日"
+        r"\s*[-~—至到]+\s*"
+        r"(?:(20\d{2})\s*年)?\s*(?:(\d{1,2})\s*月\s*)?(\d{1,2})\s*日",
+        q,
+    )
+    if m_span:
+        y1 = int(m_span.group(1) or year)
+        mo1, d1 = int(m_span.group(2)), int(m_span.group(3))
+        y2 = int(m_span.group(4) or y1)
+        mo2 = int(m_span.group(5) or mo1)
+        d2 = int(m_span.group(6))
+        return {
+            "start": f"{y1:04d}-{mo1:02d}-{d1:02d}",
+            "end": f"{y2:04d}-{mo2:02d}-{d2:02d}",
+        }
+
+    # 单日：5月1日 / 2026年5月1日
+    m_day = re.search(r"(?:(20\d{2})\s*年)?\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", q)
+    if m_day:
+        y = int(m_day.group(1) or year)
+        mo, d = int(m_day.group(2)), int(m_day.group(3))
+        iso = f"{y:04d}-{mo:02d}-{d:02d}"
+        return {"start": iso, "end": iso}
+
+    # 整月：5月份 / 2026年5月（取问句中出现的月，跨月则取最小到最大）
+    months = [
+        (int(m.group(1) or year), int(m.group(2)))
+        for m in re.finditer(r"(?:(20\d{2})\s*年)?\s*(\d{1,2})\s*月(?:份)?", q)
+    ]
+    months = [(y, mo) for y, mo in months if 1 <= mo <= 12]
+    if not months:
+        return None
+    months.sort()
+    y1, mo1 = months[0]
+    y2, mo2 = months[-1]
+    last = calendar.monthrange(y2, mo2)[1]
+    return {
+        "start": f"{y1:04d}-{mo1:02d}-01",
+        "end": f"{y2:04d}-{mo2:02d}-{last:02d}",
+    }
+
+
+def format_time_query_suffix(start: str, end: str) -> str:
+    """生成写入 rag_query 的时间后缀：中文区间 + 文件名同款数字"""
+    try:
+        ys, ms, ds = start.split("-")
+        ye, me, de = end.split("-")
+        y1, mo1, d1 = int(ys), int(ms), int(ds)
+        y2, mo2, d2 = int(ye), int(me), int(de)
+    except Exception:
+        return ""
+    compact = f"{y1:04d}{mo1:02d}{d1:02d}-{y2:04d}{mo2:02d}{d2:02d}"
+    if y1 == y2 and mo1 == mo2 and d1 == 1 and d2 >= 28:
+        cn = f"{y1}年{mo1}月"
+    elif y1 == y2 and mo1 == mo2:
+        cn = f"{y1}年{mo1}月{d1}日-{d2}日"
+    elif y1 == y2:
+        cn = f"{y1}年{mo1}月{d1}日-{mo2}月{d2}日"
+    else:
+        cn = f"{y1}年{mo1}月{d1}日-{y2}年{mo2}月{d2}日"
+    return f"{cn} {compact}"
 
 
 def order_lookup_markers() -> tuple[str, ...]:

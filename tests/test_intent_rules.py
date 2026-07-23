@@ -101,6 +101,21 @@ class TestGoldenRuleIntent:
         assert "门店成交明细" in rag_q
         assert "订单量" in sql_q
         assert rag_q != sql_q
+        # 改写须带时间 token（中文月 + 紧凑区间）
+        assert "2026年4月" in rag_q or "4月" in rag_q
+        assert "202604" in rag_q
+
+    def test_parse_question_time_range_variants(self):
+        tr = ir.parse_question_time_range(
+            "2026年5月1日-30日流量数据中门店曝光量变化趋势？",
+            default_year=2026,
+        )
+        assert tr == {"start": "2026-05-01", "end": "2026-05-30"}
+        tr2 = ir.parse_question_time_range("5月份门店成交", default_year=2026)
+        assert tr2 == {"start": "2026-05-01", "end": "2026-05-31"}
+        suffix = ir.format_time_query_suffix("2026-05-01", "2026-05-30")
+        assert "20260501-20260530" in suffix
+        assert "2026年5月" in suffix
 
     def test_confirm_intent_category_beats_rewritten_sql(self):
         """工具入参被改成订单量时，仍用漏斗原问恢复交易类 mixed"""

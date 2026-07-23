@@ -41,6 +41,69 @@ class TestFilterByStoreId:
         assert rag_qa.filter_by_store_id(["a"], metadata, None) == ["a"]
 
 
+class TestTimeOverlap:
+    """分类命中后时间过滤 / 加权"""
+
+    def test_parse_metadata_date_range(self, rag_qa):
+        span = rag_qa.parse_metadata_date_range("20260501-20260530")
+        assert span is not None
+        assert str(span[0]) == "2026-05-01"
+        assert str(span[1]) == "2026-05-30"
+
+    def test_body_date_in_range_scores_one(self, rag_qa):
+        score = rag_qa.time_overlap_score(
+            "2026-05-01",
+            "2026-05-30",
+            "20260501-20260530",
+            "日期: 2026-05-01 | 渠道: 搜索",
+        )
+        assert score == 1.0
+
+    def test_june_file_zero_overlap_for_may_query(self, rag_qa):
+        score = rag_qa.time_overlap_score(
+            "2026-05-01",
+            "2026-05-30",
+            "20260601-20260630",
+            "日期: 2026-06-01 | 渠道: 搜索",
+        )
+        assert score == 0.0
+
+    def test_time_boost_prefers_matching_month(self, rag_qa):
+        metadata = {
+            "may": {
+                "date_range": "20260501-20260530",
+                "text": "日期: 2026-05-10 | 曝光人数: 100",
+            },
+            "jun": {
+                "date_range": "20260601-20260630",
+                "text": "日期: 2026-06-10 | 曝光人数对比幅度: 0.2",
+            },
+        }
+        # 故意让 6 月 hybrid 更高，加权后 5 月应排前
+        merged = [
+            ("jun", 0.95, 0.9, 0.1),
+            ("may", 0.55, 0.5, 0.1),
+        ]
+        boosted = rag_qa.apply_time_overlap_boost(
+            merged,
+            metadata,
+            "2026-05-01",
+            "2026-05-30",
+            lambda_time=0.45,
+        )
+        assert boosted[0][0] == "may"
+
+    def test_filter_by_time_range(self, rag_qa):
+        metadata = {
+            "may": {"date_range": "20260501-20260530", "text": "日期: 2026-05-01"},
+            "jun": {"date_range": "20260601-20260630", "text": "日期: 2026-06-01"},
+        }
+        out = rag_qa.filter_by_time_range(
+            ["may", "jun"], metadata, "2026-05-01", "2026-05-30"
+        )
+        assert out == ["may"]
+
+
 class TestFaissBm25Search:
     """§5.4 / §5.5 向量与 BM25 检索"""
 

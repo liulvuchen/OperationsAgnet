@@ -29,6 +29,10 @@ rerank_batch_size = 16
 hybrid_alpha = 0.5
 retrieve_k = 20
 top_k = 5
+# 分类命中后加大时间权重；无分类时默认不加时间硬过滤/加权
+time_hard_filter_with_category = true
+time_overlap_lambda_with_category = 0.45
+time_overlap_lambda_default = 0.0
 lancedb_path = "data/rag/lancedb_data"
 faiss_index_path = "data/rag/faiss_index"
 scan_root = "美团"

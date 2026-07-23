@@ -72,3 +72,19 @@ class TestNormalizeStructuredRewrite:
         )
         assert isinstance(out, as_mod.FallbackRewrite)
         assert notes == []
+
+    def test_time_range_autofill_and_rag_query_augment(self):
+        q = "2026年5月1日-30日流量数据中门店曝光量变化趋势？"
+        rw = as_mod.StructuredRewrite(
+            intent_hint="mixed",
+            rag_query="5月流量 门店流量明细",
+            sql_query="订单量统计",
+            time_range=None,
+        )
+        out, notes = as_mod.normalize_structured_rewrite(q, rw, as_mod.Intent.MIXED)
+        assert isinstance(out, as_mod.StructuredRewrite)
+        assert out.time_range is not None
+        assert out.time_range.start == "2026-05-01"
+        assert out.time_range.end == "2026-05-30"
+        assert "20260501-20260530" in out.rag_query
+        assert any("time_range" in n for n in notes)

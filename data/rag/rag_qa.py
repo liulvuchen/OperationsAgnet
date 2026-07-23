@@ -16,7 +16,7 @@ import time
 import tomllib
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -57,6 +57,7 @@ HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 DATE_RANGE_RE = re.compile(
     r"(\d{8})[-_](\d{8})"
 )
+BODY_DATE_RE = re.compile(r"日期[:：]\s*(\d{4}-\d{2}-\d{2})")
 
 _config_cache: dict[str, Any] | None = None
 _config_mtime: float = 0.0
@@ -1133,13 +1134,111 @@ def filter_by_data_category(
     ]
 
 
+def _parse_iso_date(value: str) -> date | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        if len(raw) == 8 and raw.isdigit():
+            return date(int(raw[:4]), int(raw[4:6]), int(raw[6:8]))
+        return date.fromisoformat(raw[:10])
+    except Exception:
+        return None
+
+
+def parse_metadata_date_range(date_range: str) -> tuple[date, date] | None:
+    """解析 metadata.date_range（如 20260501-20260530）为日期闭区间"""
+    raw = str(date_range or "").strip()
+    if not raw:
+        return None
+    m = DATE_RANGE_RE.search(raw.replace("_", "-"))
+    if not m:
+        return None
+    start = _parse_iso_date(m.group(1))
+    end = _parse_iso_date(m.group(2))
+    if start is None or end is None:
+        return None
+    if end < start:
+        start, end = end, start
+    return start, end
+
+
+def time_overlap_score(
+    query_start: str | None,
+    query_end: str | None,
+    meta_date_range: str,
+    text: str = "",
+) -> float:
+    """
+    问句时间与切片时间重合分 [0,1]。
+    优先：正文「日期: YYYY-MM-DD」落在问句区间 → 1.0；
+    否则用文件级 date_range 与问句区间的交集 / 问句跨度。
+    """
+    q_start = _parse_iso_date(str(query_start or ""))
+    q_end = _parse_iso_date(str(query_end or ""))
+    if q_start is None and q_end is None:
+        return 0.0
+    if q_start is None:
+        q_start = q_end
+    if q_end is None:
+        q_end = q_start
+    assert q_start is not None and q_end is not None
+    if q_end < q_start:
+        q_start, q_end = q_end, q_start
+
+    body_m = BODY_DATE_RE.search(str(text or ""))
+    if body_m:
+        body_d = _parse_iso_date(body_m.group(1))
+        if body_d is not None:
+            return 1.0 if q_start <= body_d <= q_end else 0.0
+
+    span = parse_metadata_date_range(meta_date_range)
+    if span is None:
+        return 0.0
+    c_start, c_end = span
+    inter_start = max(q_start, c_start)
+    inter_end = min(q_end, c_end)
+    if inter_end < inter_start:
+        return 0.0
+    q_days = (q_end - q_start).days + 1
+    inter_days = (inter_end - inter_start).days + 1
+    return float(inter_days) / float(max(q_days, 1))
+
+
+def filter_by_time_range(
+    chunk_ids: list[str],
+    metadata: dict[str, dict[str, Any]],
+    time_start: str | None,
+    time_end: str | None,
+) -> list[str]:
+    """保留与问句时间有重合的候选（文件级 date_range 或正文日期）"""
+    if not time_start and not time_end:
+        return chunk_ids
+    out: list[str] = []
+    for cid in chunk_ids:
+        meta = metadata.get(cid, {})
+        score = time_overlap_score(
+            time_start,
+            time_end,
+            str(meta.get("date_range") or ""),
+            str(meta.get("text") or ""),
+        )
+        if score > 0:
+            out.append(cid)
+    return out
+
+
 def _filter_search_results(
     results: list[tuple[str, float]],
     metadata: dict[str, dict[str, Any]],
     store_id: str | None,
     data_category: str | None = None,
+    time_start: str | None = None,
+    time_end: str | None = None,
+    *,
+    apply_time_filter: bool = False,
 ) -> list[tuple[str, float]]:
-    """过滤检索得分列表中的门店 / data_category 候选"""
+    """过滤检索得分列表中的门店 / data_category / 时间候选"""
     filtered = results
     if store_id:
         allowed = set(filter_by_store_id([cid for cid, _ in filtered], metadata, store_id))
@@ -1149,7 +1248,45 @@ def _filter_search_results(
             filter_by_data_category([cid for cid, _ in filtered], metadata, data_category)
         )
         filtered = [(cid, score) for cid, score in filtered if cid in allowed_cat]
+    if apply_time_filter and (time_start or time_end):
+        allowed_t = set(
+            filter_by_time_range(
+                [cid for cid, _ in filtered],
+                metadata,
+                time_start,
+                time_end,
+            )
+        )
+        filtered = [(cid, score) for cid, score in filtered if cid in allowed_t]
     return filtered
+
+
+def apply_time_overlap_boost(
+    merged: list[tuple[str, float, float, float]],
+    metadata: dict[str, dict[str, Any]],
+    time_start: str | None,
+    time_end: str | None,
+    *,
+    lambda_time: float,
+) -> list[tuple[str, float, float, float]]:
+    """分类命中后加大时间权重：final = (1-λ)*hybrid + λ*time_overlap（hybrid 已为[0,1]）"""
+    lam = float(lambda_time)
+    if lam <= 0 or (not time_start and not time_end) or not merged:
+        return merged
+
+    boosted: list[tuple[str, float, float, float]] = []
+    for cid, hybrid, v, b in merged:
+        meta = metadata.get(cid, {})
+        t_score = time_overlap_score(
+            time_start,
+            time_end,
+            str(meta.get("date_range") or ""),
+            str(meta.get("text") or ""),
+        )
+        final = (1.0 - lam) * float(hybrid) + lam * t_score
+        boosted.append((cid, final, v, b))
+    boosted.sort(key=lambda x: x[1], reverse=True)
+    return boosted
 
 
 def search_faiss(
@@ -1946,6 +2083,8 @@ def search(
     alpha: float | None = None,
     return_trace: bool = False,
     data_category: str | None = None,
+    time_start: str | None = None,
+    time_end: str | None = None,
 ) -> list[RetrievalResult] | tuple[list[RetrievalResult], RetrievalTrace]:
     """混合检索 + Rerank + 父块召回入口（启用 Langfuse 时挂 rag_search 及阶段子 span）"""
     cfg = get_rag_qa_config()
@@ -1956,6 +2095,14 @@ def search(
     score_threshold = float(cfg.get("score_threshold", 0.0))
     parent_enabled = _parse_bool(cfg.get("parent_recall_enabled", True))
     category = str(data_category or "").strip() or None
+    t_start = str(time_start or "").strip() or None
+    t_end = str(time_end or "").strip() or None
+    hard_time = _parse_bool(cfg.get("time_hard_filter_with_category", True))
+    apply_time = bool(category and (t_start or t_end) and hard_time)
+    if category and (t_start or t_end):
+        lambda_time = float(cfg.get("time_overlap_lambda_with_category", 0.45))
+    else:
+        lambda_time = float(cfg.get("time_overlap_lambda_default", 0.0))
 
     span_input = {
         "question": question,
@@ -1966,6 +2113,9 @@ def search(
         "use_rerank": use_rerank,
         "alpha": alpha,
         "data_category": category or "",
+        "time_start": t_start or "",
+        "time_end": t_end or "",
+        "time_lambda": lambda_time,
     }
 
     with _langfuse_span("rag_search", input_data=span_input):
@@ -1979,14 +2129,17 @@ def search(
             query_vec = generate_embedding(question)
         logger.info("Query Embedding 完成, 耗时 %.1fms", step_ms["embedding"])
 
-        # 有类别过滤时多取候选，再按 data_category 截断
-        faiss_k = retrieve_k * 3 if category else retrieve_k
+        # 有类别/时间过滤时多取候选，再截断
+        faiss_k = retrieve_k * 3 if (category or apply_time) else retrieve_k
         with _measure_step(step_ms, "faiss"):
             vec_results = _filter_search_results(
                 search_faiss(query_vec, faiss_k, persistence),
                 metadata,
                 store_id,
                 data_category=category,
+                time_start=t_start,
+                time_end=t_end,
+                apply_time_filter=apply_time,
             )[:retrieve_k]
         if category and not vec_results:
             # 类别子集过稀时回退全库，避免空召回
@@ -2002,11 +2155,31 @@ def search(
                     data_category=None,
                 )
             category = None
+            apply_time = False
+            lambda_time = float(cfg.get("time_overlap_lambda_default", 0.0))
+        elif apply_time and not vec_results:
+            # 时间过严时仅放宽时间，保留类别
+            logger.info(
+                "Faiss 时间过滤无结果 (time=%s~%s)，回退类别内召回",
+                t_start,
+                t_end,
+            )
+            with _measure_step(step_ms, "faiss"):
+                vec_results = _filter_search_results(
+                    search_faiss(query_vec, faiss_k, persistence),
+                    metadata,
+                    store_id,
+                    data_category=category,
+                    apply_time_filter=False,
+                )[:retrieve_k]
+            apply_time = False
         logger.info(
-            "Faiss 向量检索: 候选 %d 条 (store_id=%s, data_category=%s), 耗时 %.1fms",
+            "Faiss 向量检索: 候选 %d 条 (store_id=%s, data_category=%s, time=%s~%s), 耗时 %.1fms",
             len(vec_results),
             store_id or "全部",
             category or "全部",
+            t_start or "-",
+            t_end or "-",
             step_ms["faiss"],
         )
         # 向量召回阶段：表格打印 query、切片预览与相似度
@@ -2016,11 +2189,14 @@ def search(
             if use_bm25:
                 bm25_results = _filter_search_results(
                     search_bm25(
-                        question, faiss_k if category else retrieve_k, persistence
+                        question, faiss_k if (category or apply_time) else retrieve_k, persistence
                     ),
                     metadata,
                     store_id,
                     data_category=category,
+                    time_start=t_start,
+                    time_end=t_end,
+                    apply_time_filter=apply_time,
                 )[:retrieve_k]
             else:
                 bm25_results = []
@@ -2034,10 +2210,20 @@ def search(
             logger.info("BM25 检索已跳过 (--no-bm25)")
 
         with _measure_step(step_ms, "hybrid_merge"):
-            merged = hybrid_merge(vec_results, bm25_results, alpha)[:retrieve_k]
+            merged = hybrid_merge(vec_results, bm25_results, alpha)
+            if lambda_time > 0 and (t_start or t_end):
+                merged = apply_time_overlap_boost(
+                    merged,
+                    metadata,
+                    t_start,
+                    t_end,
+                    lambda_time=lambda_time,
+                )
+            merged = merged[:retrieve_k]
         logger.info(
-            "混合融合 (alpha=%.2f): 去重后 %d 条, 耗时 %.1fms",
+            "混合融合 (alpha=%.2f, time_lambda=%.2f): 去重后 %d 条, 耗时 %.1fms",
             alpha,
+            lambda_time,
             len(merged),
             step_ms["hybrid_merge"],
         )

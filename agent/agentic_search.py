@@ -109,6 +109,8 @@ class SubTask:
     source_question: str = ""
     force_bm25: bool = False
     data_category: str = ""
+    time_start: str = ""
+    time_end: str = ""
 
 
 @dataclass
@@ -821,6 +823,30 @@ def normalize_structured_rewrite(
             notes.append(f"sql_query_autofill:data_category:{cat}")
         rw.intent_hint = "mixed"
 
+    # 时间契约：补全 time_range，并注入 rag_query（中文 + 紧凑数字，利于 BM25）
+    src_for_time = _category_source_question(question)
+    parsed_tr = _ir.parse_question_time_range(src_for_time)
+    if parsed_tr:
+        if rw.time_range is None or (
+            not str(rw.time_range.start or "").strip()
+            and not str(rw.time_range.end or "").strip()
+        ):
+            rw.time_range = TimeRange(start=parsed_tr["start"], end=parsed_tr["end"])
+            notes.append("time_range_autofill:from_question")
+        else:
+            if not str(rw.time_range.start or "").strip():
+                rw.time_range.start = parsed_tr["start"]
+            if not str(rw.time_range.end or "").strip():
+                rw.time_range.end = parsed_tr["end"]
+    if needs_rag and rw.time_range and (rw.time_range.start or rw.time_range.end):
+        start = str(rw.time_range.start or rw.time_range.end).strip()
+        end = str(rw.time_range.end or rw.time_range.start).strip()
+        suffix = _ir.format_time_query_suffix(start, end)
+        compact = suffix.split()[-1] if suffix else ""
+        if suffix and compact and compact not in (rw.rag_query or ""):
+            rw.rag_query = f"{(rw.rag_query or '').strip()} {suffix}".strip()
+            notes.append("rag_query_augment:time_range")
+
     rw.partial = False
     if needs_rag and not rw.rag_query.strip():
         rw.partial = True
@@ -907,6 +933,21 @@ def _rewrite_needs_bm25(rewrite: StructuredRewrite | FallbackRewrite) -> bool:
     return _needs_bm25_boost(q)
 
 
+def _rewrite_time_bounds(
+    question: str, rewrite: StructuredRewrite | FallbackRewrite
+) -> tuple[str, str]:
+    """从改写或原问解析检索用时间起止（YYYY-MM-DD）"""
+    if isinstance(rewrite, StructuredRewrite) and rewrite.time_range:
+        start = str(rewrite.time_range.start or "").strip()
+        end = str(rewrite.time_range.end or "").strip()
+        if start or end:
+            return start or end, end or start
+    parsed = _ir.parse_question_time_range(_category_source_question(question))
+    if parsed:
+        return parsed["start"], parsed["end"]
+    return "", ""
+
+
 def build_subtasks_from_structured(
     question: str,
     intent: Intent,
@@ -916,48 +957,36 @@ def build_subtasks_from_structured(
     """从结构化改写构建子任务；mixed 不再调用 decompose"""
     force_bm25 = _rewrite_needs_bm25(rewrite)
     cat = _infer_question_data_category(question) or ""
+    t_start, t_end = _rewrite_time_bounds(question, rewrite)
+
+    def _rag_task(task_id: str, query: str) -> SubTask:
+        return SubTask(
+            task_id,
+            TaskType.RAG,
+            query,
+            question,
+            force_bm25=force_bm25,
+            data_category=cat,
+            time_start=t_start,
+            time_end=t_end,
+        )
 
     if isinstance(rewrite, FallbackRewrite):
         q = rewrite.rewritten_query or question
         if intent == Intent.RAG:
-            return [
-                SubTask(
-                    "rag_1",
-                    TaskType.RAG,
-                    q,
-                    question,
-                    force_bm25=force_bm25,
-                    data_category=cat,
-                )
-            ]
+            return [_rag_task("rag_1", q)]
         if intent == Intent.SQL:
             return [
                 SubTask("sql_1", TaskType.SQL, q, question)
             ]
         return [
-            SubTask(
-                "rag_1",
-                TaskType.RAG,
-                q,
-                question,
-                force_bm25=force_bm25,
-                data_category=cat,
-            ),
+            _rag_task("rag_1", q),
             SubTask("sql_1", TaskType.SQL, q, question),
         ]
 
     if intent == Intent.RAG:
         q = rewrite.rag_query or question
-        return [
-            SubTask(
-                "rag_1",
-                TaskType.RAG,
-                q,
-                question,
-                force_bm25=force_bm25,
-                data_category=cat,
-            )
-        ]
+        return [_rag_task("rag_1", q)]
 
     if intent == Intent.SQL:
         q = rewrite.sql_query or question
@@ -965,28 +994,10 @@ def build_subtasks_from_structured(
 
     tasks: list[SubTask] = []
     if rewrite.rag_query:
-        tasks.append(
-            SubTask(
-                "rag_1",
-                TaskType.RAG,
-                rewrite.rag_query,
-                question,
-                force_bm25=force_bm25,
-                data_category=cat,
-            )
-        )
+        tasks.append(_rag_task("rag_1", rewrite.rag_query))
     else:
         notes.append("rag_query_missing")
-        tasks.append(
-            SubTask(
-                "rag_1",
-                TaskType.RAG,
-                question,
-                question,
-                force_bm25=force_bm25,
-                data_category=cat,
-            )
-        )
+        tasks.append(_rag_task("rag_1", question))
 
     if rewrite.sql_query:
         tasks.append(
@@ -997,7 +1008,6 @@ def build_subtasks_from_structured(
         tasks.append(
             SubTask("sql_1", TaskType.SQL, question, question)
         )
-
     return tasks
 
 
@@ -1302,6 +1312,8 @@ def run_rag_subtask(
             use_bm25=use_bm25,
             return_trace=True,
             data_category=(task.data_category or None),
+            time_start=(task.time_start or None),
+            time_end=(task.time_end or None),
         )
         results, trace = search_out
         elapsed = (time.perf_counter() - t0) * 1000
@@ -1348,6 +1360,9 @@ def run_rag_subtask(
                 query=query,
                 source_question=task.source_question,
                 force_bm25=task.force_bm25,
+                data_category=task.data_category,
+                time_start=task.time_start,
+                time_end=task.time_end,
             )
 
     if results:
