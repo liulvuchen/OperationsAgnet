@@ -679,6 +679,15 @@ sequenceDiagram
 
 `search()` 在执行各阶段时同步写入 `RetrievalTrace` 结构，并通过 `logging` 输出过程日志（控制台 + `data/rag/build.log`）。CLI 在 `ask` / `chat` / `search` 子命令中调用 `print_retrieval_output()` 将追踪信息格式化打印。
 
+**Langfuse 埋点**（`[langfuse] enabled` 且凭证完整时）：
+
+| Span | 父级 | 内容 |
+| --- | --- | --- |
+| `rag_search` | `execute_worker`（Agentic Search RAG 轨）或独立调用 | input：question / top_k / retrieve_k / store_id / data_category；output：`step_ms`、`total_ms`、direct/parent 命中数、`top_hits`（最多 5） |
+| `rag_load_index` / `rag_embedding` / `rag_faiss` / `rag_bm25` / `rag_hybrid_merge` / `rag_rerank` / `rag_parent_recall` | `rag_search` | 与 `RetrievalTrace.step_ms` 各阶段一一对应 |
+
+未启用 Langfuse 时上述 span 为空操作，不影响检索行为。控制台向量召回表仍独立输出（`_log_vector_recall_slices`）。
+
 
 | 字段                        | 说明                                                                                                    |
 | ------------------------- | ----------------------------------------------------------------------------------------------------- |
@@ -1348,6 +1357,7 @@ python data/rag/rag_qa.py eval --verbose       # 检索指标报告（§16.7）
 | 2026-07-09 | 新增 §16.7 检索评测（`data/rag/rag_eval.py`、`eval` CLI）；`rag_integration_helpers` 抽取 `check_search_case` / `run_retrieval_eval` |
 | 2026-07-09 | 双轨 NoAdd：`data/data_sync.py` `content_hash` + `chunk_registry.pkl`；建库前 `filter_chunks_noadd`；`backfill-registry` CLI |
 | 2026-07-23 | 检索支持 `data_category` 硬过滤（空结果可回退全库）；Faiss 后控制台表格打印 Query/切片/similarity |
+| 2026-07-23 | `search()` Langfuse：`rag_search` + 阶段子 span（embedding/faiss/rerank 等），output 含 step_ms 与 top_hits |
 
 
 ---

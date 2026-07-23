@@ -138,7 +138,7 @@ JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace �
 | classify | 命中类别 → `Intent.MIXED`（先于 order_agg / 纯 SQL 信号） |
 | normalize | `build_category_dual_queries` 保证 rag/sql **口径分离**；RAG 侧写入 `data_category_rag_hints` 路径提示 |
 | build_subtasks | RAG SubTask 携带 `data_category` |
-| 执行 | `rag_qa.search(..., data_category=cat)`；过滤无结果时可回退全库（实现见 rag_qa） |
+| 执行 | `rag_qa.search(..., data_category=cat)`；过滤无结果时可回退全库（实现见 rag_qa）；Langfuse 下可见 `rag_search` 及 `rag_embedding`/`rag_faiss`/`rag_rerank` 等子 span |
 
 词表与冲突序见 [`spec/意图识别框架.md`](意图识别框架.md) §2.1；配置 `config/intent_rules.yaml`。
 
@@ -502,3 +502,4 @@ Gateway 与 CLI/Web 共用同一套 `agentic_search` 编排；主 Agent 系统�
 | 2026-07-05 | **数据导入 TDD**：`test_june_data_integration.py`（6 月 MySQL + RAG + 历史回归）；§10.7；共享 helper `rag_integration_helpers.py` |
 | 2026-07-08 | §Harness 门禁：C1～C6 注册于 registry；改编排代码后建议 `python harness/run.py --all` |
 | 2026-07-23 | **data_category 双轨**：命中商品/服务/交易/流量 → MIXED；normalize 分离双句；SubTask 传 `data_category` 过滤 RAG；漏斗原问纠偏工具入参 |
+| 2026-07-23 | RAG 轨 Langfuse：`rag_qa.search` 挂 `rag_search` 及阶段子 span（与控制台召回日志互补） |

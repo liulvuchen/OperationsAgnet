@@ -792,11 +792,75 @@ def _index_size_mb(paths: dict[str, Path]) -> float:
     return 0.0
 
 
+def _ensure_agent_on_path() -> None:
+    """保证可 import agent/ 下的 nanobot_config（Langfuse 埋点）"""
+    agent_dir = str(PROJECT_ROOT / "agent")
+    if agent_dir not in sys.path:
+        sys.path.insert(0, agent_dir)
+
+
+@contextmanager
+def _langfuse_span(name: str, *, input_data: dict[str, Any] | None = None):
+    """Langfuse observation；未启用时为空上下文"""
+    _ensure_agent_on_path()
+    from nanobot_config import _start_langfuse_span, is_langfuse_enabled
+
+    with _start_langfuse_span(name) as span:
+        if input_data is not None and is_langfuse_enabled():
+            from langfuse import get_client
+
+            get_client().update_current_span(input=input_data)
+        yield span
+
+
+def _update_rag_search_span_output(
+    *,
+    step_ms: dict[str, float],
+    hit_ids: list[str],
+    parent_ids: list[str],
+    results: list[RetrievalResult],
+    data_category: str | None,
+) -> None:
+    """回写 rag_search span 的 output（耗时拆解 + top 命中）"""
+    _ensure_agent_on_path()
+    from nanobot_config import is_langfuse_enabled
+
+    if not is_langfuse_enabled():
+        return
+    from langfuse import get_client
+
+    top_hits: list[dict[str, Any]] = []
+    for r in results:
+        if r.is_parent_context:
+            continue
+        top_hits.append(
+            {
+                "source_file": r.source_file,
+                "score": round(float(r.score), 4),
+                "date_range": r.date_range or "",
+                "chunk_id": (r.chunk_id or "")[:8],
+            }
+        )
+        if len(top_hits) >= 5:
+            break
+    get_client().update_current_span(
+        output={
+            "direct_hits": len(hit_ids),
+            "parent_hits": len(parent_ids),
+            "data_category": data_category or "",
+            "step_ms": {k: round(v, 1) for k, v in step_ms.items()},
+            "total_ms": round(sum(step_ms.values()), 1),
+            "top_hits": top_hits,
+        }
+    )
+
+
 @contextmanager
 def _measure_step(step_ms: dict[str, float], name: str):
-    """计时单个检索阶段"""
+    """计时单个检索阶段，并挂 Langfuse 子 span（rag_{name}）"""
     t0 = time.time()
-    yield
+    with _langfuse_span(f"rag_{name}"):
+        yield
     step_ms[name] = (time.time() - t0) * 1000
 
 
@@ -1883,7 +1947,7 @@ def search(
     return_trace: bool = False,
     data_category: str | None = None,
 ) -> list[RetrievalResult] | tuple[list[RetrievalResult], RetrievalTrace]:
-    """混合检索 + Rerank + 父块召回入口"""
+    """混合检索 + Rerank + 父块召回入口（启用 Langfuse 时挂 rag_search 及阶段子 span）"""
     cfg = get_rag_qa_config()
     top_k = top_k or int(cfg.get("top_k", 5))
     retrieve_k = retrieve_k or int(cfg.get("retrieve_k", 20))
@@ -1892,179 +1956,201 @@ def search(
     score_threshold = float(cfg.get("score_threshold", 0.0))
     parent_enabled = _parse_bool(cfg.get("parent_recall_enabled", True))
     category = str(data_category or "").strip() or None
-    step_ms: dict[str, float] = {}
 
-    with _measure_step(step_ms, "load_index"):
-        persistence = load_persistence()
-    metadata = persistence["metadata"]
+    span_input = {
+        "question": question,
+        "top_k": top_k,
+        "retrieve_k": retrieve_k,
+        "store_id": store_id or "",
+        "use_bm25": use_bm25,
+        "use_rerank": use_rerank,
+        "alpha": alpha,
+        "data_category": category or "",
+    }
 
-    with _measure_step(step_ms, "embedding"):
-        query_vec = generate_embedding(question)
-    logger.info("Query Embedding 完成, 耗时 %.1fms", step_ms["embedding"])
+    with _langfuse_span("rag_search", input_data=span_input):
+        step_ms: dict[str, float] = {}
 
-    # 有类别过滤时多取候选，再按 data_category 截断
-    faiss_k = retrieve_k * 3 if category else retrieve_k
-    with _measure_step(step_ms, "faiss"):
-        vec_results = _filter_search_results(
-            search_faiss(query_vec, faiss_k, persistence),
-            metadata,
-            store_id,
-            data_category=category,
-        )[:retrieve_k]
-    if category and not vec_results:
-        # 类别子集过稀时回退全库，避免空召回
-        logger.info(
-            "Faiss 类别过滤无结果 (data_category=%s)，回退全库召回",
-            category,
-        )
+        with _measure_step(step_ms, "load_index"):
+            persistence = load_persistence()
+        metadata = persistence["metadata"]
+
+        with _measure_step(step_ms, "embedding"):
+            query_vec = generate_embedding(question)
+        logger.info("Query Embedding 完成, 耗时 %.1fms", step_ms["embedding"])
+
+        # 有类别过滤时多取候选，再按 data_category 截断
+        faiss_k = retrieve_k * 3 if category else retrieve_k
         with _measure_step(step_ms, "faiss"):
             vec_results = _filter_search_results(
-                search_faiss(query_vec, retrieve_k, persistence),
-                metadata,
-                store_id,
-                data_category=None,
-            )
-        category = None
-    logger.info(
-        "Faiss 向量检索: 候选 %d 条 (store_id=%s, data_category=%s), 耗时 %.1fms",
-        len(vec_results),
-        store_id or "全部",
-        category or "全部",
-        step_ms["faiss"],
-    )
-    # 向量召回阶段：表格打印 query、切片预览与相似度
-    _log_vector_recall_slices(question, vec_results, metadata)
-
-    with _measure_step(step_ms, "bm25"):
-        if use_bm25:
-            bm25_results = _filter_search_results(
-                search_bm25(question, faiss_k if category else retrieve_k, persistence),
+                search_faiss(query_vec, faiss_k, persistence),
                 metadata,
                 store_id,
                 data_category=category,
             )[:retrieve_k]
-        else:
-            bm25_results = []
-    if use_bm25:
-        logger.info(
-            "BM25 关键词检索: 候选 %d 条, 耗时 %.1fms",
-            len(bm25_results),
-            step_ms["bm25"],
-        )
-    else:
-        logger.info("BM25 检索已跳过 (--no-bm25)")
-
-    with _measure_step(step_ms, "hybrid_merge"):
-        merged = hybrid_merge(vec_results, bm25_results, alpha)[:retrieve_k]
-    logger.info(
-        "混合融合 (alpha=%.2f): 去重后 %d 条, 耗时 %.1fms",
-        alpha,
-        len(merged),
-        step_ms["hybrid_merge"],
-    )
-
-    candidates: list[tuple[str, dict[str, Any]]] = []
-    score_lookup: dict[str, tuple[float, float, float]] = {}
-    for cid, hybrid, v, b in merged:
-        meta = metadata.get(cid)
-        if not meta:
-            continue
-        candidates.append((cid, meta))
-        score_lookup[cid] = (hybrid, v, b)
-
-    with _measure_step(step_ms, "rerank"):
-        if use_rerank and candidates:
-            reranked = rerank(question, candidates, top_k)
-        else:
-            reranked = [
-                (cid, hybrid, metadata[cid])
-                for cid, hybrid, _, _ in merged[:top_k]
-                if cid in metadata
-            ]
-    rerank_pairs = [(cid, score) for cid, score, _ in reranked]
-    if use_rerank and candidates:
-        logger.info(
-            "Rerank 重排: 输入 %d 条 -> top_k %d 条, 耗时 %.1fms",
-            len(candidates),
-            len(rerank_pairs),
-            step_ms["rerank"],
-        )
-    else:
-        logger.info(
-            "Rerank 已跳过 (--no-rerank), 取 hybrid top %d, 耗时 %.1fms",
-            len(rerank_pairs),
-            step_ms["rerank"],
-        )
-
-    results: list[RetrievalResult] = []
-    hit_ids: list[str] = []
-    for cid, rscore, meta in reranked:
-        if score_threshold > 0 and rscore < score_threshold:
-            continue
-        hybrid, v, b = score_lookup.get(cid, (0.0, 0.0, 0.0))
-        hit_ids.append(cid)
-        results.append(
-            _retrieval_result_from_meta(
-                meta,
-                chunk_id=cid,
-                score=rscore,
-                vector_score=v,
-                bm25_score=b,
-                hybrid_score=hybrid,
+        if category and not vec_results:
+            # 类别子集过稀时回退全库，避免空召回
+            logger.info(
+                "Faiss 类别过滤无结果 (data_category=%s)，回退全库召回",
+                category,
             )
-        )
-
-    parent_ids: list[str] = []
-    with _measure_step(step_ms, "parent_recall"):
-        if parent_enabled:
-            parent_ids = resolve_parent_chunks(hit_ids, metadata)
-            for pid in parent_ids:
-                pmeta = metadata.get(pid)
-                if not pmeta:
-                    continue
-                results.insert(
-                    0,
-                    _retrieval_result_from_meta(
-                        pmeta,
-                        chunk_id=pid,
-                        is_parent_context=True,
-                    ),
+            with _measure_step(step_ms, "faiss"):
+                vec_results = _filter_search_results(
+                    search_faiss(query_vec, retrieve_k, persistence),
+                    metadata,
+                    store_id,
+                    data_category=None,
                 )
-    if parent_enabled:
+            category = None
         logger.info(
-            "MD 父块召回: 追加 %d 个父块, 耗时 %.1fms",
-            len(parent_ids),
-            step_ms["parent_recall"],
+            "Faiss 向量检索: 候选 %d 条 (store_id=%s, data_category=%s), 耗时 %.1fms",
+            len(vec_results),
+            store_id or "全部",
+            category or "全部",
+            step_ms["faiss"],
+        )
+        # 向量召回阶段：表格打印 query、切片预览与相似度
+        _log_vector_recall_slices(question, vec_results, metadata)
+
+        with _measure_step(step_ms, "bm25"):
+            if use_bm25:
+                bm25_results = _filter_search_results(
+                    search_bm25(
+                        question, faiss_k if category else retrieve_k, persistence
+                    ),
+                    metadata,
+                    store_id,
+                    data_category=category,
+                )[:retrieve_k]
+            else:
+                bm25_results = []
+        if use_bm25:
+            logger.info(
+                "BM25 关键词检索: 候选 %d 条, 耗时 %.1fms",
+                len(bm25_results),
+                step_ms["bm25"],
+            )
+        else:
+            logger.info("BM25 检索已跳过 (--no-bm25)")
+
+        with _measure_step(step_ms, "hybrid_merge"):
+            merged = hybrid_merge(vec_results, bm25_results, alpha)[:retrieve_k]
+        logger.info(
+            "混合融合 (alpha=%.2f): 去重后 %d 条, 耗时 %.1fms",
+            alpha,
+            len(merged),
+            step_ms["hybrid_merge"],
         )
 
-    total_ms = sum(step_ms.values())
-    logger.info(
-        "检索完成: 直接命中 %d 条, 父块 %d 条, 总耗时 %.1fms",
-        len(hit_ids),
-        len(parent_ids),
-        total_ms,
-    )
+        candidates: list[tuple[str, dict[str, Any]]] = []
+        score_lookup: dict[str, tuple[float, float, float]] = {}
+        for cid, hybrid, v, b in merged:
+            meta = metadata.get(cid)
+            if not meta:
+                continue
+            candidates.append((cid, meta))
+            score_lookup[cid] = (hybrid, v, b)
 
-    trace = RetrievalTrace(
-        query=question,
-        store_id=store_id,
-        retrieve_k=retrieve_k,
-        top_k=top_k,
-        use_bm25=use_bm25,
-        use_rerank=use_rerank,
-        alpha=alpha,
-        vec_results=vec_results,
-        bm25_results=bm25_results,
-        merged=merged,
-        reranked=rerank_pairs,
-        parent_ids=parent_ids,
-        step_ms=step_ms,
-        metadata=metadata,
-    )
+        with _measure_step(step_ms, "rerank"):
+            if use_rerank and candidates:
+                reranked = rerank(question, candidates, top_k)
+            else:
+                reranked = [
+                    (cid, hybrid, metadata[cid])
+                    for cid, hybrid, _, _ in merged[:top_k]
+                    if cid in metadata
+                ]
+        rerank_pairs = [(cid, score) for cid, score, _ in reranked]
+        if use_rerank and candidates:
+            logger.info(
+                "Rerank 重排: 输入 %d 条 -> top_k %d 条, 耗时 %.1fms",
+                len(candidates),
+                len(rerank_pairs),
+                step_ms["rerank"],
+            )
+        else:
+            logger.info(
+                "Rerank 已跳过 (--no-rerank), 取 hybrid top %d, 耗时 %.1fms",
+                len(rerank_pairs),
+                step_ms["rerank"],
+            )
 
-    if return_trace:
-        return results, trace
-    return results
+        results: list[RetrievalResult] = []
+        hit_ids: list[str] = []
+        for cid, rscore, meta in reranked:
+            if score_threshold > 0 and rscore < score_threshold:
+                continue
+            hybrid, v, b = score_lookup.get(cid, (0.0, 0.0, 0.0))
+            hit_ids.append(cid)
+            results.append(
+                _retrieval_result_from_meta(
+                    meta,
+                    chunk_id=cid,
+                    score=rscore,
+                    vector_score=v,
+                    bm25_score=b,
+                    hybrid_score=hybrid,
+                )
+            )
+
+        parent_ids: list[str] = []
+        with _measure_step(step_ms, "parent_recall"):
+            if parent_enabled:
+                parent_ids = resolve_parent_chunks(hit_ids, metadata)
+                for pid in parent_ids:
+                    pmeta = metadata.get(pid)
+                    if not pmeta:
+                        continue
+                    results.insert(
+                        0,
+                        _retrieval_result_from_meta(
+                            pmeta,
+                            chunk_id=pid,
+                            is_parent_context=True,
+                        ),
+                    )
+        if parent_enabled:
+            logger.info(
+                "MD 父块召回: 追加 %d 个父块, 耗时 %.1fms",
+                len(parent_ids),
+                step_ms["parent_recall"],
+            )
+
+        total_ms = sum(step_ms.values())
+        logger.info(
+            "检索完成: 直接命中 %d 条, 父块 %d 条, 总耗时 %.1fms",
+            len(hit_ids),
+            len(parent_ids),
+            total_ms,
+        )
+
+        trace = RetrievalTrace(
+            query=question,
+            store_id=store_id,
+            retrieve_k=retrieve_k,
+            top_k=top_k,
+            use_bm25=use_bm25,
+            use_rerank=use_rerank,
+            alpha=alpha,
+            vec_results=vec_results,
+            bm25_results=bm25_results,
+            merged=merged,
+            reranked=rerank_pairs,
+            parent_ids=parent_ids,
+            step_ms=step_ms,
+            metadata=metadata,
+        )
+        _update_rag_search_span_output(
+            step_ms=step_ms,
+            hit_ids=hit_ids,
+            parent_ids=parent_ids,
+            results=results,
+            data_category=category,
+        )
+
+        if return_trace:
+            return results, trace
+        return results
 
 
 def build_context(retrieval_results: list[RetrievalResult]) -> str:
