@@ -329,9 +329,10 @@ sequenceDiagram
         GW->>Out: 忙时回复 + ETA
     else 空闲
         Gate-->>GW: true
+        GW->>Out: 进度 received（单条）
         GW->>Agent: _dispatch → 正常回合
-        Agent->>Agent: COT + 工具调用
-        Agent->>Out: 回答（群聊可引用原问题）
+        Agent->>Out: 进度 searching / summarizing（发新撤旧）
+        Agent->>Out: 撤回进度 + 纯答案（群聊可引用原问题）
         GW->>Gate: release(scope_key)
     end
 ```
@@ -342,6 +343,18 @@ sequenceDiagram
 | 群聊按人隔离 | `dingtalk_busy_scope_key` | `group_user_isolation = true` |
 | 动态 ETA | `estimate_dingtalk_query_seconds` | `prompt.yaml` → `dingtalk_busy_eta_seconds` |
 | 群聊引用回复 | `_patch_dingtalk_channel_group_quote_reply` | `dingtalk_group_quote_*` 模板 |
+| 阶段进度（方案二） | `dingtalk_progress_set_stage` / `finalize` | `progress_enabled`；文案 `dingtalk_progress` |
+
+**阶段进度**（单条气泡，发新撤旧；终态只留纯答案）：
+
+| 时机 | 阶段键 | 文案键 |
+| --- | --- | --- |
+| turn 获得锁并开始 | `received` | `dingtalk_progress.received`（含 ETA） |
+| 首次工具开始 | `searching` | `dingtalk_progress.searching` |
+| 无工具终答迭代 | `summarizing` | `dingtalk_progress.summarizing` |
+| 最终 Outbound（非 `_progress`） | 撤回当前进度 | 再发纯答案（正文不含进度句） |
+
+撤回失败时打 WARN，仍发送最终答案（可能残留 1 条进度）。Web/Gradio 流式行为不变。
 
 **ETA 粗估规则**（[`tools.py`](../agent/tools.py)）：
 
@@ -423,7 +436,7 @@ stateDiagram-v2
 | --- | --- |
 | `[nanobot_agent]` | workspace、timezone、bot_name、temperature、gateway_port |
 | `[nanobot_agent.channels]` | `send_tool_hints` 等 |
-| `[nanobot_agent.dingtalk]` | 钉钉 clientId/Secret、allowFrom、group_user_isolation |
+| `[nanobot_agent.dingtalk]` | 钉钉 clientId/Secret、allowFrom、group_user_isolation、progress_enabled |
 | `[nanobot_agent.mcp_servers.*]` | MCP stdio 服务列表 |
 | `[rag_qa]` | LLM model、AGICTO URL（经 env 覆盖） |
 

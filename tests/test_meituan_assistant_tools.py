@@ -162,3 +162,99 @@ class TestAmapEnforcement:
             tools_used=["agentic_search"],
             amap_retries=tools_mod.MAX_AMAP_ENFORCE_RETRIES,
         )
+
+
+class TestDingtalkProgressStateMachine:
+    """钉钉方案二：单条进度发新撤旧；终态正文无进度句"""
+
+    def setup_method(self) -> None:
+        tools_mod.clear_dingtalk_progress_state()
+        tools_mod._dingtalk_channel_ref["ch"] = None
+
+    def teardown_method(self) -> None:
+        tools_mod.clear_dingtalk_progress_state()
+        tools_mod._dingtalk_channel_ref["ch"] = None
+
+    def test_chat_id_from_session_key(self):
+        assert (
+            tools_mod.dingtalk_chat_id_from_session_key(
+                "dingtalk:group:cidQ+MW3c2lygPI7odrc05RTg==:036827205221147129"
+            )
+            == "group:cidQ+MW3c2lygPI7odrc05RTg=="
+        )
+        assert tools_mod.dingtalk_chat_id_from_session_key("dingtalk:0368") == "0368"
+        assert tools_mod.dingtalk_chat_id_from_session_key("web:1") is None
+
+    def test_stage_switch_keeps_single_process_query_key(self):
+        sent: list[str] = []
+        recalled: list[str] = []
+
+        class _FakeChannel:
+            async def send_markdown_returning_key(self, chat_id: str, content: str) -> str:
+                sent.append(content)
+                return f"key-{len(sent)}"
+
+            async def recall_robot_messages(self, chat_id: str, keys: list[str]) -> bool:
+                recalled.extend(keys)
+                return True
+
+        tools_mod.register_dingtalk_channel(_FakeChannel())
+        sk = "dingtalk:group:cidABC:u1"
+        cid = "group:cidABC"
+
+        async def _run() -> None:
+            with patch.object(tools_mod, "is_dingtalk_progress_enabled", return_value=True):
+                await tools_mod.dingtalk_progress_set_stage(sk, cid, "received", eta_seconds=90)
+                await tools_mod.dingtalk_progress_set_stage(sk, cid, "searching")
+                await tools_mod.dingtalk_progress_set_stage(sk, cid, "searching")  # 同阶段跳过
+                await tools_mod.dingtalk_progress_set_stage(sk, cid, "summarizing")
+                state = tools_mod._dingtalk_progress_states[sk]
+                assert state.process_query_key == "key-3"
+                assert state.stage == "summarizing"
+                await tools_mod.dingtalk_progress_finalize(sk)
+                assert sk not in tools_mod._dingtalk_progress_states
+
+        asyncio.run(_run())
+        assert len(sent) == 3
+        assert "已收到" in sent[0]
+        assert "正在检索" in sent[1]
+        assert "正在整理" in sent[2]
+        assert recalled == ["key-1", "key-2", "key-3"]
+
+    def test_final_reply_must_not_contain_progress_phrase(self):
+        answer = "5月销售额为 **12.3** 万元，环比略有上升。"
+        assert not tools_mod.final_reply_contains_progress_phrase(answer)
+        wrapped = tools_mod.wrap_dingtalk_outbound_content(
+            answer,
+            chat_id="group:cidX",
+            sender_name="测",
+            question="5月销售额多少",
+            metadata={},
+        )
+        assert not tools_mod.final_reply_contains_progress_phrase(wrapped)
+        for stage in tools_mod.DINGTALK_PROGRESS_STAGES:
+            text = tools_mod.load_dingtalk_progress_text(stage, eta_seconds=60)
+            assert tools_mod.final_reply_contains_progress_phrase(text)
+
+    def test_finalize_before_answer_clears_key(self):
+        class _FakeChannel:
+            async def send_markdown_returning_key(self, chat_id: str, content: str) -> str:
+                return "pqk-1"
+
+            async def recall_robot_messages(self, chat_id: str, keys: list[str]) -> bool:
+                assert keys == ["pqk-1"]
+                return True
+
+        tools_mod.register_dingtalk_channel(_FakeChannel())
+
+        async def _run() -> None:
+            with patch.object(tools_mod, "is_dingtalk_progress_enabled", return_value=True):
+                await tools_mod.dingtalk_progress_set_stage(
+                    "dingtalk:u1", "u1", "received", eta_seconds=30
+                )
+                await tools_mod.dingtalk_progress_finalize("dingtalk:u1")
+                # 再次 finalize 应为幂等空操作
+                await tools_mod.dingtalk_progress_finalize("dingtalk:u1")
+
+        asyncio.run(_run())
+        assert not tools_mod._dingtalk_progress_states

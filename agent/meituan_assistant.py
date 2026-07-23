@@ -774,6 +774,40 @@ def _build_langfuse_iteration_hook() -> Any:
     return LangfuseIterationHook()
 
 
+def _build_dingtalk_progress_hook() -> Any:
+    """钉钉回合：工具开始→检索中；无工具终答迭代→汇总中"""
+    from nanobot.agent.hook import AgentHook, AgentHookContext
+
+    class DingTalkProgressHook(AgentHook):
+        async def before_execute_tools(self, context: AgentHookContext) -> None:
+            sk = str(context.session_key or "")
+            if not sk.startswith("dingtalk:"):
+                return
+            if not agent_tools.is_dingtalk_progress_enabled():
+                return
+            chat_id = agent_tools.dingtalk_chat_id_from_session_key(sk)
+            if not chat_id:
+                return
+            await agent_tools.dingtalk_progress_set_stage(sk, chat_id, "searching")
+
+        async def after_iteration(self, context: AgentHookContext) -> None:
+            if context.tool_calls:
+                return
+            if context.response is None or not (context.response.content or "").strip():
+                return
+            sk = str(context.session_key or "")
+            if not sk.startswith("dingtalk:"):
+                return
+            if not agent_tools.is_dingtalk_progress_enabled():
+                return
+            chat_id = agent_tools.dingtalk_chat_id_from_session_key(sk)
+            if not chat_id:
+                return
+            await agent_tools.dingtalk_progress_set_stage(sk, chat_id, "summarizing")
+
+    return DingTalkProgressHook()
+
+
 def _build_gateway_agent_hooks() -> list[Any]:
     """Gateway AgentLoop 全局 Hook（与 Web 流式 Hook 中业务 Hook 对齐）"""
     from nanobot_config import is_langfuse_enabled, is_log_qa_enabled
@@ -783,6 +817,7 @@ def _build_gateway_agent_hooks() -> list[Any]:
         _build_agentic_search_fence_hook(),
         _build_external_fetch_fence_hook(),
         _build_tool_fencing_hook(),
+        _build_dingtalk_progress_hook(),
     ]
     if is_langfuse_enabled():
         hooks.append(_build_langfuse_iteration_hook())
@@ -1305,16 +1340,152 @@ async def _dingtalk_busy_reply_if_active(agent: Any, msg: Any, effective_key: st
 
 
 def _patch_dingtalk_channel_group_quote_reply() -> Any:
-    """钉钉群聊出站消息套用引用回复格式（正常回答与忙时提示）"""
+    """钉钉群聊出站：引用回复 + 进度发送/撤回（返回 processQueryKey）"""
+    import json
     from dataclasses import replace
 
     from nanobot.bus.events import OutboundMessage
     from nanobot.channels.dingtalk import DingTalkChannel
 
     original_send = DingTalkChannel.send
+    original_start = DingTalkChannel.start
+
+    async def _start_and_register(self: Any) -> None:
+        agent_tools.register_dingtalk_channel(self)
+        await original_start(self)
+
+    async def _send_batch_message_returning_key(
+        self: Any,
+        token: str,
+        chat_id: str,
+        msg_key: str,
+        msg_param: dict[str, Any],
+    ) -> str | None:
+        """发送消息并解析 processQueryKey（进度气泡用）"""
+        if not self._http:
+            self.logger.warning("HTTP client not initialized, cannot send progress")
+            return None
+        headers = {"x-acs-dingtalk-access-token": token}
+        if chat_id.startswith("group:"):
+            url = "https://api.dingtalk.com/v1.0/robot/groupMessages/send"
+            payload = {
+                "robotCode": self.config.client_id,
+                "openConversationId": chat_id[6:],
+                "msgKey": msg_key,
+                "msgParam": json.dumps(msg_param, ensure_ascii=False),
+            }
+        else:
+            url = "https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend"
+            payload = {
+                "robotCode": self.config.client_id,
+                "userIds": [chat_id],
+                "msgKey": msg_key,
+                "msgParam": json.dumps(msg_param, ensure_ascii=False),
+            }
+        try:
+            resp = await self._http.post(url, json=payload, headers=headers)
+            body = resp.text
+            if resp.status_code != 200:
+                self.logger.error(
+                    "progress send failed msgKey={} status={} body={}",
+                    msg_key,
+                    resp.status_code,
+                    body[:500],
+                )
+                return None
+            try:
+                result = resp.json()
+            except Exception:
+                result = {}
+            errcode = result.get("errcode")
+            if errcode not in (None, 0):
+                self.logger.error(
+                    "progress send api error msgKey={} errcode={} body={}",
+                    msg_key,
+                    errcode,
+                    body[:500],
+                )
+                return None
+            key = result.get("processQueryKey")
+            if not key:
+                keys = result.get("processQueryKeys") or []
+                if isinstance(keys, list) and keys:
+                    key = keys[0]
+            return str(key) if key else None
+        except Exception:
+            self.logger.exception("Error sending progress message msgKey={}", msg_key)
+            return None
+
+    async def send_markdown_returning_key(self: Any, chat_id: str, content: str) -> str | None:
+        """发送 Markdown 进度文案，返回 processQueryKey"""
+        token = await self._get_access_token()
+        if not token:
+            return None
+        return await _send_batch_message_returning_key(
+            self,
+            token,
+            chat_id,
+            "sampleMarkdown",
+            {"text": content, "title": "进度"},
+        )
+
+    async def recall_robot_messages(self: Any, chat_id: str, process_query_keys: list[str]) -> bool:
+        """撤回机器人消息：群聊 groupMessages/recall，单聊 otoMessages/batchRecall"""
+        keys = [str(k) for k in process_query_keys if k]
+        if not keys:
+            return True
+        token = await self._get_access_token()
+        if not token or not self._http:
+            return False
+        headers = {"x-acs-dingtalk-access-token": token}
+        if chat_id.startswith("group:"):
+            url = "https://api.dingtalk.com/v1.0/robot/groupMessages/recall"
+            payload = {
+                "openConversationId": chat_id[6:],
+                "robotCode": self.config.client_id,
+                "processQueryKeys": keys,
+            }
+        else:
+            url = "https://api.dingtalk.com/v1.0/robot/otoMessages/batchRecall"
+            payload = {
+                "robotCode": self.config.client_id,
+                "processQueryKeys": keys,
+            }
+        try:
+            resp = await self._http.post(url, json=payload, headers=headers)
+            body = resp.text
+            if resp.status_code != 200:
+                self.logger.warning(
+                    "recall failed status={} body={}",
+                    resp.status_code,
+                    body[:500],
+                )
+                return False
+            try:
+                result = resp.json()
+            except Exception:
+                result = {}
+            errcode = result.get("errcode")
+            if errcode not in (None, 0):
+                self.logger.warning(
+                    "recall api error errcode={} body={}",
+                    errcode,
+                    body[:500],
+                )
+                return False
+            return True
+        except Exception:
+            self.logger.exception("Error recalling dingTalk messages")
+            return False
 
     async def _send_with_group_quote(self: Any, msg: OutboundMessage) -> None:
+        agent_tools.register_dingtalk_channel(self)
         meta = dict(msg.metadata or {})
+        # 最终答案（非进度）出站前先撤回进度气泡
+        if not meta.get("_progress"):
+            scope = agent_tools.get_dingtalk_progress_scope()
+            if scope and agent_tools.is_dingtalk_progress_enabled():
+                await agent_tools.dingtalk_progress_finalize(scope)
         pipeline_trace(
             "dingtalk.outbound.send",
             chat_id=msg.chat_id,
@@ -1335,8 +1506,11 @@ def _patch_dingtalk_channel_group_quote_reply() -> Any:
             content_len=len(msg.content or ""),
         )
 
+    DingTalkChannel.start = _start_and_register  # type: ignore[method-assign]
     DingTalkChannel.send = _send_with_group_quote  # type: ignore[method-assign]
-    return original_send
+    DingTalkChannel.send_markdown_returning_key = send_markdown_returning_key  # type: ignore[method-assign]
+    DingTalkChannel.recall_robot_messages = recall_robot_messages  # type: ignore[method-assign]
+    return original_send, original_start
 
 
 def _patch_message_bus_pipeline_trace() -> tuple[Any, Any]:
@@ -1494,6 +1668,7 @@ def _patch_agent_loop_for_dingtalk_single_turn() -> tuple[Any, Any]:
 
         msg = dataclasses.replace(msg, content=inbound.pass_message, metadata=meta)
         agent_tools.start_dingtalk_turn(session_key, original_question)
+        progress_scope_token = agent_tools.bind_dingtalk_progress_scope(session_key)
         pipeline_trace(
             "dingtalk.turn.start",
             session_key=session_key,
@@ -1502,6 +1677,12 @@ def _patch_agent_loop_for_dingtalk_single_turn() -> tuple[Any, Any]:
             question=original_question,
         )
         try:
+            await agent_tools.dingtalk_progress_set_stage(
+                session_key,
+                msg.chat_id,
+                "received",
+                eta_seconds=agent_tools.estimate_dingtalk_query_seconds(original_question),
+            )
             from nanobot_config import agent_turn_context, is_langfuse_enabled
 
             with agent_turn_context(
@@ -1533,6 +1714,11 @@ def _patch_agent_loop_for_dingtalk_single_turn() -> tuple[Any, Any]:
                     )
         finally:
             pipeline_trace("dingtalk.turn.end", session_key=session_key, question=original_question)
+            try:
+                await agent_tools.dingtalk_progress_finalize(session_key)
+            except Exception:
+                logger.exception("dingtalk progress finalize failed session={}", session_key)
+            agent_tools.reset_dingtalk_progress_scope(progress_scope_token)
             agent_tools.clear_dingtalk_turn(session_key)
             await _dingtalk_single_chat_gate.release(scope_key)
 
@@ -1672,7 +1858,7 @@ def run_gateway(
 
     AgentLoop.from_config = _from_config_with_operations_tools  # type: ignore[method-assign]
     original_dispatch, original_run = _patch_agent_loop_for_dingtalk_single_turn()
-    original_dingtalk_send = _patch_dingtalk_channel_group_quote_reply()
+    original_dingtalk_send, original_dingtalk_start = _patch_dingtalk_channel_group_quote_reply()
     from nanobot_config import is_log_qa_enabled
 
     original_publish_inbound: Any = None
@@ -1694,6 +1880,10 @@ def run_gateway(
             MessageBus.publish_inbound = original_publish_inbound  # type: ignore[method-assign]
             MessageBus.publish_outbound = original_publish_outbound  # type: ignore[method-assign]
         DingTalkChannel.send = original_dingtalk_send  # type: ignore[method-assign]
+        DingTalkChannel.start = original_dingtalk_start  # type: ignore[method-assign]
+        for attr in ("send_markdown_returning_key", "recall_robot_messages"):
+            if hasattr(DingTalkChannel, attr):
+                delattr(DingTalkChannel, attr)
         AgentLoop._dispatch = original_dispatch  # type: ignore[method-assign]
         AgentLoop.run = original_run  # type: ignore[method-assign]
         AgentLoop.from_config = classmethod(original_from_config)  # type: ignore[method-assign]

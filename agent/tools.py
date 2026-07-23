@@ -30,10 +30,11 @@ if sys.platform == "win32":
             _stream.reconfigure(encoding="utf-8", errors="replace")
 
 import asyncio
+import contextvars
 import importlib.util
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -831,6 +832,275 @@ def build_dingtalk_busy_reply_content(
         sender_name=sender_name,
         question=question,
     )
+
+
+# ---------------------------------------------------------------------------
+# 钉钉阶段进度（方案二：单条进度发新撤旧，终态只留纯答案）
+# ---------------------------------------------------------------------------
+
+DINGTALK_PROGRESS_STAGES = ("received", "searching", "summarizing")
+
+_dingtalk_progress_scope: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "dingtalk_progress_scope", default=None
+)
+_dingtalk_channel_ref: dict[str, Any] = {"ch": None}
+
+
+@dataclass
+class DingTalkProgressState:
+    """单个钉钉 turn 的进度气泡状态（最多保留一条 processQueryKey）"""
+
+    chat_id: str
+    stage: str | None = None
+    process_query_key: str | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+_dingtalk_progress_states: dict[str, DingTalkProgressState] = {}
+
+
+def is_dingtalk_progress_enabled() -> bool:
+    """是否启用钉钉阶段进度气泡"""
+    try:
+        from nanobot_config import get_nanobot_agent_config
+
+        dingtalk_cfg = get_nanobot_agent_config().get("dingtalk") or {}
+        return bool(dingtalk_cfg.get("progress_enabled", True))
+    except Exception:
+        return True
+
+
+def register_dingtalk_channel(channel: Any) -> None:
+    """登记钉钉 Channel 实例，供进度发送/撤回直连 OpenAPI"""
+    if channel is not None:
+        _dingtalk_channel_ref["ch"] = channel
+
+
+def get_dingtalk_channel() -> Any | None:
+    """当前已登记的钉钉 Channel"""
+    return _dingtalk_channel_ref.get("ch")
+
+
+def bind_dingtalk_progress_scope(session_key: str) -> contextvars.Token:
+    """绑定当前协程的钉钉进度作用域（最终出站前据此撤回进度）"""
+    return _dingtalk_progress_scope.set(session_key)
+
+
+def reset_dingtalk_progress_scope(token: contextvars.Token) -> None:
+    """复位进度作用域 ContextVar"""
+    _dingtalk_progress_scope.reset(token)
+
+
+def get_dingtalk_progress_scope() -> str | None:
+    """读取当前协程绑定的进度 session_key"""
+    return _dingtalk_progress_scope.get()
+
+
+def dingtalk_chat_id_from_session_key(session_key: str) -> str | None:
+    """从 dingtalk session_key 解析出站用的 chat_id"""
+    key = str(session_key or "")
+    if not key.startswith("dingtalk:"):
+        return None
+    rest = key[len("dingtalk:") :]
+    if rest.startswith("group:"):
+        parts = rest.split(":")
+        if len(parts) >= 2:
+            return f"group:{parts[1]}"
+        return rest
+    return rest or None
+
+
+def load_dingtalk_progress_templates() -> dict[str, str]:
+    """读取钉钉进度阶段文案模板"""
+    raw = load_operations_agent_prompts().get("dingtalk_progress") or {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v).strip() for k, v in raw.items() if str(v).strip()}
+
+
+def load_dingtalk_progress_text(stage: str, *, eta_seconds: int | None = None) -> str:
+    """按阶段生成进度文案（禁止拼进最终答案）"""
+    defaults = {
+        "received": "已收到，开始处理（预计约 {eta_seconds} 秒）…",
+        "searching": "正在检索运营数据…",
+        "summarizing": "正在整理答复…",
+    }
+    templates = load_dingtalk_progress_templates()
+    template = templates.get(stage) or defaults.get(stage) or ""
+    if not template:
+        return ""
+    if eta_seconds is None:
+        eta_seconds = _dingtalk_busy_eta_config().get("default", 60)
+    eta_seconds = max(5, int(eta_seconds))
+    try:
+        return template.format(eta_seconds=eta_seconds)
+    except (KeyError, ValueError):
+        return template
+
+
+def dingtalk_progress_template_snippets() -> list[str]:
+    """进度模板中的特征短句（用于断言最终正文不含进度句）"""
+    snippets: list[str] = []
+    for stage in DINGTALK_PROGRESS_STAGES:
+        text = load_dingtalk_progress_text(stage, eta_seconds=60)
+        if not text:
+            continue
+        # 去掉可变 ETA 后取稳定子串
+        stable = re.sub(r"\d+", "", text)
+        stable = re.sub(r"\s+", "", stable)
+        if len(stable) >= 4:
+            snippets.append(stable[:12])
+        snippets.append(text.split("（")[0].strip() or text[:8])
+    # 固定关键词兜底
+    snippets.extend(["正在检索运营数据", "正在整理答复", "已收到，开始处理"])
+    return [s for s in dict.fromkeys(snippets) if s]
+
+
+def final_reply_contains_progress_phrase(content: str) -> bool:
+    """最终用户可见正文是否误含进度模板句"""
+    body = str(content or "")
+    if not body:
+        return False
+    for phrase in ("正在检索运营数据", "正在整理答复", "已收到，开始处理"):
+        if phrase in body:
+            return True
+    return False
+
+
+def clear_dingtalk_progress_state(session_key: str | None = None) -> None:
+    """清理进度状态（测试或 turn 结束兜底）"""
+    if session_key is None:
+        _dingtalk_progress_states.clear()
+        return
+    _dingtalk_progress_states.pop(session_key, None)
+
+
+async def dingtalk_send_progress_message(chat_id: str, content: str) -> str | None:
+    """发送进度 Markdown，返回 processQueryKey；失败返回 None"""
+    channel = get_dingtalk_channel()
+    if channel is None or not content.strip():
+        return None
+    send_fn = getattr(channel, "send_markdown_returning_key", None)
+    if send_fn is None:
+        return None
+    try:
+        key = await send_fn(chat_id, content.strip())
+        return str(key) if key else None
+    except Exception:
+        pipeline_trace(
+            "dingtalk.progress.send_error",
+            chat_id=chat_id,
+            content_len=len(content),
+        )
+        return None
+
+
+async def dingtalk_recall_messages(chat_id: str, process_query_keys: list[str]) -> bool:
+    """撤回钉钉机器人消息（群聊/单聊按 chat_id 分流）"""
+    keys = [k for k in process_query_keys if k]
+    if not keys:
+        return True
+    channel = get_dingtalk_channel()
+    if channel is None:
+        return False
+    recall_fn = getattr(channel, "recall_robot_messages", None)
+    if recall_fn is None:
+        return False
+    try:
+        return bool(await recall_fn(chat_id, keys))
+    except Exception:
+        pipeline_trace(
+            "dingtalk.progress.recall_error",
+            chat_id=chat_id,
+            keys=",".join(keys),
+        )
+        return False
+
+
+async def dingtalk_progress_set_stage(
+    session_key: str,
+    chat_id: str,
+    stage: str,
+    *,
+    eta_seconds: int | None = None,
+) -> None:
+    """切换进度阶段：先撤旧进度再发新文案，全程最多一条进度气泡"""
+    if not is_dingtalk_progress_enabled():
+        return
+    if stage not in DINGTALK_PROGRESS_STAGES:
+        return
+    sk = str(session_key or "").strip()
+    cid = str(chat_id or "").strip()
+    if not sk or not cid:
+        return
+
+    state = _dingtalk_progress_states.get(sk)
+    if state is None:
+        state = DingTalkProgressState(chat_id=cid)
+        _dingtalk_progress_states[sk] = state
+    else:
+        state.chat_id = cid
+
+    async with state.lock:
+        if state.stage == stage:
+            return
+        text = load_dingtalk_progress_text(stage, eta_seconds=eta_seconds)
+        if not text:
+            return
+
+        old_key = state.process_query_key
+        if old_key:
+            ok = await dingtalk_recall_messages(cid, [old_key])
+            pipeline_trace(
+                "dingtalk.progress.recall_old",
+                session_key=sk,
+                progress_stage=stage,
+                ok=ok,
+            )
+            state.process_query_key = None
+
+        new_key = await dingtalk_send_progress_message(cid, text)
+        state.stage = stage
+        state.process_query_key = new_key
+        pipeline_trace(
+            "dingtalk.progress.stage",
+            session_key=sk,
+            chat_id=cid,
+            progress_stage=stage,
+            has_key=bool(new_key),
+        )
+
+
+async def dingtalk_progress_finalize(session_key: str) -> None:
+    """终态：撤回当前进度气泡并清理状态（不发送答案）"""
+    sk = str(session_key or "").strip()
+    if not sk:
+        return
+    state = _dingtalk_progress_states.get(sk)
+    if state is None:
+        return
+
+    async with state.lock:
+        key = state.process_query_key
+        cid = state.chat_id
+        if key:
+            ok = await dingtalk_recall_messages(cid, [key])
+            pipeline_trace(
+                "dingtalk.progress.finalize",
+                session_key=sk,
+                chat_id=cid,
+                ok=ok,
+            )
+            if not ok:
+                # 撤回失败仍继续发最终答案；可能残留 1 条进度
+                pipeline_trace(
+                    "dingtalk.progress.finalize_warn",
+                    session_key=sk,
+                    note="recall_failed_keep_answer",
+                )
+        state.process_query_key = None
+        state.stage = None
+    _dingtalk_progress_states.pop(sk, None)
 
 
 def get_tool_description(tool_key: str, fallback: str) -> str:
