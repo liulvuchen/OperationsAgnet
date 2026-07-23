@@ -1742,6 +1742,35 @@ def _chunk_loc_label(meta: dict[str, Any]) -> str:
     return ""
 
 
+def _log_vector_recall_slices(
+    vec_results: list[tuple[str, float]],
+    metadata: dict[str, dict[str, Any]],
+) -> None:
+    """向量库召回后，在控制台为每条切片打印相似度（内积，等价余弦）"""
+    if not vec_results:
+        msg = "Faiss 向量召回切片: 无结果"
+        logger.info(msg)
+        print(msg, flush=True)
+        return
+    header = (
+        f"Faiss 向量召回切片明细（共 {len(vec_results)} 条，"
+        f"similarity=向量内积/余弦）:"
+    )
+    logger.info(header)
+    print(header, flush=True)
+    for i, (cid, score) in enumerate(vec_results, 1):
+        meta = metadata.get(cid, {})
+        source = meta.get("source_file", "") or "-"
+        loc = _chunk_loc_label(meta) or "-"
+        date_range = meta.get("date_range", "") or "-"
+        line = (
+            f"  #{i} similarity={float(score):.4f} | source={source} | "
+            f"{loc} | date_range={date_range} | id={cid[:8]}"
+        )
+        logger.info(line)
+        print(line, flush=True)
+
+
 def _retrieval_result_from_meta(
     meta: dict[str, Any],
     *,
@@ -1812,6 +1841,8 @@ def search(
         store_id or "全部",
         step_ms["faiss"],
     )
+    # 向量召回阶段：控制台逐条打印切片相似度，便于排查召回质量
+    _log_vector_recall_slices(vec_results, metadata)
 
     with _measure_step(step_ms, "bm25"):
         if use_bm25:
