@@ -1742,33 +1742,81 @@ def _chunk_loc_label(meta: dict[str, Any]) -> str:
     return ""
 
 
+def _preview_slice_text(text: str, max_chars: int = 72) -> str:
+    """表格单元格用：压缩空白并截断切片正文"""
+    compact = re.sub(r"\s+", " ", str(text or "").strip())
+    if len(compact) <= max_chars:
+        return compact
+    return compact[: max_chars - 3] + "..."
+
+
+def _format_vector_recall_table(
+    query: str,
+    vec_results: list[tuple[str, float]],
+    metadata: dict[str, dict[str, Any]],
+) -> str:
+    """生成向量召回表格文本（query + 切片 + 相似度）"""
+    lines: list[str] = [
+        "【向量库召回】",
+        f"Query: {query}",
+        f"召回条数: {len(vec_results)} | similarity=向量内积（等价余弦）",
+    ]
+    headers = ["#", "相似度", "来源文件", "位置", "日期范围", "知识切片预览"]
+    rows: list[list[str]] = []
+    for i, (cid, score) in enumerate(vec_results, 1):
+        meta = metadata.get(cid, {})
+        source = str(meta.get("source_file", "") or "-")
+        # 来源过长时保留末尾文件名，便于控制台对齐
+        if len(source) > 48:
+            source = "..." + source[-45:]
+        rows.append(
+            [
+                str(i),
+                f"{float(score):.4f}",
+                source,
+                _chunk_loc_label(meta) or "-",
+                str(meta.get("date_range", "") or "-"),
+                _preview_slice_text(str(meta.get("text", "") or "")),
+            ]
+        )
+
+    if not rows:
+        lines.append("(无召回切片)")
+        return "\n".join(lines)
+
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for j, cell in enumerate(row):
+            # 按显示宽度粗估：中文按 2 列宽，避免表格错位严重
+            display_w = sum(2 if ord(ch) > 127 else 1 for ch in cell)
+            widths[j] = max(widths[j], display_w)
+
+    def _pad(cell: str, width: int) -> str:
+        display_w = sum(2 if ord(ch) > 127 else 1 for ch in cell)
+        return cell + (" " * max(0, width - display_w))
+
+    sep = "+-" + "-+-".join("-" * w for w in widths) + "-+"
+    header_line = "| " + " | ".join(_pad(h, widths[i]) for i, h in enumerate(headers)) + " |"
+    lines.append(sep)
+    lines.append(header_line)
+    lines.append(sep)
+    for row in rows:
+        lines.append(
+            "| " + " | ".join(_pad(cell, widths[i]) for i, cell in enumerate(row)) + " |"
+        )
+    lines.append(sep)
+    return "\n".join(lines)
+
+
 def _log_vector_recall_slices(
+    query: str,
     vec_results: list[tuple[str, float]],
     metadata: dict[str, dict[str, Any]],
 ) -> None:
-    """向量库召回后，在控制台为每条切片打印相似度（内积，等价余弦）"""
-    if not vec_results:
-        msg = "Faiss 向量召回切片: 无结果"
-        logger.info(msg)
-        print(msg, flush=True)
-        return
-    header = (
-        f"Faiss 向量召回切片明细（共 {len(vec_results)} 条，"
-        f"similarity=向量内积/余弦）:"
-    )
-    logger.info(header)
-    print(header, flush=True)
-    for i, (cid, score) in enumerate(vec_results, 1):
-        meta = metadata.get(cid, {})
-        source = meta.get("source_file", "") or "-"
-        loc = _chunk_loc_label(meta) or "-"
-        date_range = meta.get("date_range", "") or "-"
-        line = (
-            f"  #{i} similarity={float(score):.4f} | source={source} | "
-            f"{loc} | date_range={date_range} | id={cid[:8]}"
-        )
-        logger.info(line)
-        print(line, flush=True)
+    """向量库召回后，以表格形式打印 query、切片与相似度"""
+    table = _format_vector_recall_table(query, vec_results, metadata)
+    logger.info("\n%s", table)
+    print(table, flush=True)
 
 
 def _retrieval_result_from_meta(
@@ -1841,8 +1889,8 @@ def search(
         store_id or "全部",
         step_ms["faiss"],
     )
-    # 向量召回阶段：控制台逐条打印切片相似度，便于排查召回质量
-    _log_vector_recall_slices(vec_results, metadata)
+    # 向量召回阶段：表格打印 query、切片预览与相似度
+    _log_vector_recall_slices(question, vec_results, metadata)
 
     with _measure_step(step_ms, "bm25"):
         if use_bm25:
