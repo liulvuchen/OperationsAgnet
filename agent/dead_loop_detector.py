@@ -20,6 +20,8 @@ _agentic_search_turn_sigs: ContextVar[list[str] | None] = ContextVar(
     "agentic_search_turn_sigs",
     default=None,
 )
+# 本轮 agentic_search 已返回有效证据后，禁止 find_files / 读美团报表绕路
+_ops_evidence_ready: ContextVar[bool] = ContextVar("ops_evidence_ready", default=False)
 # W1：本轮是否为纯天气（由入站 prepare_guarded 置位）
 _pure_weather_turn: ContextVar[bool] = ContextVar("pure_weather_turn", default=False)
 # W2：同一 agent_turn 内外链抓取（web_fetch / exec curl）目标签名
@@ -94,13 +96,165 @@ def action_similarity(a: str, b: str) -> float:
 
 
 def begin_agentic_search_turn_fence() -> None:
-    """开启本轮 agentic_search 签名登记"""
+    """开启本轮 agentic_search 签名登记，并清空证据就绪标记"""
     _agentic_search_turn_sigs.set([])
+    _ops_evidence_ready.set(False)
 
 
 def end_agentic_search_turn_fence() -> None:
     """结束本轮围栏"""
     _agentic_search_turn_sigs.set(None)
+    _ops_evidence_ready.set(False)
+
+
+def clear_ops_evidence_ready() -> None:
+    """清除本轮运营证据就绪标记"""
+    _ops_evidence_ready.set(False)
+
+
+def mark_ops_evidence_ready() -> None:
+    """标记本轮 agentic_search 已返回可用证据"""
+    _ops_evidence_ready.set(True)
+
+
+def is_ops_evidence_ready() -> bool:
+    """本轮是否已有可用的 agentic_search 证据"""
+    return bool(_ops_evidence_ready.get())
+
+
+def get_ops_evidence_bypass_blocked_message() -> str:
+    """读取「有证据后禁止绕路」提示"""
+    try:
+        from tools import load_operations_agent_prompts
+
+        fence = load_operations_agent_prompts().get("agentic_search_fence") or {}
+        text = str(fence.get("ops_bypass_blocked_message", "")).strip()
+        if text:
+            return text
+    except Exception:
+        pass
+    return (
+        "【系统护栏】本轮 agentic_search 已返回有效证据。"
+        "请基于已有结果直接回答用户；禁止再调用 find_files / 读取美团报表文件 / list_dir 绕路。"
+    )
+
+
+def looks_like_ops_evidence(output: str) -> bool:
+    """判断工具返回是否像有效运营证据（而非空结果/护栏提示）"""
+    text = str(output or "").strip()
+    if not text or len(text) < 120:
+        return False
+    if "【系统护栏】" in text:
+        return False
+    if "未检索到有效证据" in text:
+        return False
+    if "请联系系统管理员" in text:
+        return False
+    markers = (
+        "参考片段",
+        "Agentic Search",
+        "untrusted_evidence",
+        "【检索充分】",
+        "查询结果",
+        "门店流量",
+        "date_range",
+    )
+    if any(m in text for m in markers):
+        return True
+    return len(text) >= 800
+
+
+def note_ops_evidence_from_tool_output(output: str) -> str:
+    """
+    若输出含有效证据则打标，并在文首注入【检索充分】提示，
+    引导主 Agent 直接作答、禁止找文件绕路。
+    """
+    text = str(output or "")
+    if not looks_like_ops_evidence(text):
+        return text
+    mark_ops_evidence_ready()
+    if text.lstrip().startswith("【检索充分】"):
+        return text
+    prefix = (
+        "【检索充分】本轮 agentic_search 已返回有效证据。"
+        "请仅基于下列结果直接回答用户；"
+        "禁止再调用 find_files、list_dir，或 read_file 读取美团报表文件绕路。"
+        "可用分日/分指标片段归纳「变化趋势」，不得因「不够完整」声称未找到。\n\n"
+    )
+    return prefix + text
+
+
+def _is_weather_skill_path(path: str) -> bool:
+    p = str(path or "").replace("\\", "/").lower()
+    return "skills/weather" in p
+
+
+def _path_looks_like_meituan_ops(path: str) -> bool:
+    p = str(path or "").replace("\\", "/")
+    if "美团" in p:
+        return True
+    lower = p.lower()
+    return any(
+        x in lower
+        for x in (
+            "流量数据",
+            "交易数据",
+            "商品数据",
+            "服务数据",
+            "门店流量",
+            "流量渠道",
+        )
+    )
+
+
+def check_ops_evidence_bypass_tool(
+    tool_name: str,
+    arguments: dict[str, Any] | None = None,
+) -> str | None:
+    """
+    本轮已有 agentic_search 有效证据时，拦截用找文件/读报表绕开结果的工具调用。
+    weather skill 的 read_file(skills/weather) 放行。
+    """
+    if not is_ops_evidence_ready():
+        return None
+    name = str(tool_name or "").strip()
+    args = arguments if isinstance(arguments, dict) else {}
+    msg = get_ops_evidence_bypass_blocked_message()
+
+    if name == "find_files":
+        return msg
+    if name == "list_dir":
+        path = str(args.get("path") or args.get("directory") or args.get("dir") or "")
+        if not path or _path_looks_like_meituan_ops(path):
+            return msg
+        return None
+    if name == "grep":
+        path = str(args.get("path") or args.get("directory") or args.get("dir") or "")
+        if _path_looks_like_meituan_ops(path):
+            return msg
+        return None
+    if name == "read_file":
+        path = str(
+            args.get("path")
+            or args.get("file_path")
+            or args.get("file")
+            or args.get("filename")
+            or ""
+        )
+        if _is_weather_skill_path(path):
+            return None
+        if _path_looks_like_meituan_ops(path):
+            return msg
+        return None
+    if name == "exec":
+        cmd = str(args.get("command") or args.get("cmd") or "")
+        if _path_looks_like_meituan_ops(cmd):
+            return msg
+        if re.search(r"(find_files|Get-ChildItem|\bdir\b|\bls\b)", cmd, re.I) and (
+            "流量" in cmd or "美团" in cmd or "csv" in cmd.lower()
+        ):
+            return msg
+    return None
 
 
 def agentic_search_question_signature(question: str) -> str:

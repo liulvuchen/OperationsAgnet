@@ -123,6 +123,87 @@ class TestAgenticSearchTurnFence:
         assert check_agentic_search_turn_fence("任意问题") is None
 
 
+class TestOpsEvidenceBypassFence:
+    """agentic_search 有效证据后禁止 find_files / 读美团报表绕路"""
+
+    def test_note_marks_ready_and_prefixes(self):
+        begin_agentic_search_turn_fence()
+        try:
+            from agent.dead_loop_detector import (
+                is_ops_evidence_ready,
+                note_ops_evidence_from_tool_output,
+            )
+
+            raw = (
+                "【Agentic Search 过程】intent=mixed\n"
+                "===参考片段===\n"
+                "日期: 2026-05-01 | 门店流量明细 曝光人数 100\n" * 5
+            )
+            out = note_ops_evidence_from_tool_output(raw)
+            assert out.startswith("【检索充分】")
+            assert is_ops_evidence_ready() is True
+        finally:
+            end_agentic_search_turn_fence()
+
+    def test_find_files_blocked_when_ready(self):
+        begin_agentic_search_turn_fence()
+        try:
+            from agent.dead_loop_detector import (
+                check_ops_evidence_bypass_tool,
+                mark_ops_evidence_ready,
+            )
+
+            assert check_ops_evidence_bypass_tool("find_files", {"query": "流量"}) is None
+            mark_ops_evidence_ready()
+            blocked = check_ops_evidence_bypass_tool(
+                "find_files", {"query": "流量明细数据_分天_", "type": "csv"}
+            )
+            assert blocked is not None
+            assert "护栏" in blocked or "证据" in blocked
+        finally:
+            end_agentic_search_turn_fence()
+
+    def test_read_meituan_blocked_weather_allowed(self):
+        begin_agentic_search_turn_fence()
+        try:
+            from agent.dead_loop_detector import (
+                check_ops_evidence_bypass_tool,
+                mark_ops_evidence_ready,
+            )
+
+            mark_ops_evidence_ready()
+            blocked = check_ops_evidence_bypass_tool(
+                "read_file",
+                {
+                    "path": "美团/流量数据/门店流量明细/流量明细数据_分天_x.csv",
+                },
+            )
+            assert blocked is not None
+            assert (
+                check_ops_evidence_bypass_tool(
+                    "read_file", {"path": "skills/weather/SKILL.md"}
+                )
+                is None
+            )
+        finally:
+            end_agentic_search_turn_fence()
+
+    def test_empty_evidence_does_not_block(self):
+        begin_agentic_search_turn_fence()
+        try:
+            from agent.dead_loop_detector import (
+                check_ops_evidence_bypass_tool,
+                note_ops_evidence_from_tool_output,
+            )
+
+            note_ops_evidence_from_tool_output("未检索到有效证据。")
+            assert (
+                check_ops_evidence_bypass_tool("find_files", {"query": "流量"}) is None
+            )
+        finally:
+            end_agentic_search_turn_fence()
+
+
 class TestWeatherAndExternalFetchFence:
     def test_pure_weather_blocks_web_fetch(self):
         set_pure_weather_turn(True)

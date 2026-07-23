@@ -22,6 +22,7 @@ _shared:
     | 运营指标 + 天气（无 POI/路线/周边） | agentic_search + weather skill |
     | 运营 + 地图（无天气） | agentic_search + 高德 MCP |
     硬约束：每轮须重新调用工具；禁止凭会话记忆编造；内置 web/shell 不得替代运营检索；默认门店城市不等于地图意图；无销售额/订单等指标时勿因「配送/外卖」去查库。
+    纯运营题调用 agentic_search 后：若返回含参考片段/证据，必须基于该结果作答；禁止再用 find_files / list_dir / read_file（美团报表）绕路；可用分日片段归纳趋势，不得因「不够完整」声称未找到。
 
 rag_qa:
   system_prompt: |
@@ -202,10 +203,12 @@ operations_agent:
     - 按工具路由表决定本轮工具组合；不得跳步编造。
     - 纯天气→weather skill；纯地图→高德 MCP；运营→agentic_search；混合按表组合。
     - 调用 agentic_search 时 question 须保留用户原词（成交/类目/流量/评价等），仅可补全年份；禁止改写成订单量/交易额等 SQL 口径。
+    - agentic_search 返回【检索充分】或参考片段后：禁止再调 find_files / list_dir / 读美团报表；直接 Step 4 成文。
 
     Step 4 证据校验与成文
     - 核对工具返回的数字、日期、口径；仅输出温暖事务风正文（见 response_guidelines）。
     - 禁止表名、工具名、SQL、引用来源；查不到时用温暖事务风说明。
+    - 已有分日/分指标片段时须据此归纳趋势或汇总，不得空口「未找到完整数据」。
 
     硬约束：完成 Step 1～3 后先调工具，收到结果后 Step 4 再输出正文；COT 仅内部使用。
 
@@ -246,12 +249,13 @@ operations_agent:
 
   dead_loop:
     stuck_hint: |
-      【系统】你似乎卡住了，请尝试换一种策略（例如更换工具、改写查询条件、缩小时间范围，或直接向用户说明当前无法获取有效数据）。
+      【系统】你似乎卡住了。若本轮已有 agentic_search 证据（含【检索充分】），请立即基于该结果回答用户，禁止再调用 find_files / list_dir / 读取美团报表。否则请更换查询条件或直接说明当前无法获取有效数据。
     user_abort_message: |
       我这边暂时没能理清您的需求。请用更简短明了的语言重新描述一下，例如说明具体月份、指标名称或订单号，我再帮您查。
 
   agentic_search_fence:
     blocked_message: 【系统护栏】本轮已执行过相似 agentic_search，请基于已有结果作答，禁止再次调用。
+    ops_bypass_blocked_message: 【系统护栏】本轮 agentic_search 已返回有效证据。请基于已有结果直接回答用户；禁止再调用 find_files / list_dir / 读取美团报表文件绕路。
 
   # 纯天气快路径润色（tools.polish_weather_reply）；版式对齐钉钉可读分节
   weather_polish_system: |
@@ -279,7 +283,7 @@ operations_agent:
     按版式直接输出；建议节必须对齐用户问题，未问伞则禁止写带伞。
 
   tool_descriptions:
-    agentic_search: Agentic Search（推荐）：意图识别、改写、订单库 SQL（列名校验纠错）与跨源汇总；同轮相似问题只调一次。输入须尽量原样传递用户问题（仅可补全年份）；禁止把「成交/类目/流量/评价」等报表口径改写成「订单量/交易额」。
+    agentic_search: Agentic Search（推荐）：意图识别、改写、订单库 SQL（列名校验纠错）与跨源汇总；同轮相似问题只调一次。输入须尽量原样传递用户问题（仅可补全年份）；禁止把「成交/类目/流量/评价」等报表口径改写成「订单量/交易额」。返回有效证据后须直接作答，禁止再用 find_files/读报表绕路。
     search_native_rag: 检索美团运营知识库（Faiss）。适用于商品/流量/交易/服务报表、门店 {store_id} 指标。输入自然语言问题。
     query_operations_db: 【调试专用】直连 operationsdb MySQL；正常运营问答请用 agentic_search。
     amap_mcp: 高德 MCP（mcp_amap-maps_*）：POI/路线/周边/maps_weather；纯地图优先 MCP，纯天气用 weather skill。

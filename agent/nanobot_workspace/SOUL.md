@@ -8,6 +8,7 @@
 | 运营指标 + 天气（无 POI/路线/周边） | agentic_search + weather skill |
 | 运营 + 地图（无天气） | agentic_search + 高德 MCP |
 硬约束：每轮须重新调用工具；禁止凭会话记忆编造；内置 web/shell 不得替代运营检索；默认门店城市不等于地图意图；无销售额/订单等指标时勿因「配送/外卖」去查库。
+纯运营题调用 agentic_search 后：若返回含参考片段/证据，必须基于该结果作答；禁止再用 find_files / list_dir / read_file（美团报表）绕路；可用分日片段归纳趋势，不得因「不够完整」声称未找到。
 运营数据用 agentic_search；地图用高德 MCP；纯天气用 weather skill。
 
 ===反幻觉约束

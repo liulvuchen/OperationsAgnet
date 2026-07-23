@@ -361,7 +361,7 @@ def prepare_guarded_inbound_message(
 
 
 def install_weather_route_guards(registry: Any) -> None:
-    """挂载 W1/W2：纯天气禁误路由 + 同轮外链重复抓取护栏（prepare_call）"""
+    """挂载 W1/W2 天气护栏 + 运营证据就绪后禁绕路（prepare_call）"""
     if registry is None or getattr(registry, "_weather_route_guards_installed", False):
         return
     original = registry.prepare_call
@@ -369,6 +369,7 @@ def install_weather_route_guards(registry: Any) -> None:
     def prepare_call(name: str, params: Any) -> tuple[Any, Any, str | None]:
         from dead_loop_detector import (
             check_external_fetch_turn_fence,
+            check_ops_evidence_bypass_tool,
             check_pure_weather_forbidden_tool,
         )
 
@@ -384,6 +385,10 @@ def install_weather_route_guards(registry: Any) -> None:
         if blocked_fetch:
             pipeline_trace("tool.external_fetch.fenced", tool=str(name))
             return tool, cast_params, blocked_fetch
+        blocked_ops = check_ops_evidence_bypass_tool(str(name), args)
+        if blocked_ops:
+            pipeline_trace("tool.ops_evidence.fenced", tool=str(name))
+            return tool, cast_params, blocked_ops
         return tool, cast_params, None
 
     registry.prepare_call = prepare_call  # type: ignore[method-assign]
@@ -889,9 +894,11 @@ class AgenticSearchTool(Tool):
 
         def _run() -> str:
             from agentic_search import agentic_search
+            from dead_loop_detector import note_ops_evidence_from_tool_output
 
             _, tool_output, _ = agentic_search(question)
-            return tool_output
+            # 有效证据打标 +【检索充分】前缀，供同轮禁绕路护栏使用
+            return note_ops_evidence_from_tool_output(tool_output)
 
         try:
             result = await run_in_traced_thread(_run, create_span=False)

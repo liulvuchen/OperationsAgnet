@@ -391,6 +391,8 @@ stateDiagram-v2
 
 配置：`config.toml` → `[nanobot_agent]` 的 `dead_loop_enabled` / `dead_loop_similarity_threshold` / `dead_loop_window`。Hook 经 `CompositeHook` 与 Trace Hook 一并挂载。
 
+**同轮运营证据护栏（方案二）**：`agentic_search` 返回有效证据后打标 `ops_evidence_ready`，并在结果文首注入 `【检索充分】`。同轮再调 `find_files`、读 `美团/**` 的 `read_file`、针对报表目录的 `list_dir`/`grep`/`exec` 时，由 `prepare_call` 拦截并返回 `agentic_search_fence.ops_bypass_blocked_message`（`skills/weather` 的 `read_file` 放行）。提示词路由表与 COT Step 3/4 同步要求「有证据须直接成文」。
+
 ### 6.2 Gradio 布局
 
 | 区域 | 内容 |
@@ -666,6 +668,7 @@ python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 | 2026-07-08 | §10 Agent 集成 TDD：120 条用例（9 套件）；`agent_integration_cases.py` / `test_meituan_assistant_integration.py`；`agent.C8` |
 | 2026-07-09 | §Harness 门禁交叉引用 [`spec/harness_system.md`](harness_system.md) |
 | 2026-07-12 | §7.2～7.3：SOUL 运行时改为 `tool_loop`；主 Agent 接入 `prompt_runtime`（`AgentRunner._request_model` 前压缩） |
+| 2026-07-23 | §6.1.1：同轮 `ops_evidence_ready` 护栏——agentic_search 有效证据后禁止 find_files/读美团报表绕路；提示词 COT 补强 |
 
 ---
 
