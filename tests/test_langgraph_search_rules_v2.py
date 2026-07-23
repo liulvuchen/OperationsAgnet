@@ -52,4 +52,5 @@ class TestClassifyIntentRulesRegression:
         assert as_mod.classify_intent_rules(q) == as_mod.Intent.MIXED
 
     def test_sku_rag(self):
-        assert as_mod.classify_intent_rules("SKU TJ13204 的销量") == as_mod.Intent.RAG
+        # SKU 属商品 data_category → mixed 双轨
+        assert as_mod.classify_intent_rules("SKU TJ13204 的销量") == as_mod.Intent.MIXED

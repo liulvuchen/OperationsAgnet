@@ -40,7 +40,8 @@ class FakeRetrievalResult:
 
 class TestClassifyIntent:
     def test_rag_keywords(self):
-        assert as_mod.classify_intent("4月胶带胶水类目销售额") == as_mod.Intent.RAG
+        # 类目命中 data_category=商品 → 双轨 mixed
+        assert as_mod.classify_intent("4月胶带胶水类目销售额") == as_mod.Intent.MIXED
 
     def test_sql_order_no(self):
         q = "查询订单号 1902125673135767127 的退款原因"

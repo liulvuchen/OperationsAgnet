@@ -26,8 +26,9 @@ GOLDEN_RULE_INTENT = [
     ("sql_12", "6月1日到6月7日每天的订单数分别是多少？", as_mod.Intent.SQL),
     ("sql_01", "查询订单号 1902125673135767127 的商品名称、实付销售额、退款原因和问题描述", as_mod.Intent.SQL),
     ("sql_05", "统计每个城市的订单商品记录数", as_mod.Intent.SQL),
-    # RAG
-    ("rag_cat", "4月胶带胶水类目销售额", as_mod.Intent.RAG),
+    # data_category → MIXED（商品/交易等报表双轨）
+    ("rag_cat", "4月胶带胶水类目销售额", as_mod.Intent.MIXED),
+    ("rag_02", "4月份的门店成交数据比5月份多了多少？", as_mod.Intent.MIXED),
     # MIXED
     ("mixed_01", "4月文具办公销售额和同期退款订单数统计", as_mod.Intent.MIXED),
 ]
@@ -91,6 +92,34 @@ class TestGoldenRuleIntent:
         for case_id, question, expected in GOLDEN_RULE_INTENT:
             got = as_mod.classify_intent_rules(question)
             assert got == expected, f"{case_id}: expect {expected}, got {got} for {question}"
+
+    def test_data_category_infer_deal(self):
+        assert ir.infer_data_category("4月份的门店成交数据比5月份多了多少？") == "交易"
+        rag_q, sql_q = ir.build_category_dual_queries(
+            "4月份的门店成交数据比5月份多了多少？", "交易"
+        )
+        assert "门店成交明细" in rag_q
+        assert "订单量" in sql_q
+        assert rag_q != sql_q
+
+    def test_confirm_intent_category_beats_rewritten_sql(self):
+        """工具入参被改成订单量时，仍用漏斗原问恢复交易类 mixed"""
+        ir.clear_turn_funnel_hint()
+        ir.set_turn_funnel_hint(
+            skip_as_rewrite=False,
+            as_intent="mixed",
+            enriched_question="4月份的门店成交数据比5月份多了多少？",
+        )
+        rw = as_mod.StructuredRewrite(
+            intent_hint="rag",
+            rag_query="2026年5月门店订单量和交易额是多少",
+            sql_query="2026年5月门店订单量和交易额是多少",
+            keywords=["订单量"],
+        )
+        final, note = as_mod.confirm_intent("2026年5月门店订单量和交易额是多少", rw)
+        assert final == as_mod.Intent.MIXED
+        assert "data_category_mixed" in note
+        ir.clear_turn_funnel_hint()
 
     def test_confirm_intent_prefers_sql_when_hint_rag(self):
         """方案 B：规则空或冲突时，订单聚合不被 flash rag hint 覆盖"""

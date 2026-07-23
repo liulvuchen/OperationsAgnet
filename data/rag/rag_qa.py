@@ -1053,16 +1053,39 @@ def filter_by_store_id(
     return [cid for cid in chunk_ids if metadata.get(cid, {}).get("store_id") == store_id]
 
 
+def filter_by_data_category(
+    chunk_ids: list[str],
+    metadata: dict[str, dict[str, Any]],
+    data_category: str | None,
+) -> list[str]:
+    """按 metadata.data_category 过滤检索候选"""
+    cat = str(data_category or "").strip()
+    if not cat:
+        return chunk_ids
+    return [
+        cid
+        for cid in chunk_ids
+        if str(metadata.get(cid, {}).get("data_category") or "").strip() == cat
+    ]
+
+
 def _filter_search_results(
     results: list[tuple[str, float]],
     metadata: dict[str, dict[str, Any]],
     store_id: str | None,
+    data_category: str | None = None,
 ) -> list[tuple[str, float]]:
-    """过滤检索得分列表中的门店候选"""
-    if not store_id:
-        return results
-    allowed = set(filter_by_store_id([cid for cid, _ in results], metadata, store_id))
-    return [(cid, score) for cid, score in results if cid in allowed]
+    """过滤检索得分列表中的门店 / data_category 候选"""
+    filtered = results
+    if store_id:
+        allowed = set(filter_by_store_id([cid for cid, _ in filtered], metadata, store_id))
+        filtered = [(cid, score) for cid, score in filtered if cid in allowed]
+    if data_category:
+        allowed_cat = set(
+            filter_by_data_category([cid for cid, _ in filtered], metadata, data_category)
+        )
+        filtered = [(cid, score) for cid, score in filtered if cid in allowed_cat]
+    return filtered
 
 
 def search_faiss(
@@ -1858,6 +1881,7 @@ def search(
     use_bm25: bool = True,
     alpha: float | None = None,
     return_trace: bool = False,
+    data_category: str | None = None,
 ) -> list[RetrievalResult] | tuple[list[RetrievalResult], RetrievalTrace]:
     """混合检索 + Rerank + 父块召回入口"""
     cfg = get_rag_qa_config()
@@ -1867,6 +1891,7 @@ def search(
     store_id = store_id or cfg.get("default_store_id")
     score_threshold = float(cfg.get("score_threshold", 0.0))
     parent_enabled = _parse_bool(cfg.get("parent_recall_enabled", True))
+    category = str(data_category or "").strip() or None
     step_ms: dict[str, float] = {}
 
     with _measure_step(step_ms, "load_index"):
@@ -1877,16 +1902,34 @@ def search(
         query_vec = generate_embedding(question)
     logger.info("Query Embedding 完成, 耗时 %.1fms", step_ms["embedding"])
 
+    # 有类别过滤时多取候选，再按 data_category 截断
+    faiss_k = retrieve_k * 3 if category else retrieve_k
     with _measure_step(step_ms, "faiss"):
         vec_results = _filter_search_results(
-            search_faiss(query_vec, retrieve_k, persistence),
+            search_faiss(query_vec, faiss_k, persistence),
             metadata,
             store_id,
+            data_category=category,
+        )[:retrieve_k]
+    if category and not vec_results:
+        # 类别子集过稀时回退全库，避免空召回
+        logger.info(
+            "Faiss 类别过滤无结果 (data_category=%s)，回退全库召回",
+            category,
         )
+        with _measure_step(step_ms, "faiss"):
+            vec_results = _filter_search_results(
+                search_faiss(query_vec, retrieve_k, persistence),
+                metadata,
+                store_id,
+                data_category=None,
+            )
+        category = None
     logger.info(
-        "Faiss 向量检索: 候选 %d 条 (store_id=%s), 耗时 %.1fms",
+        "Faiss 向量检索: 候选 %d 条 (store_id=%s, data_category=%s), 耗时 %.1fms",
         len(vec_results),
         store_id or "全部",
+        category or "全部",
         step_ms["faiss"],
     )
     # 向量召回阶段：表格打印 query、切片预览与相似度
@@ -1895,10 +1938,11 @@ def search(
     with _measure_step(step_ms, "bm25"):
         if use_bm25:
             bm25_results = _filter_search_results(
-                search_bm25(question, retrieve_k, persistence),
+                search_bm25(question, faiss_k if category else retrieve_k, persistence),
                 metadata,
                 store_id,
-            )
+                data_category=category,
+            )[:retrieve_k]
         else:
             bm25_results = []
     if use_bm25:

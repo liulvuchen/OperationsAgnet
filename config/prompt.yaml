@@ -201,6 +201,7 @@ operations_agent:
     Step 3 工具路由
     - 按工具路由表决定本轮工具组合；不得跳步编造。
     - 纯天气→weather skill；纯地图→高德 MCP；运营→agentic_search；混合按表组合。
+    - 调用 agentic_search 时 question 须保留用户原词（成交/类目/流量/评价等），仅可补全年份；禁止改写成订单量/交易额等 SQL 口径。
 
     Step 4 证据校验与成文
     - 核对工具返回的数字、日期、口径；仅输出温暖事务风正文（见 response_guidelines）。
@@ -278,7 +279,7 @@ operations_agent:
     按版式直接输出；建议节必须对齐用户问题，未问伞则禁止写带伞。
 
   tool_descriptions:
-    agentic_search: Agentic Search（推荐）：意图识别、改写、订单库 SQL（列名校验纠错）与跨源汇总；同轮相似问题只调一次。输入自然语言问题。
+    agentic_search: Agentic Search（推荐）：意图识别、改写、订单库 SQL（列名校验纠错）与跨源汇总；同轮相似问题只调一次。输入须尽量原样传递用户问题（仅可补全年份）；禁止把「成交/类目/流量/评价」等报表口径改写成「订单量/交易额」。
     search_native_rag: 检索美团运营知识库（Faiss）。适用于商品/流量/交易/服务报表、门店 {store_id} 指标。输入自然语言问题。
     query_operations_db: 【调试专用】直连 operationsdb MySQL；正常运营问答请用 agentic_search。
     amap_mcp: 高德 MCP（mcp_amap-maps_*）：POI/路线/周边/maps_weather；纯地图优先 MCP，纯天气用 weather skill。
@@ -372,11 +373,12 @@ agentic_search:
     扩展：cot_summary, answer_hints{must_have_evidence[], risk_notes[]}
 
     ===路由===
-    rag=报表/SKU/流量/评价；sql=订单号/退款/售后/聚合；mixed=报表+订单库同时需要
+    rag=报表/SKU/流量/评价；sql=订单号/退款/售后/聚合；mixed=报表+订单库
+    商品/服务/交易/流量（成交、类目、曝光、评价）→ mixed；rag 点明类别对象，sql 用订单量与实付对照。
 
     ===改写规则===
     1. mixed 时 rag_query 与 sql_query 分离且不得相同
-    2. 保留完整订单号、SKU、类目名、指标名
+    2. 保留订单号、SKU、类目与成交等报表原词，勿改成订单量
     3. intent 对应 query 不得为空；不得编造字段名
 
     ===示例===
@@ -389,7 +391,7 @@ agentic_search:
   rewrite_structured_prompt_compact: |
     结构化改写助手（{store_name}）。内部 COT C1～C6（不输出）后仅输出 JSON：
     intent_hint, rag_query, sql_query, keywords, time_range, entities, cot_summary, answer_hints。
-    rag=报表/SKU/流量；sql=订单/退款/聚合；mixed=双轨且 query 不得相同。保留完整订单号与 SKU。
+    rag=报表/SKU/流量；sql=订单/退款/聚合；商品/服务/交易/流量报表语义→mixed 双轨且 query 不得相同。保留成交等报表原词与完整订单号/SKU。
 
   rewrite_structured_user_template: |
     <user_query>{question}</user_query>

@@ -108,6 +108,7 @@ class SubTask:
     query: str
     source_question: str = ""
     force_bm25: bool = False
+    data_category: str = ""
 
 
 @dataclass
@@ -402,6 +403,26 @@ def _has_report_exclusive_rag(question: str) -> bool:
     return _ir.has_report_exclusive(question)
 
 
+def _category_source_question(question: str) -> str:
+    """优先用本轮漏斗原问做 data_category 判定，避免工具入参被改成 SQL 口径后丢类别信号"""
+    q = str(question or "").strip()
+    try:
+        from intent_rules import get_turn_funnel_hint
+
+        hint = get_turn_funnel_hint()
+        enriched = str(hint.get("enriched_question") or "").strip()
+        if enriched and _ir.infer_data_category(enriched):
+            return enriched
+    except Exception:
+        pass
+    return q
+
+
+def _infer_question_data_category(question: str) -> str | None:
+    """结合漏斗原问推断 data_category"""
+    return _ir.infer_data_category(_category_source_question(question))
+
+
 def is_order_no_primary_sql(question: str) -> bool:
     """订单号主诉求：联查订单商品/售后/问题单，非报表汇总"""
     if not _ir.order_no_re().search(question):
@@ -457,6 +478,9 @@ def classify_intent_rules(question: str) -> Intent | None:
     if is_order_no_primary_sql(question):
         return Intent.SQL
     if is_colloquial_mixed(question):
+        return Intent.MIXED
+    # 商品/服务/交易/流量：强制双轨，避免成交等报表词被改写成订单量后锁死 SQL
+    if _infer_question_data_category(question):
         return Intent.MIXED
 
     has_sql, has_rag = _detect_rule_signals(question)
@@ -775,6 +799,28 @@ def normalize_structured_rewrite(
             else:
                 notes.append("mixed_query_duplicate_warning")
 
+    # data_category 双轨：强制 RAG/SQL 口径分离，并写入类别路径提示
+    cat = _infer_question_data_category(question)
+    if final_intent == Intent.MIXED and cat:
+        src_q = _category_source_question(question)
+        rag_q, sql_q = _ir.build_category_dual_queries(src_q, cat)
+        if not rw.rag_query.strip() or rw.rag_query.strip() == rw.sql_query.strip():
+            rw.rag_query = rag_q
+            notes.append(f"rag_query_autofill:data_category:{cat}")
+        elif cat not in rw.rag_query and "交易数据" not in rw.rag_query and "商品数据" not in rw.rag_query:
+            # 补类别路径提示，提升门店成交等报表召回
+            rw.rag_query = f"{rw.rag_query.strip()} {_ir.data_category_rag_hints().get(cat, cat)}"
+            notes.append(f"rag_query_augment:data_category:{cat}")
+        if (
+            not rw.sql_query.strip()
+            or rw.sql_query.strip() == rw.rag_query.strip()
+            or rw.sql_query.strip() == src_q
+            or rw.sql_query.strip() == question.strip()
+        ):
+            rw.sql_query = sql_q
+            notes.append(f"sql_query_autofill:data_category:{cat}")
+        rw.intent_hint = "mixed"
+
     rw.partial = False
     if needs_rag and not rw.rag_query.strip():
         rw.partial = True
@@ -793,6 +839,11 @@ def confirm_intent(
         return Intent.SQL, "intent_override:order_no_primary"
     if is_colloquial_mixed(question):
         return Intent.MIXED, "intent_override:colloquial_mixed"
+
+    # data_category 报表信号：禁止 rule_wins 吞掉 RAG，固定 mixed
+    cat = _infer_question_data_category(question)
+    if cat:
+        return Intent.MIXED, f"intent_override:data_category_mixed:{cat}"
 
     rule = classify_intent_rules(question)
 
@@ -864,25 +915,49 @@ def build_subtasks_from_structured(
 ) -> list[SubTask]:
     """从结构化改写构建子任务；mixed 不再调用 decompose"""
     force_bm25 = _rewrite_needs_bm25(rewrite)
+    cat = _infer_question_data_category(question) or ""
 
     if isinstance(rewrite, FallbackRewrite):
         q = rewrite.rewritten_query or question
         if intent == Intent.RAG:
             return [
-                SubTask("rag_1", TaskType.RAG, q, question, force_bm25=force_bm25)
+                SubTask(
+                    "rag_1",
+                    TaskType.RAG,
+                    q,
+                    question,
+                    force_bm25=force_bm25,
+                    data_category=cat,
+                )
             ]
         if intent == Intent.SQL:
             return [
                 SubTask("sql_1", TaskType.SQL, q, question)
             ]
         return [
-            SubTask("rag_1", TaskType.RAG, q, question, force_bm25=force_bm25),
+            SubTask(
+                "rag_1",
+                TaskType.RAG,
+                q,
+                question,
+                force_bm25=force_bm25,
+                data_category=cat,
+            ),
             SubTask("sql_1", TaskType.SQL, q, question),
         ]
 
     if intent == Intent.RAG:
         q = rewrite.rag_query or question
-        return [SubTask("rag_1", TaskType.RAG, q, question, force_bm25=force_bm25)]
+        return [
+            SubTask(
+                "rag_1",
+                TaskType.RAG,
+                q,
+                question,
+                force_bm25=force_bm25,
+                data_category=cat,
+            )
+        ]
 
     if intent == Intent.SQL:
         q = rewrite.sql_query or question
@@ -897,6 +972,7 @@ def build_subtasks_from_structured(
                 rewrite.rag_query,
                 question,
                 force_bm25=force_bm25,
+                data_category=cat,
             )
         )
     else:
@@ -908,6 +984,7 @@ def build_subtasks_from_structured(
                 question,
                 question,
                 force_bm25=force_bm25,
+                data_category=cat,
             )
         )
 
@@ -1224,6 +1301,7 @@ def run_rag_subtask(
             retrieve_k=retrieve_k,
             use_bm25=use_bm25,
             return_trace=True,
+            data_category=(task.data_category or None),
         )
         results, trace = search_out
         elapsed = (time.perf_counter() - t0) * 1000
@@ -1629,16 +1707,33 @@ def _node_structured_rewrite(state: SearchGraphState) -> SearchGraphState:
             ):
                 intent_hint = str(hint["as_intent"])
                 q = str(hint.get("enriched_question") or question).strip() or question
-                rewrite = StructuredRewrite(
-                    intent_hint=intent_hint,
-                    rag_query=q if intent_hint in ("rag", "mixed") else "",
-                    sql_query=q if intent_hint in ("sql", "mixed") else "",
-                    keywords=[],
-                    time_range=None,
-                    entities=None,
-                    answer_hints=None,
-                    fallback=False,
-                )
+                cat = _ir.infer_data_category(q)
+                if cat:
+                    intent_hint = "mixed"
+                    rag_q, sql_q = _ir.build_category_dual_queries(q, cat)
+                    rewrite = StructuredRewrite(
+                        intent_hint=intent_hint,
+                        rag_query=rag_q,
+                        sql_query=sql_q,
+                        keywords=[],
+                        time_range=None,
+                        entities=None,
+                        answer_hints=None,
+                        fallback=False,
+                    )
+                    if f"funnel_data_category_mixed:{cat}" not in trace.notes:
+                        trace.notes.append(f"funnel_data_category_mixed:{cat}")
+                else:
+                    rewrite = StructuredRewrite(
+                        intent_hint=intent_hint,
+                        rag_query=q if intent_hint in ("rag", "mixed") else "",
+                        sql_query=q if intent_hint in ("sql", "mixed") else "",
+                        keywords=[],
+                        time_range=None,
+                        entities=None,
+                        answer_hints=None,
+                        fallback=False,
+                    )
                 if "funnel_skip_rewrite" not in trace.notes:
                     trace.notes.append("funnel_skip_rewrite")
             else:

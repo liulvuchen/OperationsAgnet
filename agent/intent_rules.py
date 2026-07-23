@@ -213,6 +213,70 @@ def report_exclusive_markers() -> tuple[str, ...]:
     return _as_tuple(layer2().get("report_exclusive_markers"))
 
 
+def data_category_markers() -> dict[str, tuple[str, ...]]:
+    """data_category → 触发词表（与向量库元数据类别对齐）"""
+    raw = layer2().get("data_category_markers") or {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, tuple[str, ...]] = {}
+    for cat, markers in raw.items():
+        key = str(cat).strip()
+        if not key:
+            continue
+        out[key] = _as_tuple(markers)
+    return out
+
+
+def data_category_rag_hints() -> dict[str, str]:
+    """类别 → RAG 检索路径提示"""
+    raw = layer2().get("data_category_rag_hints") or {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k).strip(): str(v).strip() for k, v in raw.items() if str(k).strip()}
+
+
+def infer_data_category(question: str) -> str | None:
+    """从问句推断向量库 data_category；按 交易>流量>服务>商品 优先匹配最长触发词"""
+    q = str(question or "").strip()
+    if not q:
+        return None
+    # 固定优先序，避免「商品」泛化抢走「成交/流量」
+    preferred = ("交易", "流量", "服务", "商品")
+    markers_map = data_category_markers()
+    best_cat: str | None = None
+    best_len = -1
+    for cat in preferred:
+        for marker in markers_map.get(cat, ()):
+            if marker and marker in q and len(marker) > best_len:
+                best_cat = cat
+                best_len = len(marker)
+    if best_cat is not None:
+        return best_cat
+    for cat, markers in markers_map.items():
+        if cat in preferred:
+            continue
+        for marker in markers:
+            if marker and marker in q and len(marker) > best_len:
+                best_cat = cat
+                best_len = len(marker)
+    return best_cat
+
+
+def has_data_category_signal(question: str) -> bool:
+    return infer_data_category(question) is not None
+
+
+def build_category_dual_queries(question: str, category: str | None = None) -> tuple[str, str]:
+    """按 data_category 生成 RAG/SQL 双句（口径分离）"""
+    q = str(question or "").strip()
+    cat = (category or infer_data_category(q) or "").strip()
+    hints = data_category_rag_hints()
+    rag_hint = hints.get(cat, cat or "运营报表")
+    rag_query = f"{q} {rag_hint}".strip() if q else rag_hint
+    sql_query = f"{q}（订单库对照：订单量与实付销售额）".strip() if q else "订单量与实付销售额统计"
+    return rag_query, sql_query
+
+
 def order_lookup_markers() -> tuple[str, ...]:
     return _as_tuple(layer2().get("order_lookup_markers"))
 
@@ -468,6 +532,7 @@ def _policy_scores() -> dict[str, float]:
         raw = {}
     defaults = {
         "order_no_sql": 0.95,
+        "data_category_mixed": 0.935,
         "order_agg_sql": 0.94,
         "report_exclusive_rag": 0.93,
         "colloquial_mixed": 0.92,
@@ -529,6 +594,7 @@ def _detect_rule_signals(question: str) -> tuple[bool, bool]:
 def _theme_to_agentic(theme: str, question: str) -> str | None:
     mapping = {
         "order_no_sql": "sql",
+        "data_category_mixed": "mixed",
         "order_agg_sql": "sql",
         "report_exclusive_rag": "rag",
         "colloquial_mixed": "mixed",
@@ -580,6 +646,16 @@ def score_intent_rules(question: str) -> IntentRuleScore:
     if _is_order_no_primary_sql(q):
         return IntentRuleScore(
             "order_no_sql", scores["order_no_sql"], "order_no", "sql"
+        )
+
+    # 商品/服务/交易/流量：优先 mixed，避免被订单聚合 SQL 抢走报表轨
+    cat = infer_data_category(q)
+    if cat:
+        return IntentRuleScore(
+            "data_category_mixed",
+            scores["data_category_mixed"],
+            f"data_category:{cat}",
+            "mixed",
         )
 
     if is_order_agg_sql_candidate(q):
@@ -698,6 +774,7 @@ def _prototype_similarity(question: str) -> tuple[float, str]:
 def _theme_to_fc_intent(theme: str) -> str:
     mapping = {
         "order_no_sql": "ops",
+        "data_category_mixed": "ops",
         "order_agg_sql": "ops",
         "report_exclusive_rag": "ops",
         "colloquial_mixed": "ops",
@@ -719,7 +796,7 @@ def _tools_for_theme(theme: str, question: str) -> list[str]:
 
     tools: list[str] = []
     q = question.strip()
-    if theme in {"order_no_sql", "order_agg_sql", "report_exclusive_rag", "colloquial_mixed", "pure_ops", "ops_sql", "ops_rag", "ops_mixed"}:
+    if theme in {"order_no_sql", "data_category_mixed", "order_agg_sql", "report_exclusive_rag", "colloquial_mixed", "pure_ops", "ops_sql", "ops_rag", "ops_mixed"}:
         tools.append("agentic_search")
     elif theme == "pure_weather" or is_pure_weather(q):
         tools.append("weather_skill")
@@ -1394,6 +1471,11 @@ __all__ = [
     "get_intent_context_model",
     "get_intent_funnel_config",
     "has_report_exclusive",
+    "has_data_category_signal",
+    "infer_data_category",
+    "build_category_dual_queries",
+    "data_category_markers",
+    "data_category_rag_hints",
     "intent_prototypes",
     "invalidate_intent_rules_cache",
     "is_order_agg_sql_candidate",

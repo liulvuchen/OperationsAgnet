@@ -74,11 +74,13 @@ class TestLangGraphFlow:
             get_sql_vanna=lambda: MagicMock(),
             get_vanna=lambda: MagicMock(),
         )
-        assert trace.intent == "rag"
+        assert trace.intent == "mixed"
         assert "【Agentic Search 过程】" in output
         assert "结构化改写:" in output
         assert len(trace.trace_steps) >= 6
         rag.search.assert_called()
+        assert any(t.task_type == as_mod.TaskType.RAG for t in trace.sub_tasks)
+        assert any(t.task_type == as_mod.TaskType.SQL for t in trace.sub_tasks)
 
     @patch.object(as_mod, "structured_rewrite_query")
     @patch.object(as_mod, "expand_rag_query", side_effect=lambda t, a, r, k="": t.query)

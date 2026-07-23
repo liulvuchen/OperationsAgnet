@@ -129,11 +129,11 @@ class TestAntiFakePassPipelineMock:
         case = _FakeCase(
             case_id="pos_normalize",
             question="SKU TJ13204 的销量",
-            expected_intent="rag",
+            expected_intent="mixed",
             rag_query_contains=["TJ13204"],
             min_sqs=70,
         )
         v = compute_sqs(trace, case, as_mod)
-        assert is_pure_fallback_rag(trace, case.question, "rag") is False
+        assert is_pure_fallback_rag(trace, case.question, "mixed") is False
         assert "TJ13204" in trace.structured_rewrite.rag_query  # type: ignore[union-attr]
         assert v.passed is True
