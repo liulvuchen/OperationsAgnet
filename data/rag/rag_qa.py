@@ -1228,6 +1228,25 @@ def filter_by_time_range(
     return out
 
 
+def build_allowed_chunk_ids(
+    metadata: dict[str, dict[str, Any]],
+    *,
+    store_id: str | None = None,
+    data_category: str | None = None,
+    time_start: str | None = None,
+    time_end: str | None = None,
+) -> list[str]:
+    """先按门店 / 分类 / 时间收窄检索宇宙（元数据先筛）"""
+    ids = list(metadata.keys())
+    if store_id:
+        ids = filter_by_store_id(ids, metadata, store_id)
+    if data_category:
+        ids = filter_by_data_category(ids, metadata, data_category)
+    if time_start or time_end:
+        ids = filter_by_time_range(ids, metadata, time_start, time_end)
+    return ids
+
+
 def _filter_search_results(
     results: list[tuple[str, float]],
     metadata: dict[str, dict[str, Any]],
@@ -1314,6 +1333,38 @@ def search_faiss(
     return results
 
 
+def search_faiss_in_allowed(
+    query_vector: np.ndarray,
+    allowed_ids: set[str] | list[str],
+    retrieve_k: int,
+    persistence: dict[str, Any] | None = None,
+) -> list[tuple[str, float]]:
+    """仅在允许的 chunk 子集内做向量内积排序（分类∩时间先筛后再检索）"""
+    allowed = {str(x) for x in allowed_ids if str(x)}
+    if not allowed or retrieve_k <= 0:
+        return []
+    data = persistence or load_persistence()
+    index = data["index"]
+    page_info = data["page_info"]
+    if index.ntotal == 0 or not page_info:
+        return []
+
+    q = query_vector.reshape(-1).astype(np.float32)
+    # chunk_id -> faiss 行号（同一 id 多行时取最高分）
+    best: dict[str, float] = {}
+    for idx, info in enumerate(page_info):
+        cid = str(info.get("chunk_id") or "")
+        if cid not in allowed:
+            continue
+        vec = np.asarray(index.reconstruct(int(idx)), dtype=np.float32).reshape(-1)
+        score = float(np.dot(q, vec))
+        prev = best.get(cid)
+        if prev is None or score > prev:
+            best[cid] = score
+    ranked = sorted(best.items(), key=lambda x: x[1], reverse=True)
+    return ranked[:retrieve_k]
+
+
 def search_bm25(
     query: str,
     retrieve_k: int,
@@ -1338,6 +1389,39 @@ def search_bm25(
             continue
         results.append((chunk_ids[idx], float(score)))
     return results
+
+
+def search_bm25_in_allowed(
+    query: str,
+    allowed_ids: set[str] | list[str],
+    retrieve_k: int,
+    persistence: dict[str, Any] | None = None,
+) -> list[tuple[str, float]]:
+    """仅在允许的 chunk 子集内做 BM25 排序"""
+    allowed = {str(x) for x in allowed_ids if str(x)}
+    if not allowed or retrieve_k <= 0:
+        return []
+    data = persistence or load_persistence()
+    bm25_data = data["bm25_data"]
+    bm25: BM25Okapi = bm25_data["bm25"]
+    chunk_ids: list[str] = bm25_data["chunk_ids"]
+    if not chunk_ids:
+        return []
+
+    tokens = _tokenize_for_bm25(query)
+    if not tokens:
+        return []
+    scores = bm25.get_scores(tokens)
+    ranked: list[tuple[str, float]] = []
+    for idx, score in enumerate(scores):
+        if score <= 0:
+            continue
+        cid = chunk_ids[idx]
+        if cid not in allowed:
+            continue
+        ranked.append((cid, float(score)))
+    ranked.sort(key=lambda x: x[1], reverse=True)
+    return ranked[:retrieve_k]
 
 
 def hybrid_merge(
@@ -2099,6 +2183,8 @@ def search(
     t_end = str(time_end or "").strip() or None
     hard_time = _parse_bool(cfg.get("time_hard_filter_with_category", True))
     apply_time = bool(category and (t_start or t_end) and hard_time)
+    # 分类+时间子集为空时，默认不回退仅类别（避免错月顶替）
+    time_fallback_relax = _parse_bool(cfg.get("time_fallback_relax_category", False))
     if category and (t_start or t_end):
         lambda_time = float(cfg.get("time_overlap_lambda_with_category", 0.45))
     else:
@@ -2116,6 +2202,7 @@ def search(
         "time_start": t_start or "",
         "time_end": t_end or "",
         "time_lambda": lambda_time,
+        "subset_search": apply_time,
     }
 
     with _langfuse_span("rag_search", input_data=span_input):
@@ -2129,42 +2216,45 @@ def search(
             query_vec = generate_embedding(question)
         logger.info("Query Embedding 完成, 耗时 %.1fms", step_ms["embedding"])
 
-        # 有类别/时间过滤时多取候选，再截断
-        faiss_k = retrieve_k * 3 if (category or apply_time) else retrieve_k
-        with _measure_step(step_ms, "faiss"):
-            vec_results = _filter_search_results(
-                search_faiss(query_vec, faiss_k, persistence),
+        allowed_ids: list[str] | None = None
+        if apply_time:
+            # 方案一：先 category∩time 收窄宇宙，再在子集内向量/BM25 排序
+            allowed_ids = build_allowed_chunk_ids(
                 metadata,
-                store_id,
+                store_id=store_id,
                 data_category=category,
                 time_start=t_start,
                 time_end=t_end,
-                apply_time_filter=apply_time,
-            )[:retrieve_k]
-        if category and not vec_results:
-            # 类别子集过稀时回退全库，避免空召回
-            logger.info(
-                "Faiss 类别过滤无结果 (data_category=%s)，回退全库召回",
-                category,
             )
-            with _measure_step(step_ms, "faiss"):
-                vec_results = _filter_search_results(
-                    search_faiss(query_vec, retrieve_k, persistence),
-                    metadata,
-                    store_id,
-                    data_category=None,
+            logger.info(
+                "分类∩时间子集: %d 条 (data_category=%s, time=%s~%s)",
+                len(allowed_ids),
+                category or "全部",
+                t_start or "-",
+                t_end or "-",
+            )
+            if not allowed_ids and time_fallback_relax:
+                # 显式开启时才回退仅类别（默认关闭，禁止错月顶替）
+                logger.info(
+                    "分类∩时间子集为空，time_fallback_relax_category=true，回退类别内召回"
                 )
-            category = None
-            apply_time = False
-            lambda_time = float(cfg.get("time_overlap_lambda_default", 0.0))
-        elif apply_time and not vec_results:
-            # 时间过严时仅放宽时间，保留类别
-            logger.info(
-                "Faiss 时间过滤无结果 (time=%s~%s)，回退类别内召回",
-                t_start,
-                t_end,
-            )
-            with _measure_step(step_ms, "faiss"):
+                apply_time = False
+                allowed_ids = None
+            elif not allowed_ids:
+                logger.info(
+                    "分类∩时间子集为空 (time=%s~%s)，如实空召回（不回退仅类别）",
+                    t_start,
+                    t_end,
+                )
+
+        with _measure_step(step_ms, "faiss"):
+            if apply_time and allowed_ids is not None:
+                vec_results = search_faiss_in_allowed(
+                    query_vec, allowed_ids, retrieve_k, persistence
+                )
+            else:
+                # 有类别过滤时多取候选，再截断
+                faiss_k = retrieve_k * 3 if category else retrieve_k
                 vec_results = _filter_search_results(
                     search_faiss(query_vec, faiss_k, persistence),
                     metadata,
@@ -2172,7 +2262,20 @@ def search(
                     data_category=category,
                     apply_time_filter=False,
                 )[:retrieve_k]
-            apply_time = False
+                if category and not vec_results:
+                    # 类别子集过稀时回退全库，避免空召回
+                    logger.info(
+                        "Faiss 类别过滤无结果 (data_category=%s)，回退全库召回",
+                        category,
+                    )
+                    vec_results = _filter_search_results(
+                        search_faiss(query_vec, retrieve_k, persistence),
+                        metadata,
+                        store_id,
+                        data_category=None,
+                    )
+                    category = None
+                    lambda_time = float(cfg.get("time_overlap_lambda_default", 0.0))
         logger.info(
             "Faiss 向量检索: 候选 %d 条 (store_id=%s, data_category=%s, time=%s~%s), 耗时 %.1fms",
             len(vec_results),
@@ -2187,17 +2290,19 @@ def search(
 
         with _measure_step(step_ms, "bm25"):
             if use_bm25:
-                bm25_results = _filter_search_results(
-                    search_bm25(
-                        question, faiss_k if (category or apply_time) else retrieve_k, persistence
-                    ),
-                    metadata,
-                    store_id,
-                    data_category=category,
-                    time_start=t_start,
-                    time_end=t_end,
-                    apply_time_filter=apply_time,
-                )[:retrieve_k]
+                if apply_time and allowed_ids is not None:
+                    bm25_results = search_bm25_in_allowed(
+                        question, allowed_ids, retrieve_k, persistence
+                    )
+                else:
+                    faiss_k = retrieve_k * 3 if category else retrieve_k
+                    bm25_results = _filter_search_results(
+                        search_bm25(question, faiss_k, persistence),
+                        metadata,
+                        store_id,
+                        data_category=category,
+                        apply_time_filter=False,
+                    )[:retrieve_k]
             else:
                 bm25_results = []
         if use_bm25:

@@ -98,15 +98,18 @@
 
 **检索侧用法**：`search(..., data_category=…)` 可按该字段硬过滤候选（与意图层 `data_category_mixed` 双轨联动，见 [`spec/agentic_search.md`](agentic_search.md) §2.4）。未传或过滤后为空时，实现可回退全库召回并打 WARN。
 
-**时间对齐（分类命中后加大时间权重）**：
+**时间对齐（分类命中后以时间为硬维度）**：
 
 | 配置键 | 默认 | 含义 |
 | --- | --- | --- |
-| `time_hard_filter_with_category` | true | 有 `data_category` 且传入 `time_start`/`time_end` 时，先按 `date_range`/正文日期硬过滤 |
-| `time_overlap_lambda_with_category` | 0.45 | 分类命中时 `final=(1-λ)*hybrid+λ*time_overlap` |
+| `time_hard_filter_with_category` | true | 有 `data_category` 且传入 `time_start`/`time_end` 时，先建 **分类∩时间** 允许集，再在子集内做向量/BM25 排序 |
+| `time_overlap_lambda_with_category` | 0.45 | 分类命中时 `final=(1-λ)*hybrid+λ*time_overlap`（子集内轻度加权） |
 | `time_overlap_lambda_default` | 0.0 | 无分类时不加时间加权 |
+| `time_fallback_relax_category` | false | 子集为空时是否回退「仅类别」；**默认 false**，如实空召回，禁止错月顶替 |
 
-`time_overlap`：正文 `日期: YYYY-MM-DD` 落在问句区间为 1.0；否则用文件级 `date_range` 与问句区间的交集比例。时间过滤为空时回退为仅类别过滤。
+`time_overlap`：正文 `日期: YYYY-MM-DD` 落在问句区间为 1.0；否则用文件级 `date_range` 与问句区间的交集比例。
+
+检索顺序：`build_allowed_chunk_ids`（store ∩ category ∩ time）→ `search_faiss_in_allowed` / `search_bm25_in_allowed` → hybrid。不再采用「ANN 全库 top-K 后再滤时间、滤空则回退仅类别」的路径（避免 5 月切片进不了候选而被 6 月顶替）。
 
 ### 2.6 日期范围解析
 
@@ -1369,6 +1372,7 @@ python data/rag/rag_qa.py eval --verbose       # 检索指标报告（§16.7）
 | 2026-07-23 | 检索支持 `data_category` 硬过滤（空结果可回退全库）；Faiss 后控制台表格打印 Query/切片/similarity |
 | 2026-07-23 | `search()` Langfuse：`rag_search` + 阶段子 span（embedding/faiss/rerank 等），output 含 step_ms 与 top_hits |
 | 2026-07-23 | 分类命中后时间硬过滤 + `time_overlap` 加权（`time_start`/`time_end`）；配置 `time_hard_filter_with_category` / `time_overlap_lambda_*` |
+| 2026-07-23 | **分类∩时间子集内检索**：`build_allowed_chunk_ids` + `search_*_in_allowed`；默认 `time_fallback_relax_category=false` 禁止错月回退 |
 
 
 ---

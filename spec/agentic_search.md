@@ -140,13 +140,13 @@ JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace �
 | classify | 命中类别 → `Intent.MIXED`（先于 order_agg / 纯 SQL 信号） |
 | normalize | `build_category_dual_queries` 保证 rag/sql **口径分离**；RAG 侧写入 `data_category_rag_hints` 路径提示 |
 | build_subtasks | RAG SubTask 携带 `data_category` |
-| 执行 | `rag_qa.search(..., data_category=cat, time_start/time_end)`；分类命中后按 `date_range`/正文日期硬过滤并 `λ` 加权；过滤无结果时可回退；Langfuse 下可见 `rag_search` 及阶段子 span |
+| 执行 | `rag_qa.search(..., data_category=cat, time_start/time_end)`；分类+时间时先 `category∩time` 子集内检索（默认不回退仅类别）；Langfuse 下可见 `rag_search` 及阶段子 span |
 
 词表与冲突序见 [`spec/意图识别框架.md`](意图识别框架.md) §2.1；配置 `config/intent_rules.yaml`。
 
 主 Agent 约束（`config/prompt.yaml` / SOUL）：工具入参须尽量原样传递用户问题（仅可补全年份）；禁止把「成交/类目/流量/评价」改写成「订单量/交易额」。
 
-**时间契约（方案二）**：`normalize_rewrite` 从原问解析 `time_range`（仅日→当年当月，仅月→当年）；**仅当缺年/月需补默认时**才向 `rag_query` 注入时间 token；已有具体年月日则只填 `time_range` 供检索，不做时间改写。`SubTask` 携带 `time_start`/`time_end` 传入检索。
+**时间契约**：`normalize_rewrite` 从原问解析 `time_range`（仅日→当年当月，仅月→当年）；**仅当缺年/月需补默认时**才向 `rag_query` 注入时间 token；已有具体年月日则只填 `time_range` 供检索。`SubTask` 携带 `time_start`/`time_end` 传入检索；RAG 侧在分类命中后于 **分类∩时间子集** 内召回（见 `spec/rag_qa.md`）。
 
 ---
 
@@ -508,3 +508,4 @@ Gateway 与 CLI/Web 共用同一套 `agentic_search` 编排；主 Agent 系统�
 | 2026-07-23 | **data_category 双轨**：命中商品/服务/交易/流量 → MIXED；normalize 分离双句；SubTask 传 `data_category` 过滤 RAG；漏斗原问纠偏工具入参 |
 | 2026-07-23 | RAG 轨 Langfuse：`rag_qa.search` 挂 `rag_search` 及阶段子 span（与控制台召回日志互补） |
 | 2026-07-23 | **时间契约**：改写强制 `time_range` + rag_query 时间 token；分类命中后检索侧 date 硬过滤与 `time_overlap` 加权 |
+| 2026-07-23 | RAG 检索改为分类∩时间子集内召回；默认不回退仅类别（防错月） |
