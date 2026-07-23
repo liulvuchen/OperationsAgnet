@@ -68,8 +68,8 @@
 | `rag_query_autofill:data_category:{cat}` | 按 data_category 生成分离 RAG 句（含路径提示） |
 | `rag_query_augment:data_category:{cat}` | 已有 rag_query 时追加类别路径提示 |
 | `sql_query_autofill:data_category:{cat}` | 按 data_category 补订单库对照 SQL 句 |
-| `time_range_autofill:from_question` | 从原问解析并写入 `time_range` |
-| `rag_query_augment:time_range` | 向 rag_query 注入中文时间 + 紧凑 `YYYYMMDD-YYYYMMDD` |
+| `time_range_autofill:from_question` | 从原问解析并写入 `time_range`（仅日补当年当月，仅月补当年） |
+| `rag_query_augment:time_range` | 缺年/月时才注入中文时间 + 紧凑 `YYYYMMDD-YYYYMMDD`；已有具体年月日则跳过 |
 | `intent_override:order_no_primary` | 订单号主诉求 → sql |
 | `intent_override:colloquial_mixed` | 口语双问 → mixed |
 | `intent_override:data_category_mixed:{cat}` | 商品/服务/交易/流量信号 → 固定 mixed（禁止 rule_wins 吞掉 RAG） |
@@ -146,7 +146,7 @@ JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace �
 
 主 Agent 约束（`config/prompt.yaml` / SOUL）：工具入参须尽量原样传递用户问题（仅可补全年份）；禁止把「成交/类目/流量/评价」改写成「订单量/交易额」。
 
-**时间契约（方案二）**：`normalize_rewrite` 从原问解析 `time_range`，并向 `rag_query` 注入中文区间 + 紧凑数字（如 `20260501-20260530`）；`SubTask` 携带 `time_start`/`time_end` 传入检索。
+**时间契约（方案二）**：`normalize_rewrite` 从原问解析 `time_range`（仅日→当年当月，仅月→当年）；**仅当缺年/月需补默认时**才向 `rag_query` 注入时间 token；已有具体年月日则只填 `time_range` 供检索，不做时间改写。`SubTask` 携带 `time_start`/`time_end` 传入检索。
 
 ---
 

@@ -269,7 +269,7 @@ def has_data_category_signal(question: str) -> bool:
 
 
 def build_category_dual_queries(question: str, category: str | None = None) -> tuple[str, str]:
-    """按 data_category 生成 RAG/SQL 双句（口径分离），并尽量带上时间 token"""
+    """按 data_category 生成 RAG/SQL 双句（口径分离）；缺年/月时才注入时间 token"""
     q = str(question or "").strip()
     cat = (category or infer_data_category(q) or "").strip()
     hints = data_category_rag_hints()
@@ -277,12 +277,12 @@ def build_category_dual_queries(question: str, category: str | None = None) -> t
     rag_query = f"{q} {rag_hint}".strip() if q else rag_hint
     sql_query = f"{q}（订单库对照：订单量与实付销售额）".strip() if q else "订单量与实付销售额统计"
     tr = parse_question_time_range(q)
-    if tr:
+    # 仅日/仅月等需补默认年（或月）时才做时间改写注入；已有具体年月日则不改
+    if tr and tr.get("needs_rewrite"):
         suffix = format_time_query_suffix(tr["start"], tr["end"])
         if suffix and suffix.split()[-1] not in rag_query:
             rag_query = f"{rag_query} {suffix}".strip()
         if suffix and tr["start"][:7] not in sql_query and "年" not in sql_query:
-            # SQL 侧补简明中文时间，避免丢月份
             sql_query = f"{sql_query} {suffix.split()[0]}".strip()
     return rag_query, sql_query
 
@@ -291,27 +291,49 @@ def _default_year() -> int:
     return datetime.now().year
 
 
+def _default_month() -> int:
+    return datetime.now().month
+
+
 def parse_question_time_range(
-    question: str, *, default_year: int | None = None
-) -> dict[str, str] | None:
-    """从问句解析时间区间，返回 {start,end} 为 YYYY-MM-DD；无法解析则 None"""
+    question: str,
+    *,
+    default_year: int | None = None,
+    default_month: int | None = None,
+) -> dict[str, Any] | None:
+    """
+    从问句解析时间区间，返回 {start,end,needs_rewrite}。
+    - 仅日（如「15日」）：默认当年当月 → needs_rewrite=True
+    - 仅月（如「5月」）：默认当年 → needs_rewrite=True
+    - 月日无年（如「5月1日」）：默认当年 → needs_rewrite=True
+    - 已有具体年月日（含年）：needs_rewrite=False，不做时间改写注入
+    """
     q = str(question or "").strip()
     if not q:
         return None
     year = int(default_year or _default_year())
+    month = int(default_month or _default_month())
+    if not (1 <= month <= 12):
+        month = _default_month()
 
-    # 紧凑文件名区间：20260501-20260530
-    m_compact = re.search(r"(20\d{2})(\d{2})(\d{2})\s*[-_~至到]\s*(20\d{2})?(\d{2})(\d{2})", q)
+    def _ok(start: str, end: str, *, needs_rewrite: bool) -> dict[str, Any]:
+        return {"start": start, "end": end, "needs_rewrite": bool(needs_rewrite)}
+
+    # 紧凑文件名区间（已含完整年月日）
+    m_compact = re.search(
+        r"(20\d{2})(\d{2})(\d{2})\s*[-_~至到]\s*(20\d{2})?(\d{2})(\d{2})", q
+    )
     if m_compact:
         y1, mo1, d1 = int(m_compact.group(1)), int(m_compact.group(2)), int(m_compact.group(3))
         y2 = int(m_compact.group(4) or m_compact.group(1))
         mo2, d2 = int(m_compact.group(5)), int(m_compact.group(6))
-        return {
-            "start": f"{y1:04d}-{mo1:02d}-{d1:02d}",
-            "end": f"{y2:04d}-{mo2:02d}-{d2:02d}",
-        }
+        return _ok(
+            f"{y1:04d}-{mo1:02d}-{d1:02d}",
+            f"{y2:04d}-{mo2:02d}-{d2:02d}",
+            needs_rewrite=False,
+        )
 
-    # 2026年5月1日-30日 / 2026年5月1日-5月30日 / 5月1日到5月30日
+    # 区间：2026年5月1日-30日 / 5月1日到5月30日
     m_span = re.search(
         r"(?:(20\d{2})\s*年)?\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日"
         r"\s*[-~—至到]+\s*"
@@ -319,40 +341,62 @@ def parse_question_time_range(
         q,
     )
     if m_span:
+        has_year = bool(m_span.group(1) or m_span.group(4))
         y1 = int(m_span.group(1) or year)
         mo1, d1 = int(m_span.group(2)), int(m_span.group(3))
         y2 = int(m_span.group(4) or y1)
         mo2 = int(m_span.group(5) or mo1)
         d2 = int(m_span.group(6))
-        return {
-            "start": f"{y1:04d}-{mo1:02d}-{d1:02d}",
-            "end": f"{y2:04d}-{mo2:02d}-{d2:02d}",
-        }
+        return _ok(
+            f"{y1:04d}-{mo1:02d}-{d1:02d}",
+            f"{y2:04d}-{mo2:02d}-{d2:02d}",
+            needs_rewrite=not has_year,
+        )
 
-    # 单日：5月1日 / 2026年5月1日
+    # 单日含月：5月1日 / 2026年5月1日
     m_day = re.search(r"(?:(20\d{2})\s*年)?\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", q)
     if m_day:
+        has_year = bool(m_day.group(1))
         y = int(m_day.group(1) or year)
         mo, d = int(m_day.group(2)), int(m_day.group(3))
         iso = f"{y:04d}-{mo:02d}-{d:02d}"
-        return {"start": iso, "end": iso}
+        return _ok(iso, iso, needs_rewrite=not has_year)
 
-    # 整月：5月份 / 2026年5月（取问句中出现的月，跨月则取最小到最大）
-    months = [
-        (int(m.group(1) or year), int(m.group(2)))
-        for m in re.finditer(r"(?:(20\d{2})\s*年)?\s*(\d{1,2})\s*月(?:份)?", q)
-    ]
-    months = [(y, mo) for y, mo in months if 1 <= mo <= 12]
+    # 仅日：15日 / 3号（问句中无「x月」）→ 当年当月
+    if not re.search(r"\d{1,2}\s*月", q):
+        m_day_only = re.search(r"(?<!\d)(\d{1,2})\s*[日号]", q)
+        if m_day_only:
+            d = int(m_day_only.group(1))
+            last = calendar.monthrange(year, month)[1]
+            if 1 <= d <= last:
+                iso = f"{year:04d}-{month:02d}-{d:02d}"
+                return _ok(iso, iso, needs_rewrite=True)
+
+    # 整月：5月份 / 2026年5月（跨月取最小到最大）
+    month_matches = list(
+        re.finditer(r"(?:(20\d{2})\s*年)?\s*(\d{1,2})\s*月(?:份)?", q)
+    )
+    months: list[tuple[int, int, bool]] = []
+    for m in month_matches:
+        mo = int(m.group(2))
+        if not (1 <= mo <= 12):
+            continue
+        has_y = bool(m.group(1))
+        y = int(m.group(1) or year)
+        months.append((y, mo, has_y))
     if not months:
         return None
-    months.sort()
-    y1, mo1 = months[0]
-    y2, mo2 = months[-1]
+    months.sort(key=lambda x: (x[0], x[1]))
+    y1, mo1, _ = months[0]
+    y2, mo2, _ = months[-1]
     last = calendar.monthrange(y2, mo2)[1]
-    return {
-        "start": f"{y1:04d}-{mo1:02d}-01",
-        "end": f"{y2:04d}-{mo2:02d}-{last:02d}",
-    }
+    # 任一段缺年则需要改写补年；全都有年则不改写
+    needs_rewrite = not all(has_y for _, _, has_y in months)
+    return _ok(
+        f"{y1:04d}-{mo1:02d}-01",
+        f"{y2:04d}-{mo2:02d}-{last:02d}",
+        needs_rewrite=needs_rewrite,
+    )
 
 
 def format_time_query_suffix(start: str, end: str) -> str:

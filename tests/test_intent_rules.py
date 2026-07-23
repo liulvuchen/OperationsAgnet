@@ -106,13 +106,42 @@ class TestGoldenRuleIntent:
         assert "202604" in rag_q
 
     def test_parse_question_time_range_variants(self):
+        # 已有具体年月日：解析供检索，但 needs_rewrite=False
         tr = ir.parse_question_time_range(
             "2026年5月1日-30日流量数据中门店曝光量变化趋势？",
             default_year=2026,
         )
-        assert tr == {"start": "2026-05-01", "end": "2026-05-30"}
-        tr2 = ir.parse_question_time_range("5月份门店成交", default_year=2026)
-        assert tr2 == {"start": "2026-05-01", "end": "2026-05-31"}
+        assert tr is not None
+        assert tr["start"] == "2026-05-01"
+        assert tr["end"] == "2026-05-30"
+        assert tr["needs_rewrite"] is False
+
+        # 仅月：默认当年
+        tr2 = ir.parse_question_time_range(
+            "5月份门店成交", default_year=2026, default_month=7
+        )
+        assert tr2 is not None
+        assert tr2["start"] == "2026-05-01"
+        assert tr2["end"] == "2026-05-31"
+        assert tr2["needs_rewrite"] is True
+
+        # 仅日：默认当年当月
+        tr3 = ir.parse_question_time_range(
+            "15日门店曝光多少", default_year=2026, default_month=7
+        )
+        assert tr3 is not None
+        assert tr3["start"] == "2026-07-15"
+        assert tr3["end"] == "2026-07-15"
+        assert tr3["needs_rewrite"] is True
+
+        # 月日无年：默认当年
+        tr4 = ir.parse_question_time_range(
+            "5月1日流量", default_year=2026, default_month=7
+        )
+        assert tr4 is not None
+        assert tr4["start"] == "2026-05-01"
+        assert tr4["needs_rewrite"] is True
+
         suffix = ir.format_time_query_suffix("2026-05-01", "2026-05-30")
         assert "20260501-20260530" in suffix
         assert "2026年5月" in suffix

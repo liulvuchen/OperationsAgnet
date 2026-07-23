@@ -823,7 +823,7 @@ def normalize_structured_rewrite(
             notes.append(f"sql_query_autofill:data_category:{cat}")
         rw.intent_hint = "mixed"
 
-    # 时间契约：补全 time_range，并注入 rag_query（中文 + 紧凑数字，利于 BM25）
+    # 时间契约：补全 time_range；仅日/仅月等缺省时才注入 rag_query 时间改写
     src_for_time = _category_source_question(question)
     parsed_tr = _ir.parse_question_time_range(src_for_time)
     if parsed_tr:
@@ -838,7 +838,14 @@ def normalize_structured_rewrite(
                 rw.time_range.start = parsed_tr["start"]
             if not str(rw.time_range.end or "").strip():
                 rw.time_range.end = parsed_tr["end"]
-    if needs_rag and rw.time_range and (rw.time_range.start or rw.time_range.end):
+    # 已有具体年月日：只保留 time_range 供检索，不再做时间改写注入
+    if (
+        needs_rag
+        and parsed_tr
+        and parsed_tr.get("needs_rewrite")
+        and rw.time_range
+        and (rw.time_range.start or rw.time_range.end)
+    ):
         start = str(rw.time_range.start or rw.time_range.end).strip()
         end = str(rw.time_range.end or rw.time_range.start).strip()
         suffix = _ir.format_time_query_suffix(start, end)
