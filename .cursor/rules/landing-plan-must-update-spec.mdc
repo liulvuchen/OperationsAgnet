@@ -1,0 +1,27 @@
+---
+description: 落地方案实施后必须同步更新对应 spec 规格文件
+alwaysApply: true
+---
+
+# 落地方案必须更新对应 spec
+
+实施或迭代**落地方案**时，除代码 / 配置 / 测试外，须把行为变更写进对应 `spec/*.md`，不得只改实现。
+
+## 要求
+
+1. **同轮完成**：方案落地提交前（或同一轮改动内），更新相关规格；禁止「先上线、以后再补 spec」。
+2. **对号入座**：按能力选文件，例如：
+   - 意图 / Guard / 漏斗 → `spec/意图识别框架.md`
+   - Agentic Search / 双轨改写 / LangGraph → `spec/agentic_search.md`
+   - RAG 检索 / 元数据 / 召回日志 → `spec/rag_qa.md`
+   - Text-to-SQL → `spec/sql_vanna.md`
+   - COT → `spec/cot_protocol.md`
+   - 主助手入口 / Gateway → `spec/agent.md`
+3. **写清契约**：冲突优先级、配置键、函数/节点名、Trace notes、典型正误例；与 `config/`、实现保持一致。
+4. **变更记录**：在对应 spec 末尾「变更记录」表追加一行（日期 + 一句话说明）。
+5. **自检**：改完后在 `spec/` 内能搜到本方案新增关键词（规则名、配置键、过滤参数等）。
+
+## 反例
+
+- 只改 `intent_rules.yaml` / `agentic_search.py`，不改 `spec/意图识别框架.md` / `spec/agentic_search.md`
+- 只在 `prompt.md` 备忘，不写入正式 spec

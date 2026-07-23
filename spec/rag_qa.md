@@ -96,6 +96,7 @@
 | `美团/流量数据/`     | 流量            |
 | `美团/商品列表.xlsx` | 商品            |
 
+**检索侧用法**：`search(..., data_category=…)` 可按该字段硬过滤候选（与意图层 `data_category_mixed` 双轨联动，见 [`spec/agentic_search.md`](agentic_search.md) §2.4）。未传或过滤后为空时，实现可回退全库召回并打 WARN。
 
 ### 2.6 日期范围解析
 
@@ -640,13 +641,16 @@ sequenceDiagram
 
 1. 加载 `index.faiss`、`metadata.pkl`、`page_info.pkl`、`bm25_index.pkl`、`stores.pkl`（进程内缓存）。
 2. **门店过滤**（可选）：若指定 `store_id`（CLI `--store-id` 或 `default_store_id`），候选 chunk 仅限该门店；单门店默认 `29800447`。
-3. **向量路**：`query_vector = embed(question)` → Faiss.search(`retrieve_k`)。
-4. **BM25 路**：`jieba.lcut(question)` → BM25.get_scores → 取 top `retrieve_k`。
-5. **融合**：两路候选并集去重；各分数 min-max 归一化；`hybrid_score = alpha * vec + (1-alpha) * bm25`；按 hybrid_score 降序。
-6. **Rerank**：对融合后的候选（最多 `retrieve_k` 条）逐对 `(question, chunk.text)` 调用 bge-reranker 打分；按 rerank 分数取 top_k。
-7. **父块召回**：对 top_k 中 `parent_chunk_id` 非空的 MD 块，从 metadata 取父块（及祖先链）text 追加到上下文，去重。
-8. 过滤 rerank 分数低于 `score_threshold` 的 chunk（可选，默认不启用）。
-9. 返回 `List[RetrievalResult]`。
+3. **向量路**：`query_vector = embed(question)` → Faiss.search（有 `data_category` 时多取候选）→ `_filter_search_results`（门店 + `filter_by_data_category`）。
+4. **向量召回日志**：控制台以表格打印 Query、来源、位置、日期范围、切片预览与 **similarity（内积/余弦）**。
+5. **BM25 路**：`jieba.lcut(question)` → BM25.get_scores → 取 top `retrieve_k` → 同样可按门店 / `data_category` 过滤。
+6. **融合**：两路候选并集去重；各分数 min-max 归一化；`hybrid_score = alpha * vec + (1-alpha) * bm25`；按 hybrid_score 降序。
+7. **Rerank**：对融合后的候选（最多 `retrieve_k` 条）逐对 `(question, chunk.text)` 调用 bge-reranker 打分；按 rerank 分数取 top_k。
+8. **父块召回**：对 top_k 中 `parent_chunk_id` 非空的 MD 块，从 metadata 取父块（及祖先链）text 追加到上下文，去重。
+9. 过滤 rerank 分数低于 `score_threshold` 的 chunk（可选，默认不启用）。
+10. 返回 `List[RetrievalResult]`。
+
+**`data_category` 过滤**：`filter_by_data_category(chunk_ids, metadata, cat)` 要求 `metadata[cid].data_category` 与入参完全相等（商品/服务/交易/流量）。类别过滤后向量路为空时回退全库召回（日志 WARN）。
 
 **RetrievalResult 结构**：
 
@@ -696,7 +700,7 @@ sequenceDiagram
 
 1. 加载索引
 2. Query Embedding
-3. Faiss 向量检索（含 store_id 过滤后候选数）
+3. Faiss 向量检索（含 store_id / data_category 过滤后候选数；随后表格打印相似度）
 4. BM25 关键词检索（`--no-bm25` 时跳过）
 5. 混合融合（alpha 加权、去重排序）
 6. Rerank 重排（`--no-rerank` 时跳过，取 hybrid top_k）
@@ -704,7 +708,9 @@ sequenceDiagram
 
 ### 7.1.2 控制台检索输出
 
-用户输入 query 后，CLI 默认打印以下三块（`ask` / `chat` / `search` 均启用；`search` 不调用 LLM）：
+用户输入 query 后，CLI 默认打印以下块（`ask` / `chat` / `search` 均启用；`search` 不调用 LLM）：
+
+**【向量召回】**（Faiss 后立即输出）：表格列含 Query、来源文件、位置（行号/标题）、日期范围、切片预览、`similarity`（向量内积，等价余弦）。实现：`_format_vector_recall_table` / `_log_vector_recall_slices`。
 
 **【检索过程】**：Query、检索参数、7 步阶段耗时与候选摘要（各路 top 5 预览）。
 
@@ -1122,9 +1128,12 @@ rag_qa:
 | `save_persistence(faiss_index, metadata, page_info, bm25, stores, paths)` | 保存全套索引文件                  |
 | `load_persistence(paths)`                                                 | 加载索引到内存                   |
 | `filter_by_store_id(candidates, store_id)`                                | 按 store_id 过滤检索候选         |
+| `filter_by_data_category(chunk_ids, metadata, data_category)`             | 按 metadata.data_category 过滤候选 |
+| `_filter_search_results(results, metadata, store_id, data_category)`      | 得分列表上门店 + 类别联合过滤         |
 | `search_faiss(query_vector, retrieve_k)`                                  | Faiss 向量检索                |
 | `search_bm25(query, retrieve_k)`                                          | BM25 关键词检索                |
 | `hybrid_merge(vec_results, bm25_results, alpha)`                          | 融合两路候选并去重                 |
+| `_format_vector_recall_table` / `_log_vector_recall_slices`                | 向量召回 Query+切片+similarity 表格 |
 
 
 ### 10.5 问答域
@@ -1133,7 +1142,7 @@ rag_qa:
 | 方法                                 | 职责                                                                |
 | ---------------------------------- | ----------------------------------------------------------------- |
 | `build_index(full=True)`           | 建库入口（扫描 → 切片 → embed → BM25 → 双写 → 持久化）                           |
-| `search(question, top_k)`          | 混合检索 + Rerank + 父块召回入口；可选 `return_trace=True` 返回 `RetrievalTrace` |
+| `search(question, top_k, …, data_category=None)` | 混合检索 + Rerank + 父块召回；可选按 `data_category` 过滤；`return_trace=True` 返回 `RetrievalTrace` |
 | `build_context(retrieval_results)` | 组装 LLM 上下文（含父块段落）                                                 |
 | `ask_llm(question, context)`       | 调用 AGICTO LLM                                                     |
 | `ask(question)`                    | 纯 RAG 链路：向量库检索 + LLM 完整问答；`print_retrieval=True` 时打印过程与切片         |
@@ -1338,6 +1347,7 @@ python data/rag/rag_qa.py eval --verbose       # 检索指标报告（§16.7）
 | 2026-07-08 | §Harness 门禁；§16.4 流量类用例对齐 6 月索引（`seed_02`/`ext_05`/`ext_07` 使用 `source_file_contains_any`） |
 | 2026-07-09 | 新增 §16.7 检索评测（`data/rag/rag_eval.py`、`eval` CLI）；`rag_integration_helpers` 抽取 `check_search_case` / `run_retrieval_eval` |
 | 2026-07-09 | 双轨 NoAdd：`data/data_sync.py` `content_hash` + `chunk_registry.pkl`；建库前 `filter_chunks_noadd`；`backfill-registry` CLI |
+| 2026-07-23 | 检索支持 `data_category` 硬过滤（空结果可回退全库）；Faiss 后控制台表格打印 Query/切片/similarity |
 
 
 ---

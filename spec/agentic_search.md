@@ -65,8 +65,13 @@
 | `rag_query_autofill:from_raw_question` | 弱 autofill，SQS 降分 |
 | `sql_query_autofill:from_order_no_context` | 订单号联查补 SQL query |
 | `sql_query_autofill:from_colloquial_split` | 口语 mixed SQL 侧 |
+| `rag_query_autofill:data_category:{cat}` | 按 data_category 生成分离 RAG 句（含路径提示） |
+| `rag_query_augment:data_category:{cat}` | 已有 rag_query 时追加类别路径提示 |
+| `sql_query_autofill:data_category:{cat}` | 按 data_category 补订单库对照 SQL 句 |
 | `intent_override:order_no_primary` | 订单号主诉求 → sql |
 | `intent_override:colloquial_mixed` | 口语双问 → mixed |
+| `intent_override:data_category_mixed:{cat}` | 商品/服务/交易/流量信号 → 固定 mixed（禁止 rule_wins 吞掉 RAG） |
+| `funnel_data_category_mixed:{cat}` | 漏斗层已标类别 MIXED（Trace） |
 
 配置：`config.toml` → `normalize_rewrite = true`
 
@@ -104,8 +109,9 @@ JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace �
 
 | 步骤 | 行为 |
 | --- | --- |
-| 规则层 | `classify_intent_rules()`：订单号/SQL 关键词 vs RAG 关键词 |
-| 仲裁 | 规则可判定时 **规则优先**；与 `intent_hint` 冲突时 trace 记录 `intent_override: rule_wins` |
+| 规则层 | `classify_intent_rules()`：订单号 / data_category / SQL 关键词 vs RAG 关键词 |
+| data_category | 漏斗原问或当前问句命中 `data_category_markers` → **强制 MIXED**，notes=`intent_override:data_category_mixed:{cat}` |
+| 仲裁 | 规则可判定时 **规则优先**；与 `intent_hint` 冲突时 trace 记录 `intent_override: rule_wins`（**data_category 除外**，不得被 rule_wins 改成纯 sql） |
 | 规则无法判定 | 采用 `intent_hint` |
 
 ### 2.3 子任务构建（build_subtasks_from_structured）
@@ -116,9 +122,27 @@ JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace �
 | `sql` | 单 SubTask(SQL)，query=`sql_query` |
 | `mixed` | RAG + SQL 各一条，**不再调用 decompose LLM** |
 
+`SubTask` 可带 `data_category`（商品/服务/交易/流量）；RAG 子任务调用 `rag_qa.search(..., data_category=…)` 按元数据过滤召回。
+
 缺失 query 时写入 trace 备注 `rag_query_missing` / `sql_query_missing`，并用原问题兜底。
 
 `structured_rewrite=false` 且 `langgraph_enabled=false` 时回退 legacy：`decompose_question()`。
+
+### 2.4 data_category 强制双轨（落地方案）
+
+目标：报表类问句（成交/流量/评价/类目等）即使主 Agent 把 `agentic_search.question` 改写成订单量口径，仍能并行查向量库对应类别。
+
+| 环节 | 行为 |
+| --- | --- |
+| 类别源问句 | `_category_source_question()`：优先本轮漏斗 `enriched_question` |
+| classify | 命中类别 → `Intent.MIXED`（先于 order_agg / 纯 SQL 信号） |
+| normalize | `build_category_dual_queries` 保证 rag/sql **口径分离**；RAG 侧写入 `data_category_rag_hints` 路径提示 |
+| build_subtasks | RAG SubTask 携带 `data_category` |
+| 执行 | `rag_qa.search(..., data_category=cat)`；过滤无结果时可回退全库（实现见 rag_qa） |
+
+词表与冲突序见 [`spec/意图识别框架.md`](意图识别框架.md) §2.1；配置 `config/intent_rules.yaml`。
+
+主 Agent 约束（`config/prompt.yaml` / SOUL）：工具入参须尽量原样传递用户问题（仅可补全年份）；禁止把「成交/类目/流量/评价」改写成「订单量/交易额」。
 
 ---
 
@@ -126,7 +150,7 @@ JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace �
 
 ### 3.1 单次尝试
 
-调用 `rag_qa.search(rag_query, top_k, retrieve_k, use_bm25, return_trace=True)`。
+调用 `rag_qa.search(rag_query, top_k, retrieve_k, use_bm25, return_trace=True, data_category=task.data_category or None)`。
 
 | 参数 | 默认值 | 重试时 |
 | --- | --- | --- |
@@ -477,3 +501,4 @@ Gateway 与 CLI/Web 共用同一套 `agentic_search` 编排；主 Agent 系统�
 | 2026-07-03 | **COT 终稿**：结构化改写 C1～C6 + `cot_summary`/`answer_hints`；规格见 `spec/cot_protocol.md`；主 Agent Step 1～8 经 `operations_agent.cot_protocol` 注入 SOUL.md |
 | 2026-07-05 | **数据导入 TDD**：`test_june_data_integration.py`（6 月 MySQL + RAG + 历史回归）；§10.7；共享 helper `rag_integration_helpers.py` |
 | 2026-07-08 | §Harness 门禁：C1～C6 注册于 registry；改编排代码后建议 `python harness/run.py --all` |
+| 2026-07-23 | **data_category 双轨**：命中商品/服务/交易/流量 → MIXED；normalize 分离双句；SubTask 传 `data_category` 过滤 RAG；漏斗原问纠偏工具入参 |
