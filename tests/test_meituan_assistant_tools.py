@@ -164,6 +164,19 @@ class TestAmapEnforcement:
         )
 
 
+class TestDingtalkEtaEstimate:
+    """钉钉进度/忙时 ETA 与实测大致对齐"""
+
+    def test_category_sales_uses_agentic_eta_not_45(self):
+        sec = tools_mod.estimate_dingtalk_query_seconds("4月文具办公一级类目的销售汇总情况")
+        assert sec == 25
+        assert sec < 45
+
+    def test_order_lookup_uses_agentic_eta(self):
+        sec = tools_mod.estimate_dingtalk_query_seconds("查询订单号 1902125673135767127")
+        assert sec == 25
+
+
 class TestDingtalkProgressStateMachine:
     """钉钉方案二：单条进度发新撤旧；终态正文无进度句"""
 

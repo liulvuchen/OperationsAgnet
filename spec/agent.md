@@ -362,12 +362,15 @@ sequenceDiagram
 
 **ETA 粗估规则**（[`tools.py`](../agent/tools.py)）：
 
-| 问题特征 | 预估秒数键 |
+| 问题特征 | 预估秒数键（配置默认） |
 | --- | --- |
-| 含订单/退款/SKU 等 | `agentic_search`（默认 90s） |
-| 含曝光/流量/类目等 | `search_native_rag`（45s） |
-| 短句 ≤12 字 | `simple`（30s） |
-| 默认 | `default`（60s） |
+| 订单/退款/SKU，或类目/流量/销售等运营报表 | `agentic_search`（25s） |
+| 短句 ≤12 字 | `simple`（15s） |
+| 纯天气快路径 | `weather_fast`（10s） |
+| 纯地图 MCP | `amap_mcp`（25s） |
+| 默认 | `default`（25s） |
+
+配置见 `config/prompt.yaml` → `dingtalk_busy_eta_seconds`（按钉钉实测下调，略留缓冲）。
 
 ---
 
@@ -688,6 +691,7 @@ python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 | 2026-07-23 | §6.1.1：同轮 `ops_evidence_ready` 护栏——agentic_search 有效证据后禁止 find_files/读美团报表绕路；提示词 COT 补强 |
 | 2026-07-24 | 钉钉进度文案加 `@{sender_name}`；出站前按 chat_id 反查撤回；增强 processQueryKey 解析与 pending 补撤 |
 | 2026-07-24 | 进度撤回：空内容不提前 finalize；刚发送气泡退避重试（防「不是消息的发送者」） |
+| 2026-07-24 | ETA：运营/类目问句统一按 agentic_search≈25s 估算；下调 prompt.yaml 各档秒数 |
 
 ---
 

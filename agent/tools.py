@@ -126,14 +126,14 @@ def _dingtalk_busy_eta_config() -> dict[str, int]:
     """读取钉钉忙时 ETA 配置（秒）"""
     raw = load_operations_agent_prompts().get("dingtalk_busy_eta_seconds") or {}
     if not isinstance(raw, dict):
-        return {"default": 60, "agentic_search": 90, "search_native_rag": 45, "query_operations_db": 50, "simple": 30}
+        return {"default": 25, "agentic_search": 25, "search_native_rag": 20, "query_operations_db": 25, "simple": 15}
     out: dict[str, int] = {}
     for key, value in raw.items():
         try:
             out[str(key)] = max(5, int(value))
         except (TypeError, ValueError):
             continue
-    return out or {"default": 60, "agentic_search": 90, "search_native_rag": 45, "query_operations_db": 50, "simple": 30, "amap_mcp": 45}
+    return out or {"default": 25, "agentic_search": 25, "search_native_rag": 20, "query_operations_db": 25, "simple": 15, "amap_mcp": 25, "weather_fast": 10}
 
 
 # 地图 / 天气 / 运营意图词统一来自 config/intent_rules.yaml（Layer1）
@@ -555,20 +555,32 @@ def estimate_dingtalk_query_seconds(question: str) -> int:
     cfg = _dingtalk_busy_eta_config()
     q = question.strip()
     if not q:
-        return cfg.get("default", 60)
+        return cfg.get("default", 25)
     if is_pure_weather(q):
-        return cfg.get("weather_fast", cfg.get("simple", 15))
-    sql_hints = ("订单", "退款", "售后", "统计", "销售额", "销量", "数量", "订单号", "SKU")
-    rag_hints = ("曝光", "流量", "动销", "类目", "报表", "趋势", "转化", "入店")
-    if requires_amap_mcp(q) and not any(h in q for h in sql_hints + rag_hints):
-        return cfg.get("amap_mcp", cfg.get("default", 60))
-    if any(h in q for h in sql_hints):
-        return cfg.get("agentic_search", cfg.get("default", 60))
-    if any(h in q for h in rag_hints):
-        return cfg.get("search_native_rag", cfg.get("default", 60))
+        return cfg.get("weather_fast", cfg.get("simple", 10))
+    # 运营问句最终多走 agentic_search（含报表类目），勿再按「纯 RAG=45s」高估
+    sql_hints = ("订单", "退款", "售后", "统计", "销售额", "销量", "数量", "订单号", "SKU", "sku")
+    ops_hints = (
+        "曝光",
+        "流量",
+        "动销",
+        "类目",
+        "报表",
+        "趋势",
+        "转化",
+        "入店",
+        "评价",
+        "成交",
+        "销售",
+        "热销",
+    )
+    if requires_amap_mcp(q) and not any(h in q for h in sql_hints + ops_hints):
+        return cfg.get("amap_mcp", cfg.get("default", 25))
+    if any(h in q for h in sql_hints) or any(h in q for h in ops_hints):
+        return cfg.get("agentic_search", cfg.get("default", 25))
     if len(q) <= 12:
-        return cfg.get("simple", cfg.get("default", 60))
-    return cfg.get("default", 60)
+        return cfg.get("simple", cfg.get("default", 25))
+    return cfg.get("default", 25)
 
 
 def _refine_dingtalk_eta_from_checkpoint(estimated_total_sec: int, checkpoint: dict[str, Any] | None) -> int:
