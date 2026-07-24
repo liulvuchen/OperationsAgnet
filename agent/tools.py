@@ -967,7 +967,7 @@ def load_dingtalk_progress_text(
     """按阶段生成进度文案（禁止拼进最终答案）；带 @用户名"""
     display_name = str(sender_name or "").strip() or "用户"
     defaults = {
-        "received": "@{sender_name}，请稍等，当前进程：已收到，开始处理（预计约 {eta_seconds} 秒）…",
+        "received": "@{sender_name}，请稍等，当前进程：已收到，开始处理…",
         "searching": "@{sender_name}，请稍等，当前进程：正在检索运营数据…",
         "summarizing": "@{sender_name}，请稍等，当前进程：正在整理答复…",
     }

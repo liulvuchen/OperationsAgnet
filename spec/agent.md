@@ -349,7 +349,7 @@ sequenceDiagram
 
 | 时机 | 阶段键 | 文案键 |
 | --- | --- | --- |
-| turn 获得锁并开始 | `received` | `dingtalk_progress.received`（含 ETA、`@{sender_name}`） |
+| turn 获得锁并开始 | `received` | `dingtalk_progress.received`（含 `@{sender_name}`，**不展示预计秒数**） |
 | 首次工具开始 | `searching` | `dingtalk_progress.searching` |
 | 无工具终答迭代 | `summarizing` | `dingtalk_progress.summarizing` |
 | 最终 Outbound（非 `_progress`） | 撤回当前进度 | 再发纯答案（正文不含进度句） |
@@ -692,6 +692,7 @@ python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 | 2026-07-24 | 钉钉进度文案加 `@{sender_name}`；出站前按 chat_id 反查撤回；增强 processQueryKey 解析与 pending 补撤 |
 | 2026-07-24 | 进度撤回：空内容不提前 finalize；刚发送气泡退避重试（防「不是消息的发送者」） |
 | 2026-07-24 | ETA：运营/类目问句统一按 agentic_search≈25s 估算；下调 prompt.yaml 各档秒数 |
+| 2026-07-24 | 进度文案去掉「预计约 N 秒」，仅保留阶段描述 |
 
 ---
 

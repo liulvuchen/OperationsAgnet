@@ -235,6 +235,8 @@ class TestDingtalkProgressStateMachine:
         assert len(sent) == 3
         assert "@测用户" in sent[0] or "请稍等，当前进程" in sent[0]
         assert "已收到" in sent[0]
+        assert "预计" not in sent[0]
+        assert "秒" not in sent[0]
         assert "正在检索" in sent[1]
         assert "正在整理" in sent[2]
         assert recalled == ["key-1", "key-2", "key-3"]
