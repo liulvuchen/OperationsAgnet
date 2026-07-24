@@ -109,6 +109,7 @@ class SubTask:
     source_question: str = ""
     force_bm25: bool = False
     data_category: str = ""
+    data_domain: str = ""
     time_start: str = ""
     time_end: str = ""
 
@@ -423,6 +424,11 @@ def _category_source_question(question: str) -> str:
 def _infer_question_data_category(question: str) -> str | None:
     """结合漏斗原问推断 data_category"""
     return _ir.infer_data_category(_category_source_question(question))
+
+
+def _infer_question_data_domain(question: str) -> str | None:
+    """结合漏斗原问推断 data_domain（细于 data_category）"""
+    return _ir.infer_data_domain(_category_source_question(question))
 
 
 def is_order_no_primary_sql(question: str) -> bool:
@@ -801,18 +807,29 @@ def normalize_structured_rewrite(
             else:
                 notes.append("mixed_query_duplicate_warning")
 
-    # data_category 双轨：强制 RAG/SQL 口径分离，并写入类别路径提示
+    # data_category 双轨：强制 RAG/SQL 口径分离，并写入类别/领域路径提示
     cat = _infer_question_data_category(question)
+    domain = _infer_question_data_domain(question)
     if final_intent == Intent.MIXED and cat:
         src_q = _category_source_question(question)
         rag_q, sql_q = _ir.build_category_dual_queries(src_q, cat)
         if not rw.rag_query.strip() or rw.rag_query.strip() == rw.sql_query.strip():
             rw.rag_query = rag_q
             notes.append(f"rag_query_autofill:data_category:{cat}")
-        elif cat not in rw.rag_query and "交易数据" not in rw.rag_query and "商品数据" not in rw.rag_query:
-            # 补类别路径提示，提升门店成交等报表召回
-            rw.rag_query = f"{rw.rag_query.strip()} {_ir.data_category_rag_hints().get(cat, cat)}"
-            notes.append(f"rag_query_augment:data_category:{cat}")
+            if domain:
+                notes.append(f"rag_query_autofill:data_domain:{domain}")
+        else:
+            # 优先补领域路径提示，否则补类别路径提示
+            domain_hint = _ir.data_domain_rag_hints().get(domain or "", "")
+            cat_hint = _ir.data_category_rag_hints().get(cat, cat)
+            hint = domain_hint or cat_hint
+            path_tokens = ("交易数据", "商品数据", "流量数据", "服务数据", "商品列表")
+            if hint and hint not in rw.rag_query and not any(t in rw.rag_query for t in path_tokens):
+                rw.rag_query = f"{rw.rag_query.strip()} {hint}"
+                if domain_hint:
+                    notes.append(f"rag_query_augment:data_domain:{domain}")
+                else:
+                    notes.append(f"rag_query_augment:data_category:{cat}")
         if (
             not rw.sql_query.strip()
             or rw.sql_query.strip() == rw.rag_query.strip()
@@ -964,6 +981,7 @@ def build_subtasks_from_structured(
     """从结构化改写构建子任务；mixed 不再调用 decompose"""
     force_bm25 = _rewrite_needs_bm25(rewrite)
     cat = _infer_question_data_category(question) or ""
+    domain = _infer_question_data_domain(question) or ""
     t_start, t_end = _rewrite_time_bounds(question, rewrite)
 
     def _rag_task(task_id: str, query: str) -> SubTask:
@@ -974,6 +992,7 @@ def build_subtasks_from_structured(
             question,
             force_bm25=force_bm25,
             data_category=cat,
+            data_domain=domain,
             time_start=t_start,
             time_end=t_end,
         )
@@ -1319,6 +1338,7 @@ def run_rag_subtask(
             use_bm25=use_bm25,
             return_trace=True,
             data_category=(task.data_category or None),
+            data_domain=(task.data_domain or None),
             time_start=(task.time_start or None),
             time_end=(task.time_end or None),
         )
@@ -1368,6 +1388,7 @@ def run_rag_subtask(
                 source_question=task.source_question,
                 force_bm25=task.force_bm25,
                 data_category=task.data_category,
+                data_domain=task.data_domain,
                 time_start=task.time_start,
                 time_end=task.time_end,
             )

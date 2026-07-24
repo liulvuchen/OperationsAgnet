@@ -105,6 +105,17 @@ class TestGoldenRuleIntent:
         assert "2026年4月" in rag_q or "4月" in rag_q
         assert "202604" in rag_q
 
+    def test_data_domain_infer_store_vs_channel(self):
+        assert (
+            ir.infer_data_domain("5月流量数据中门店曝光量变化趋势？") == "门店流量明细"
+        )
+        assert ir.infer_data_domain("5月流量渠道明细曝光人数") == "流量渠道明细"
+        rag_q, _sql_q = ir.build_category_dual_queries(
+            "5月流量数据中门店曝光量变化趋势？", "流量"
+        )
+        assert "门店流量明细" in rag_q
+        assert "流量渠道明细" not in rag_q
+
     def test_parse_question_time_range_variants(self):
         # 已有具体年月日：解析供检索，但 needs_rewrite=False
         tr = ir.parse_question_time_range(

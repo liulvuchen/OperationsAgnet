@@ -107,21 +107,27 @@ class TestTimeOverlap:
         metadata = {
             "may_flow": {
                 "data_category": "流量",
+                "data_domain": "门店流量明细",
                 "date_range": "20260501-20260530",
                 "text": "日期: 2026-05-01 | 曝光",
                 "store_id": "29800447",
+                "source_file": "美团/流量数据/门店流量明细/may.csv",
             },
             "jun_flow": {
                 "data_category": "流量",
+                "data_domain": "门店流量明细",
                 "date_range": "20260601-20260630",
                 "text": "日期: 2026-06-01 | 曝光对比幅度",
                 "store_id": "29800447",
+                "source_file": "美团/流量数据/门店流量明细/jun.csv",
             },
             "may_goods": {
                 "data_category": "商品",
+                "data_domain": "商品销售",
                 "date_range": "20260501-20260530",
                 "text": "日期: 2026-05-01",
                 "store_id": "29800447",
+                "source_file": "美团/商品数据/商品销售/may.csv",
             },
         }
         out = rag_qa.build_allowed_chunk_ids(
@@ -132,6 +138,33 @@ class TestTimeOverlap:
             time_end="2026-05-31",
         )
         assert out == ["may_flow"]
+
+    def test_build_allowed_chunk_ids_domain_filters_channel(self, rag_qa):
+        metadata = {
+            "store_flow": {
+                "data_category": "流量",
+                "source_file": "美团/流量数据/门店流量明细/may.csv",
+                "date_range": "20260501-20260530",
+                "text": "日期: 2026-05-01 | 门店曝光",
+                "store_id": "29800447",
+            },
+            "channel_flow": {
+                "data_category": "流量",
+                "source_file": "美团/流量数据/流量渠道明细/may.csv",
+                "date_range": "20260501-20260530",
+                "text": "日期: 2026-05-01 | 渠道曝光",
+                "store_id": "29800447",
+            },
+        }
+        out = rag_qa.build_allowed_chunk_ids(
+            metadata,
+            store_id="29800447",
+            data_category="流量",
+            data_domain="门店流量明细",
+            time_start="2026-05-01",
+            time_end="2026-05-31",
+        )
+        assert out == ["store_flow"]
 
 
 class TestCategoryTimeSubsetSearch:

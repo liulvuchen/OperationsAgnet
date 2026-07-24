@@ -35,6 +35,37 @@ class TestInferDataCategory:
         assert rag_qa.infer_data_category("美团/其他/abc.csv") == "未知"
 
 
+class TestInferDataDomain:
+    """§2.5b 数据领域推断"""
+
+    def test_store_traffic(self, rag_qa):
+        assert (
+            rag_qa.infer_data_domain("美团/流量数据/门店流量明细/a.csv") == "门店流量明细"
+        )
+
+    def test_channel_traffic(self, rag_qa):
+        assert (
+            rag_qa.infer_data_domain("美团/流量数据/流量渠道明细/a.csv") == "流量渠道明细"
+        )
+
+    def test_deal_detail(self, rag_qa):
+        assert (
+            rag_qa.infer_data_domain("美团/交易数据/门店成交明细/a.csv") == "门店成交明细"
+        )
+
+    def test_category_sales(self, rag_qa):
+        assert (
+            rag_qa.infer_data_domain("美团/商品数据/商品分类销售/a.md") == "商品分类销售"
+        )
+
+    def test_product_list(self, rag_qa):
+        assert rag_qa.infer_data_domain("美团/商品列表.xlsx") == "商品列表"
+
+    def test_resolve_from_source_file_when_missing(self, rag_qa):
+        meta = {"source_file": "美团/服务数据/评价数据/a.csv"}
+        assert rag_qa.resolve_chunk_data_domain(meta) == "评价数据"
+
+
 class TestScanFiles:
     """§2.2 / §2.3 扫描与排除"""
 

@@ -81,6 +81,7 @@ class ChunkRecord:
     date_range: str
     text: str
     file_mtime: float
+    data_domain: str = ""
     char_offset: int | None = None
     heading_level: int | None = None
     parent_chunk_id: str | None = None
@@ -347,6 +348,37 @@ def infer_data_category(filepath: str) -> str:
     return "未知"
 
 
+# 路径领域 → 规范域名（与意图层 data_domain 对齐）
+_DATA_DOMAIN_PATH_RULES: tuple[tuple[str, str], ...] = (
+    ("美团/商品数据/商品分类销售/", "商品分类销售"),
+    ("美团/商品数据/商品销售/", "商品销售"),
+    ("美团/交易数据/门店成交明细/", "门店成交明细"),
+    ("美团/交易数据/门店财务明细/", "门店财务明细"),
+    ("美团/服务数据/评价数据/", "评价数据"),
+    ("美团/流量数据/门店流量明细/", "门店流量明细"),
+    ("美团/流量数据/流量渠道明细/", "流量渠道明细"),
+)
+
+
+def infer_data_domain(filepath: str) -> str:
+    """从相对路径推断数据领域（细于 data_category）"""
+    rel = _normalize_rel_path(filepath)
+    if rel == "美团/商品列表.xlsx" or rel.endswith("/商品列表.xlsx"):
+        return "商品列表"
+    for prefix, domain in _DATA_DOMAIN_PATH_RULES:
+        if rel.startswith(prefix):
+            return domain
+    return "未知"
+
+
+def resolve_chunk_data_domain(meta: dict[str, Any]) -> str:
+    """读取 chunk 领域：优先 metadata.data_domain，缺失则从 source_file 推断"""
+    domain = str(meta.get("data_domain") or "").strip()
+    if domain:
+        return domain
+    return infer_data_domain(str(meta.get("source_file") or ""))
+
+
 def _scan_chunk_injection_risk(text: str) -> str:
     """扫描 chunk 注入风险（索引期与检索期共用）"""
     import sys
@@ -405,6 +437,7 @@ def chunk_csv(filepath: Path) -> list[ChunkRecord]:
     store = get_store_config()
     date_range = parse_date_range(filepath.name)
     data_category = infer_data_category(rel)
+    data_domain = infer_data_domain(rel)
     file_mtime = filepath.stat().st_mtime
 
     df = _read_csv_with_encoding(filepath)
@@ -436,6 +469,7 @@ def chunk_csv(filepath: Path) -> list[ChunkRecord]:
                 date_range=date_range,
                 text=text,
                 file_mtime=file_mtime,
+                data_domain=data_domain,
                 store_name=store["store_name"],
                 store_id=store["store_id"],
                 store_city=store["store_city"],
@@ -459,6 +493,7 @@ def chunk_xlsx(
     store = get_store_config()
     date_range = parse_date_range(filepath.name)
     data_category = infer_data_category(rel)
+    data_domain = infer_data_domain(rel)
     file_mtime = filepath.stat().st_mtime
 
     df = pd.read_excel(
@@ -491,6 +526,7 @@ def chunk_xlsx(
                 date_range=date_range,
                 text=text,
                 file_mtime=file_mtime,
+                data_domain=data_domain,
                 store_name=store["store_name"],
                 store_id=store["store_id"],
                 store_city=store["store_city"],
@@ -518,6 +554,7 @@ def chunk_md(filepath: Path) -> list[ChunkRecord]:
     store = get_store_config()
     date_range = parse_date_range(filepath.name)
     data_category = infer_data_category(rel)
+    data_domain = infer_data_domain(rel)
     file_mtime = filepath.stat().st_mtime
     content = filepath.read_text(encoding="utf-8")
     lines = content.splitlines()
@@ -565,6 +602,7 @@ def chunk_md(filepath: Path) -> list[ChunkRecord]:
                 date_range=date_range,
                 text=text,
                 file_mtime=file_mtime,
+                data_domain=data_domain,
                 char_offset=0,
                 heading_level=None,
                 parent_chunk_id=None,
@@ -624,6 +662,7 @@ def chunk_md(filepath: Path) -> list[ChunkRecord]:
             date_range=date_range,
             text=text,
             file_mtime=file_mtime,
+            data_domain=data_domain,
             char_offset=h["char_offset"],
             heading_level=level,
             parent_chunk_id=parent_chunk_id,
@@ -821,6 +860,7 @@ def _update_rag_search_span_output(
     parent_ids: list[str],
     results: list[RetrievalResult],
     data_category: str | None,
+    data_domain: str | None = None,
 ) -> None:
     """回写 rag_search span 的 output（耗时拆解 + top 命中）"""
     _ensure_agent_on_path()
@@ -849,6 +889,7 @@ def _update_rag_search_span_output(
             "direct_hits": len(hit_ids),
             "parent_hits": len(parent_ids),
             "data_category": data_category or "",
+            "data_domain": data_domain or "",
             "step_ms": {k: round(v, 1) for k, v in step_ms.items()},
             "total_ms": round(sum(step_ms.values()), 1),
             "top_hits": top_hits,
@@ -906,6 +947,7 @@ def _chunk_to_lance_row(chunk: ChunkRecord, vector: np.ndarray) -> dict[str, Any
         "source_file": chunk.source_file,
         "file_type": chunk.file_type,
         "data_category": chunk.data_category,
+        "data_domain": chunk.data_domain,
         "date_range": chunk.date_range,
         "row_number": chunk.row_number if chunk.row_number is not None else -1,
         "heading_path": chunk.heading_path or "",
@@ -993,6 +1035,7 @@ def _chunk_to_metadata_dict(
         "store_id": c.store_id or store.get("store_id", ""),
         "store_city": c.store_city or store.get("store_city", ""),
         "data_category": c.data_category,
+        "data_domain": c.data_domain or infer_data_domain(c.source_file),
         "date_range": c.date_range,
         "text": c.text,
         "file_mtime": c.file_mtime,
@@ -1134,6 +1177,22 @@ def filter_by_data_category(
     ]
 
 
+def filter_by_data_domain(
+    chunk_ids: list[str],
+    metadata: dict[str, dict[str, Any]],
+    data_domain: str | None,
+) -> list[str]:
+    """按 metadata.data_domain（缺省则从 source_file 推断）过滤检索候选"""
+    domain = str(data_domain or "").strip()
+    if not domain:
+        return chunk_ids
+    return [
+        cid
+        for cid in chunk_ids
+        if resolve_chunk_data_domain(metadata.get(cid, {})) == domain
+    ]
+
+
 def _parse_iso_date(value: str) -> date | None:
     raw = str(value or "").strip()
     if not raw:
@@ -1233,15 +1292,18 @@ def build_allowed_chunk_ids(
     *,
     store_id: str | None = None,
     data_category: str | None = None,
+    data_domain: str | None = None,
     time_start: str | None = None,
     time_end: str | None = None,
 ) -> list[str]:
-    """先按门店 / 分类 / 时间收窄检索宇宙（元数据先筛）"""
+    """先按门店 / 分类 / 领域 / 时间收窄检索宇宙（元数据先筛）"""
     ids = list(metadata.keys())
     if store_id:
         ids = filter_by_store_id(ids, metadata, store_id)
     if data_category:
         ids = filter_by_data_category(ids, metadata, data_category)
+    if data_domain:
+        ids = filter_by_data_domain(ids, metadata, data_domain)
     if time_start or time_end:
         ids = filter_by_time_range(ids, metadata, time_start, time_end)
     return ids
@@ -1252,12 +1314,13 @@ def _filter_search_results(
     metadata: dict[str, dict[str, Any]],
     store_id: str | None,
     data_category: str | None = None,
+    data_domain: str | None = None,
     time_start: str | None = None,
     time_end: str | None = None,
     *,
     apply_time_filter: bool = False,
 ) -> list[tuple[str, float]]:
-    """过滤检索得分列表中的门店 / data_category / 时间候选"""
+    """过滤检索得分列表中的门店 / data_category / data_domain / 时间候选"""
     filtered = results
     if store_id:
         allowed = set(filter_by_store_id([cid for cid, _ in filtered], metadata, store_id))
@@ -1267,6 +1330,11 @@ def _filter_search_results(
             filter_by_data_category([cid for cid, _ in filtered], metadata, data_category)
         )
         filtered = [(cid, score) for cid, score in filtered if cid in allowed_cat]
+    if data_domain:
+        allowed_dom = set(
+            filter_by_data_domain([cid for cid, _ in filtered], metadata, data_domain)
+        )
+        filtered = [(cid, score) for cid, score in filtered if cid in allowed_dom]
     if apply_time_filter and (time_start or time_end):
         allowed_t = set(
             filter_by_time_range(
@@ -1680,6 +1748,7 @@ def _chunk_record_from_metadata(meta: dict[str, Any]) -> ChunkRecord:
         date_range=meta.get("date_range", ""),
         text=meta["text"],
         file_mtime=meta["file_mtime"],
+        data_domain=resolve_chunk_data_domain(meta),
         parent_chunk_id=meta.get("parent_chunk_id"),
         store_name=meta.get("store_name", ""),
         store_id=meta.get("store_id", ""),
@@ -2167,6 +2236,7 @@ def search(
     alpha: float | None = None,
     return_trace: bool = False,
     data_category: str | None = None,
+    data_domain: str | None = None,
     time_start: str | None = None,
     time_end: str | None = None,
 ) -> list[RetrievalResult] | tuple[list[RetrievalResult], RetrievalTrace]:
@@ -2179,13 +2249,16 @@ def search(
     score_threshold = float(cfg.get("score_threshold", 0.0))
     parent_enabled = _parse_bool(cfg.get("parent_recall_enabled", True))
     category = str(data_category or "").strip() or None
+    domain = str(data_domain or "").strip() or None
     t_start = str(time_start or "").strip() or None
     t_end = str(time_end or "").strip() or None
     hard_time = _parse_bool(cfg.get("time_hard_filter_with_category", True))
-    apply_time = bool(category and (t_start or t_end) and hard_time)
+    # 分类或领域命中后，时间走硬子集检索
+    scope_for_time = bool(category or domain)
+    apply_time = bool(scope_for_time and (t_start or t_end) and hard_time)
     # 分类+时间子集为空时，默认不回退仅类别（避免错月顶替）
     time_fallback_relax = _parse_bool(cfg.get("time_fallback_relax_category", False))
-    if category and (t_start or t_end):
+    if scope_for_time and (t_start or t_end):
         lambda_time = float(cfg.get("time_overlap_lambda_with_category", 0.45))
     else:
         lambda_time = float(cfg.get("time_overlap_lambda_default", 0.0))
@@ -2199,6 +2272,7 @@ def search(
         "use_rerank": use_rerank,
         "alpha": alpha,
         "data_category": category or "",
+        "data_domain": domain or "",
         "time_start": t_start or "",
         "time_end": t_end or "",
         "time_lambda": lambda_time,
@@ -2218,52 +2292,56 @@ def search(
 
         allowed_ids: list[str] | None = None
         if apply_time:
-            # 方案一：先 category∩time 收窄宇宙，再在子集内向量/BM25 排序
+            # 先 category∩domain∩time 收窄宇宙，再在子集内向量/BM25 排序
             allowed_ids = build_allowed_chunk_ids(
                 metadata,
                 store_id=store_id,
                 data_category=category,
+                data_domain=domain,
                 time_start=t_start,
                 time_end=t_end,
             )
             logger.info(
-                "分类∩时间子集: %d 条 (data_category=%s, time=%s~%s)",
+                "分类∩领域∩时间子集: %d 条 (data_category=%s, data_domain=%s, time=%s~%s)",
                 len(allowed_ids),
                 category or "全部",
+                domain or "全部",
                 t_start or "-",
                 t_end or "-",
             )
             if not allowed_ids and time_fallback_relax:
-                # 显式开启时才回退仅类别（默认关闭，禁止错月顶替）
+                # 显式开启时才回退仅类别/领域（默认关闭，禁止错月顶替）
                 logger.info(
-                    "分类∩时间子集为空，time_fallback_relax_category=true，回退类别内召回"
+                    "分类∩领域∩时间子集为空，time_fallback_relax_category=true，回退类别/领域内召回"
                 )
                 apply_time = False
                 allowed_ids = None
             elif not allowed_ids:
                 logger.info(
-                    "分类∩时间子集为空 (time=%s~%s)，如实空召回（不回退仅类别）",
+                    "分类∩领域∩时间子集为空 (time=%s~%s)，如实空召回（不回退仅类别）",
                     t_start,
                     t_end,
                 )
 
+        has_scope = bool(category or domain)
         with _measure_step(step_ms, "faiss"):
             if apply_time and allowed_ids is not None:
                 vec_results = search_faiss_in_allowed(
                     query_vec, allowed_ids, retrieve_k, persistence
                 )
             else:
-                # 有类别过滤时多取候选，再截断
-                faiss_k = retrieve_k * 3 if category else retrieve_k
+                # 有类别/领域过滤时多取候选，再截断
+                faiss_k = retrieve_k * 3 if has_scope else retrieve_k
                 vec_results = _filter_search_results(
                     search_faiss(query_vec, faiss_k, persistence),
                     metadata,
                     store_id,
                     data_category=category,
+                    data_domain=domain,
                     apply_time_filter=False,
                 )[:retrieve_k]
-                if category and not vec_results:
-                    # 类别子集过稀时回退全库，避免空召回
+                if category and not domain and not vec_results:
+                    # 仅类别子集过稀时回退全库；有领域时不回退，避免跨领域串扰
                     logger.info(
                         "Faiss 类别过滤无结果 (data_category=%s)，回退全库召回",
                         category,
@@ -2273,14 +2351,16 @@ def search(
                         metadata,
                         store_id,
                         data_category=None,
+                        data_domain=None,
                     )
                     category = None
                     lambda_time = float(cfg.get("time_overlap_lambda_default", 0.0))
         logger.info(
-            "Faiss 向量检索: 候选 %d 条 (store_id=%s, data_category=%s, time=%s~%s), 耗时 %.1fms",
+            "Faiss 向量检索: 候选 %d 条 (store_id=%s, data_category=%s, data_domain=%s, time=%s~%s), 耗时 %.1fms",
             len(vec_results),
             store_id or "全部",
             category or "全部",
+            domain or "全部",
             t_start or "-",
             t_end or "-",
             step_ms["faiss"],
@@ -2295,12 +2375,13 @@ def search(
                         question, allowed_ids, retrieve_k, persistence
                     )
                 else:
-                    faiss_k = retrieve_k * 3 if category else retrieve_k
+                    faiss_k = retrieve_k * 3 if has_scope else retrieve_k
                     bm25_results = _filter_search_results(
                         search_bm25(question, faiss_k, persistence),
                         metadata,
                         store_id,
                         data_category=category,
+                        data_domain=domain,
                         apply_time_filter=False,
                     )[:retrieve_k]
             else:
@@ -2437,6 +2518,7 @@ def search(
             parent_ids=parent_ids,
             results=results,
             data_category=category,
+            data_domain=domain,
         )
 
         if return_trace:
@@ -2743,11 +2825,17 @@ def print_stats() -> None:
 
     type_counts = {"csv": 0, "md": 0, "xlsx": 0}
     source_files: set[str] = set()
+    category_counts: dict[str, int] = {}
+    domain_counts: dict[str, int] = {}
     for meta in metadata.values():
         ft = meta.get("file_type", "")
         if ft in type_counts:
             type_counts[ft] += 1
         source_files.add(meta.get("source_file", ""))
+        cat = str(meta.get("data_category") or "未知").strip() or "未知"
+        category_counts[cat] = category_counts.get(cat, 0) + 1
+        dom = resolve_chunk_data_domain(meta)
+        domain_counts[dom] = domain_counts.get(dom, 0) + 1
 
     index_mb = _index_size_mb(paths)
     build_time = _load_build_meta(paths).get("build_time", "")
@@ -2763,12 +2851,43 @@ def print_stats() -> None:
     print(f"  - csv:      {type_counts['csv']:,}")
     print(f"  - md:       {type_counts['md']:,}")
     print(f"  - xlsx:     {type_counts['xlsx']:,}")
+    print("分类 data_category:")
+    for cat, cnt in sorted(category_counts.items(), key=lambda x: (-x[1], x[0])):
+        print(f"  - {cat}: {cnt:,}")
+    print("领域 data_domain:")
+    for dom, cnt in sorted(domain_counts.items(), key=lambda x: (-x[1], x[0])):
+        print(f"  - {dom}: {cnt:,}")
     print(f"Faiss 索引:   {paths['index']} ({index_mb:.1f} MB, CPU)")
     print(f"BM25 索引:    {paths['bm25']}")
     print(f"Rerank 模型:  {rerank_model}")
     print(f"LanceDB:      {lance_path / 'knowledge.lance'}")
     if build_time:
         print(f"最后构建时间: {build_time}")
+
+
+def backfill_data_domain(*, dry_run: bool = False) -> tuple[int, int]:
+    """从 source_file 回填 metadata.data_domain（不重算向量）"""
+    paths = _faiss_paths()
+    if not paths["metadata"].exists():
+        raise FileNotFoundError(f"索引不存在: {paths['metadata']}")
+    with paths["metadata"].open("rb") as f:
+        metadata: dict[str, dict[str, Any]] = pickle.load(f)
+    updated = 0
+    for meta in metadata.values():
+        domain = infer_data_domain(str(meta.get("source_file") or ""))
+        old = str(meta.get("data_domain") or "").strip()
+        if old != domain:
+            meta["data_domain"] = domain
+            updated += 1
+        elif not old:
+            meta["data_domain"] = domain
+            updated += 1
+    if not dry_run and updated:
+        with paths["metadata"].open("wb") as f:
+            pickle.dump(metadata, f)
+        global _persistence_cache
+        _persistence_cache = None
+    return len(metadata), updated
 
 
 def run_cli(argv: list[str] | None = None) -> None:
@@ -2803,6 +2922,9 @@ def run_cli(argv: list[str] | None = None) -> None:
 
     backfill_parser = sub.add_parser("backfill-registry", help="从现有 metadata 回填 chunk_registry")
     backfill_parser.add_argument("--dry-run", action="store_true", help="仅统计，不写入")
+
+    domain_parser = sub.add_parser("backfill-domain", help="从 source_file 回填 metadata.data_domain")
+    domain_parser.add_argument("--dry-run", action="store_true", help="仅统计，不写入")
 
     search_parser = sub.add_parser("search", help="仅检索调试")
     search_parser.add_argument("question", type=str)
@@ -2909,6 +3031,10 @@ def run_cli(argv: list[str] | None = None) -> None:
         else:
             before, added = backfill_chunk_registry_from_index()
             print(f"chunk_registry 回填完成: 原有 {before} 条, 新增 {added} 条")
+    elif args.command == "backfill-domain":
+        total, updated = backfill_data_domain(dry_run=args.dry_run)
+        mode = "dry-run" if args.dry_run else "写入"
+        print(f"data_domain 回填({mode}): 共 {total} 条, 更新 {updated} 条")
     elif args.command == "delete-stage":
         delete_index_stage(args.stage)
     elif args.command == "eval":

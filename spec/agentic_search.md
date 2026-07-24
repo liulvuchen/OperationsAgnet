@@ -66,7 +66,9 @@
 | `sql_query_autofill:from_order_no_context` | 订单号联查补 SQL query |
 | `sql_query_autofill:from_colloquial_split` | 口语 mixed SQL 侧 |
 | `rag_query_autofill:data_category:{cat}` | 按 data_category 生成分离 RAG 句（含路径提示） |
+| `rag_query_autofill:data_domain:{domain}` | 双句改写时同步记录领域 |
 | `rag_query_augment:data_category:{cat}` | 已有 rag_query 时追加类别路径提示 |
+| `rag_query_augment:data_domain:{domain}` | 已有 rag_query 时追加领域路径提示（优先于类别） |
 | `sql_query_autofill:data_category:{cat}` | 按 data_category 补订单库对照 SQL 句 |
 | `time_range_autofill:from_question` | 从原问解析并写入 `time_range`（仅日补当年当月，仅月补当年） |
 | `rag_query_augment:time_range` | 缺年/月时才注入中文时间 + 紧凑 `YYYYMMDD-YYYYMMDD`；已有具体年月日则跳过 |
@@ -124,29 +126,29 @@ JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace �
 | `sql` | 单 SubTask(SQL)，query=`sql_query` |
 | `mixed` | RAG + SQL 各一条，**不再调用 decompose LLM** |
 
-`SubTask` 可带 `data_category`（商品/服务/交易/流量）；RAG 子任务调用 `rag_qa.search(..., data_category=…)` 按元数据过滤召回。
+`SubTask` 可带 `data_category`（商品/服务/交易/流量）与 `data_domain`（门店流量明细/流量渠道明细/门店成交明细/…）；RAG 子任务调用 `rag_qa.search(..., data_category=…, data_domain=…)` 按元数据过滤召回。
 
 缺失 query 时写入 trace 备注 `rag_query_missing` / `sql_query_missing`，并用原问题兜底。
 
 `structured_rewrite=false` 且 `langgraph_enabled=false` 时回退 legacy：`decompose_question()`。
 
-### 2.4 data_category 强制双轨（落地方案）
+### 2.4 data_category / data_domain 强制双轨（落地方案）
 
-目标：报表类问句（成交/流量/评价/类目等）即使主 Agent 把 `agentic_search.question` 改写成订单量口径，仍能并行查向量库对应类别。
+目标：报表类问句（成交/流量/评价/类目等）即使主 Agent 把 `agentic_search.question` 改写成订单量口径，仍能并行查向量库对应类别与领域。
 
 | 环节 | 行为 |
 | --- | --- |
 | 类别源问句 | `_category_source_question()`：优先本轮漏斗 `enriched_question` |
 | classify | 命中类别 → `Intent.MIXED`（先于 order_agg / 纯 SQL 信号） |
-| normalize | `build_category_dual_queries` 保证 rag/sql **口径分离**；RAG 侧写入 `data_category_rag_hints` 路径提示 |
-| build_subtasks | RAG SubTask 携带 `data_category` |
-| 执行 | `rag_qa.search(..., data_category=cat, time_start/time_end)`；分类+时间时先 `category∩time` 子集内检索（默认不回退仅类别）；Langfuse 下可见 `rag_search` 及阶段子 span |
+| normalize | `build_category_dual_queries` 保证 rag/sql **口径分离**；优先 `data_domain_rag_hints`，否则 `data_category_rag_hints` |
+| build_subtasks | RAG SubTask 携带 `data_category` + `data_domain` |
+| 执行 | `rag_qa.search(..., data_category=cat, data_domain=domain, time_start/time_end)`；分类/领域+时间时先 `category∩domain∩time` 子集内检索（默认不回退仅类别）；Langfuse 下可见 `rag_search` 及阶段子 span |
 
 词表与冲突序见 [`spec/意图识别框架.md`](意图识别框架.md) §2.1；配置 `config/intent_rules.yaml`。
 
 主 Agent 约束（`config/prompt.yaml` / SOUL）：工具入参须尽量原样传递用户问题（仅可补全年份）；禁止把「成交/类目/流量/评价」改写成「订单量/交易额」。
 
-**时间契约**：`normalize_rewrite` 从原问解析 `time_range`（仅日→当年当月，仅月→当年）；**仅当缺年/月需补默认时**才向 `rag_query` 注入时间 token；已有具体年月日则只填 `time_range` 供检索。`SubTask` 携带 `time_start`/`time_end` 传入检索；RAG 侧在分类命中后于 **分类∩时间子集** 内召回（见 `spec/rag_qa.md`）。
+**时间契约**：`normalize_rewrite` 从原问解析 `time_range`（仅日→当年当月，仅月→当年）；**仅当缺年/月需补默认时**才向 `rag_query` 注入时间 token；已有具体年月日则只填 `time_range` 供检索。`SubTask` 携带 `time_start`/`time_end` 传入检索；RAG 侧在分类/领域命中后于 **分类∩领域∩时间子集** 内召回（见 `spec/rag_qa.md`）。
 
 ---
 
@@ -154,7 +156,7 @@ JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace �
 
 ### 3.1 单次尝试
 
-调用 `rag_qa.search(rag_query, top_k, retrieve_k, use_bm25, return_trace=True, data_category=task.data_category or None)`。
+调用 `rag_qa.search(rag_query, top_k, retrieve_k, use_bm25, return_trace=True, data_category=task.data_category or None, data_domain=task.data_domain or None)`。
 
 | 参数 | 默认值 | 重试时 |
 | --- | --- | --- |
@@ -509,3 +511,4 @@ Gateway 与 CLI/Web 共用同一套 `agentic_search` 编排；主 Agent 系统�
 | 2026-07-23 | RAG 轨 Langfuse：`rag_qa.search` 挂 `rag_search` 及阶段子 span（与控制台召回日志互补） |
 | 2026-07-23 | **时间契约**：改写强制 `time_range` + rag_query 时间 token；分类命中后检索侧 date 硬过滤与 `time_overlap` 加权 |
 | 2026-07-23 | RAG 检索改为分类∩时间子集内召回；默认不回退仅类别（防错月） |
+| 2026-07-24 | **data_domain**：SubTask/search 传递领域硬过滤；改写优先 `data_domain_rag_hints` |

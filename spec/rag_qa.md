@@ -102,14 +102,33 @@
 
 | 配置键 | 默认 | 含义 |
 | --- | --- | --- |
-| `time_hard_filter_with_category` | true | 有 `data_category` 且传入 `time_start`/`time_end` 时，先建 **分类∩时间** 允许集，再在子集内做向量/BM25 排序 |
-| `time_overlap_lambda_with_category` | 0.45 | 分类命中时 `final=(1-λ)*hybrid+λ*time_overlap`（子集内轻度加权） |
-| `time_overlap_lambda_default` | 0.0 | 无分类时不加时间加权 |
-| `time_fallback_relax_category` | false | 子集为空时是否回退「仅类别」；**默认 false**，如实空召回，禁止错月顶替 |
+| `time_hard_filter_with_category` | true | 有 `data_category` **或** `data_domain` 且传入 `time_start`/`time_end` 时，先建 **分类∩领域∩时间** 允许集，再在子集内做向量/BM25 排序 |
+| `time_overlap_lambda_with_category` | 0.45 | 分类/领域命中时 `final=(1-λ)*hybrid+λ*time_overlap`（子集内轻度加权） |
+| `time_overlap_lambda_default` | 0.0 | 无分类且无领域时不加时间加权 |
+| `time_fallback_relax_category` | false | 子集为空时是否回退「仅类别/领域」；**默认 false**，如实空召回，禁止错月顶替 |
 
 `time_overlap`：正文 `日期: YYYY-MM-DD` 落在问句区间为 1.0；否则用文件级 `date_range` 与问句区间的交集比例。
 
-检索顺序：`build_allowed_chunk_ids`（store ∩ category ∩ time）→ `search_faiss_in_allowed` / `search_bm25_in_allowed` → hybrid。不再采用「ANN 全库 top-K 后再滤时间、滤空则回退仅类别」的路径（避免 5 月切片进不了候选而被 6 月顶替）。
+检索顺序：`build_allowed_chunk_ids`（store ∩ category ∩ domain ∩ time）→ `search_faiss_in_allowed` / `search_bm25_in_allowed` → hybrid。不再采用「ANN 全库 top-K 后再滤时间、滤空则回退仅类别」的路径（避免 5 月切片进不了候选而被 6 月顶替）。
+
+### 2.5b 数据领域推断规则
+
+从相对路径二级目录（或文件名）推断 `data_domain`（细于 `data_category`）：
+
+| 路径前缀 / 文件 | data_domain |
+| --- | --- |
+| `美团/商品数据/商品销售/` | 商品销售 |
+| `美团/商品数据/商品分类销售/` | 商品分类销售 |
+| `美团/商品列表.xlsx` | 商品列表 |
+| `美团/交易数据/门店成交明细/` | 门店成交明细 |
+| `美团/交易数据/门店财务明细/` | 门店财务明细 |
+| `美团/服务数据/评价数据/` | 评价数据 |
+| `美团/流量数据/门店流量明细/` | 门店流量明细 |
+| `美团/流量数据/流量渠道明细/` | 流量渠道明细 |
+
+**检索侧用法**：`search(..., data_domain=…)` 硬过滤；`metadata.data_domain` 缺失时按 `source_file` 即时推断（`resolve_chunk_data_domain`）。有领域时类别空召回**不**回退全库，避免门店流量/渠道明细串扰。意图层 `infer_data_domain` + `data_domain_rag_hints` 写入 `rag_query` 路径提示，SubTask 传 `data_domain` 给检索。
+
+CLI：`python data/rag/rag_qa.py backfill-domain` 可从 `source_file` 回填现有 `metadata.pkl`（不重算向量）。
 
 ### 2.6 日期范围解析
 
@@ -162,6 +181,7 @@
 | `row_number`      | int   | None                                       |
 | `heading_path`    | str   | None                                       |
 | `data_category`   | str   | 商品 / 服务 / 交易 / 流量                          |
+| `data_domain`     | str   | 门店流量明细 / 流量渠道明细 / 门店成交明细 / …     |
 | `date_range`      | str   | 从文件名解析                                     |
 | `text`            | str   | 用于 Embedding 的完整文本                         |
 | `file_mtime`      | float | 源文件 `st_mtime`，增量更新用                       |
@@ -425,6 +445,7 @@ data/rag/
 | `source_file`     | string        | 源文件相对路径           |
 | `file_type`       | string        | csv / xlsx / md   |
 | `data_category`   | string        | 商品 / 服务 / 交易 / 流量 |
+| `data_domain`     | string        | 门店流量明细 / 流量渠道明细 / … |
 | `date_range`      | string        | 日期区间              |
 | `row_number`      | int32         | 可空，默认 -1          |
 | `heading_path`    | string        | 可空                |
@@ -654,16 +675,18 @@ sequenceDiagram
 
 1. 加载 `index.faiss`、`metadata.pkl`、`page_info.pkl`、`bm25_index.pkl`、`stores.pkl`（进程内缓存）。
 2. **门店过滤**（可选）：若指定 `store_id`（CLI `--store-id` 或 `default_store_id`），候选 chunk 仅限该门店；单门店默认 `29800447`。
-3. **向量路**：`query_vector = embed(question)` → Faiss.search（有 `data_category` 时多取候选）→ `_filter_search_results`（门店 + `filter_by_data_category`）。
+3. **向量路**：`query_vector = embed(question)` → Faiss.search（有 `data_category`/`data_domain` 时多取候选）→ `_filter_search_results`（门店 + 类别 + 领域）。
 4. **向量召回日志**：控制台以表格打印 Query、来源、位置、日期范围、切片预览与 **similarity（内积/余弦）**。
-5. **BM25 路**：`jieba.lcut(question)` → BM25.get_scores → 取 top `retrieve_k` → 同样可按门店 / `data_category` 过滤。
+5. **BM25 路**：`jieba.lcut(question)` → BM25.get_scores → 取 top `retrieve_k` → 同样可按门店 / `data_category` / `data_domain` 过滤。
 6. **融合**：两路候选并集去重；各分数 min-max 归一化；`hybrid_score = alpha * vec + (1-alpha) * bm25`；按 hybrid_score 降序。
 7. **Rerank**：对融合后的候选（最多 `retrieve_k` 条）逐对 `(question, chunk.text)` 调用 bge-reranker 打分；按 rerank 分数取 top_k。
 8. **父块召回**：对 top_k 中 `parent_chunk_id` 非空的 MD 块，从 metadata 取父块（及祖先链）text 追加到上下文，去重。
 9. 过滤 rerank 分数低于 `score_threshold` 的 chunk（可选，默认不启用）。
 10. 返回 `List[RetrievalResult]`。
 
-**`data_category` 过滤**：`filter_by_data_category(chunk_ids, metadata, cat)` 要求 `metadata[cid].data_category` 与入参完全相等（商品/服务/交易/流量）。类别过滤后向量路为空时回退全库召回（日志 WARN）。
+**`data_category` 过滤**：`filter_by_data_category(chunk_ids, metadata, cat)` 要求 `metadata[cid].data_category` 与入参完全相等（商品/服务/交易/流量）。**仅类别**过滤后向量路为空时可回退全库召回（日志 WARN）。
+
+**`data_domain` 过滤**：`filter_by_data_domain` 要求领域相等；缺省字段时从 `source_file` 推断。有领域时不因空结果回退全库。
 
 **RetrievalResult 结构**：
 
@@ -1116,6 +1139,8 @@ rag_qa:
 | `scan_files(root, exclude, extensions)`            | 递归扫描，返回文件路径列表                   |
 | `parse_date_range(filename)`                       | 从文件名解析日期区间                      |
 | `infer_data_category(filepath)`                    | 推断数据类别                          |
+| `infer_data_domain(filepath)`                      | 推断数据领域（细于类别）                  |
+| `resolve_chunk_data_domain(meta)`                  | 读 data_domain，缺省则从 source_file 推断 |
 | `chunk_csv(filepath)`                              | CSV 按行切片 → `List[ChunkRecord]`  |
 | `chunk_xlsx(filepath, header_row, data_start_row)` | XLSX 按行切片                       |
 | `chunk_md(filepath)`                               | MD 按全部标题层级切片，写入 parent_chunk_id |
@@ -1151,7 +1176,8 @@ rag_qa:
 | `load_persistence(paths)`                                                 | 加载索引到内存                   |
 | `filter_by_store_id(candidates, store_id)`                                | 按 store_id 过滤检索候选         |
 | `filter_by_data_category(chunk_ids, metadata, data_category)`             | 按 metadata.data_category 过滤候选 |
-| `_filter_search_results(results, metadata, store_id, data_category)`      | 得分列表上门店 + 类别联合过滤         |
+| `filter_by_data_domain(chunk_ids, metadata, data_domain)`                 | 按 metadata.data_domain 过滤候选 |
+| `_filter_search_results(results, metadata, store_id, data_category, data_domain)` | 得分列表上门店 + 类别 + 领域联合过滤 |
 | `search_faiss(query_vector, retrieve_k)`                                  | Faiss 向量检索                |
 | `search_bm25(query, retrieve_k)`                                          | BM25 关键词检索                |
 | `hybrid_merge(vec_results, bm25_results, alpha)`                          | 融合两路候选并去重                 |
@@ -1164,7 +1190,8 @@ rag_qa:
 | 方法                                 | 职责                                                                |
 | ---------------------------------- | ----------------------------------------------------------------- |
 | `build_index(full=True)`           | 建库入口（扫描 → 切片 → embed → BM25 → 双写 → 持久化）                           |
-| `search(question, top_k, …, data_category=None)` | 混合检索 + Rerank + 父块召回；可选按 `data_category` 过滤；`return_trace=True` 返回 `RetrievalTrace` |
+| `search(question, top_k, …, data_category=None, data_domain=None)` | 混合检索 + Rerank + 父块召回；可选按类别/领域过滤；`return_trace=True` 返回 `RetrievalTrace` |
+| `backfill_data_domain(dry_run=False)` | 从 source_file 回填 metadata.data_domain（不重算向量） |
 | `build_context(retrieval_results)` | 组装 LLM 上下文（含父块段落）                                                 |
 | `ask_llm(question, context)`       | 调用 AGICTO LLM                                                     |
 | `ask(question)`                    | 纯 RAG 链路：向量库检索 + LLM 完整问答；`print_retrieval=True` 时打印过程与切片         |
@@ -1373,6 +1400,7 @@ python data/rag/rag_qa.py eval --verbose       # 检索指标报告（§16.7）
 | 2026-07-23 | `search()` Langfuse：`rag_search` + 阶段子 span（embedding/faiss/rerank 等），output 含 step_ms 与 top_hits |
 | 2026-07-23 | 分类命中后时间硬过滤 + `time_overlap` 加权（`time_start`/`time_end`）；配置 `time_hard_filter_with_category` / `time_overlap_lambda_*` |
 | 2026-07-23 | **分类∩时间子集内检索**：`build_allowed_chunk_ids` + `search_*_in_allowed`；默认 `time_fallback_relax_category=false` 禁止错月回退 |
+| 2026-07-24 | **data_domain 领域硬过滤**：路径推断 8 类领域；检索 `category∩domain∩time`；意图层 `infer_data_domain` + SubTask 传递；`backfill-domain` CLI |
 
 
 ---

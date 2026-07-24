@@ -237,6 +237,64 @@ def data_category_rag_hints() -> dict[str, str]:
     return {str(k).strip(): str(v).strip() for k, v in raw.items() if str(k).strip()}
 
 
+def data_domain_markers() -> dict[str, tuple[str, ...]]:
+    """data_domain → 触发词表（与向量库元数据领域对齐）"""
+    raw = layer2().get("data_domain_markers") or {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, tuple[str, ...]] = {}
+    for domain, markers in raw.items():
+        key = str(domain).strip()
+        if not key:
+            continue
+        out[key] = _as_tuple(markers)
+    return out
+
+
+def data_domain_rag_hints() -> dict[str, str]:
+    """领域 → RAG 检索路径提示"""
+    raw = layer2().get("data_domain_rag_hints") or {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k).strip(): str(v).strip() for k, v in raw.items() if str(k).strip()}
+
+
+def infer_data_domain(question: str) -> str | None:
+    """从问句推断向量库 data_domain；按最长触发词优先"""
+    q = str(question or "").strip()
+    if not q:
+        return None
+    # 固定优先序：更具体的报表领域优先，避免「曝光」泛化抢走渠道/门店
+    preferred = (
+        "流量渠道明细",
+        "门店流量明细",
+        "门店成交明细",
+        "门店财务明细",
+        "商品分类销售",
+        "商品销售",
+        "商品列表",
+        "评价数据",
+    )
+    markers_map = data_domain_markers()
+    best_domain: str | None = None
+    best_len = -1
+    for domain in preferred:
+        for marker in markers_map.get(domain, ()):
+            if marker and marker in q and len(marker) > best_len:
+                best_domain = domain
+                best_len = len(marker)
+    if best_domain is not None:
+        return best_domain
+    for domain, markers in markers_map.items():
+        if domain in preferred:
+            continue
+        for marker in markers:
+            if marker and marker in q and len(marker) > best_len:
+                best_domain = domain
+                best_len = len(marker)
+    return best_domain
+
+
 def infer_data_category(question: str) -> str | None:
     """从问句推断向量库 data_category；按 交易>流量>服务>商品 优先匹配最长触发词"""
     q = str(question or "").strip()
@@ -269,11 +327,16 @@ def has_data_category_signal(question: str) -> bool:
 
 
 def build_category_dual_queries(question: str, category: str | None = None) -> tuple[str, str]:
-    """按 data_category 生成 RAG/SQL 双句（口径分离）；缺年/月时才注入时间 token"""
+    """按 data_category/data_domain 生成 RAG/SQL 双句（口径分离）；缺年/月时才注入时间 token"""
     q = str(question or "").strip()
     cat = (category or infer_data_category(q) or "").strip()
-    hints = data_category_rag_hints()
-    rag_hint = hints.get(cat, cat or "运营报表")
+    domain = infer_data_domain(q) or ""
+    domain_hints = data_domain_rag_hints()
+    cat_hints = data_category_rag_hints()
+    if domain and domain in domain_hints:
+        rag_hint = domain_hints[domain]
+    else:
+        rag_hint = cat_hints.get(cat, cat or "运营报表")
     rag_query = f"{q} {rag_hint}".strip() if q else rag_hint
     sql_query = f"{q}（订单库对照：订单量与实付销售额）".strip() if q else "订单量与实付销售额统计"
     tr = parse_question_time_range(q)
@@ -1334,7 +1397,7 @@ def collect_store_candidates() -> list[str]:
                 db = lancedb.connect(str(ldb_path))
                 table = db.open_table("knowledge")
                 df = table.to_pandas()
-                for col in ("heading_path", "data_category"):
+                for col in ("heading_path", "data_category", "data_domain"):
                     if col not in df.columns:
                         continue
                     for val in df[col].dropna().unique():
@@ -1616,9 +1679,12 @@ __all__ = [
     "has_report_exclusive",
     "has_data_category_signal",
     "infer_data_category",
+    "infer_data_domain",
     "build_category_dual_queries",
     "data_category_markers",
     "data_category_rag_hints",
+    "data_domain_markers",
+    "data_domain_rag_hints",
     "intent_prototypes",
     "invalidate_intent_rules_cache",
     "is_order_agg_sql_candidate",
