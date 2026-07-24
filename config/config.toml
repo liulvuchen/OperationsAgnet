@@ -98,6 +98,9 @@ use_llm_classify = true
 structured_rewrite = true
 langgraph_enabled = true
 normalize_rewrite = true
+# rewrite_decide：漏斗后单次 qwen-flash（判定+改写同响应）；confidence>阈值则采用当前问句
+rewrite_decide_enabled = true
+rewrite_decide_confidence_threshold = 90
 
 # vanna_sql 模块（data/sql/sql_vanna.py）
 [vanna_sql]
@@ -213,6 +216,8 @@ default = 1200
 "table_documentation" = 1200
 "agentic_search.rewrite_structured_prompt" = 1800
 "agentic_search.rewrite_structured_prompt_compact" = 400
+"agentic_search.rewrite_decide_prompt" = 1900
+"agentic_search.rewrite_decide_prompt_compact" = 400
 "agentic_search.classify_prompt" = 400
 "agentic_search.rewrite_sql_prompt" = 400
 "agentic_search.refine_sql_prompt" = 400
@@ -230,6 +235,7 @@ default = 1200
 "sql_system_prompt_compact" = 80
 "agentic_search.classify_prompt_compact" = 40
 "agentic_search.rewrite_structured_prompt_compact" = 80
+"agentic_search.rewrite_decide_prompt_compact" = 80
 
 # MCP 服务（stdio）；写入 agent/nanobot_config.json -> tools.mcpServers
 [nanobot_agent.mcp_servers.amap-maps]

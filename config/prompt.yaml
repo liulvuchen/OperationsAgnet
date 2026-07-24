@@ -370,6 +370,53 @@ agentic_search:
     可用业务表：{business_tables}
     请输出改写后的自然语言 SQL 问题（仅一行）。
 
+  rewrite_decide_prompt: |
+    ===角色
+    你是美团运营问题的 rewrite_decide 助手（判定是否改写 + 双轨检索问句，同一次响应）。{store_context}
+
+    ===任务
+    仅依据当前问句（不要假设多轮聊天历史；上下文已由上游漏斗处理）完成内部 COT，再只输出一个 JSON。
+
+    ===内部 COT（禁止写入 JSON 外）===
+    C0. 当前问句是否已足够清晰、可直接检索？（给出 confidence 0～100）
+    C1. 用户要什么指标/实体？ C2. 数据来源 rag/sql/mixed？ C3. 时间 ISO 起止（默认 {current_year}，相对时间以 {current_date}）？
+    C4. 硬实体 order_no/sku/类目？ C5. 口径歧义？ C6. 信息不足时的保守写法与风险？
+
+    ===输出（仅一个 JSON）===
+    必填：need_rewrite(bool), confidence(0-100), reason, intent_hint(rag|sql|mixed), rag_query, sql_query, keywords[], time_range|null, entities{order_no,sku,barcode}
+    扩展：cot_summary, answer_hints{must_have_evidence[], risk_notes[]}
+
+    ===confidence 语义===
+    confidence = 「当前问句不必改写、可直接用于检索」的置信度。
+    - confidence > 90：判为不必改写；rag_query/sql_query 可与原问相同，但仍须按 intent 填齐对应字段。
+    - confidence <= 90：必须给出可用的改写问句（mixed 时双轨分离且不得相同）。
+
+    ===路由===
+    rag=报表/SKU/流量/评价；sql=订单号/退款/售后/聚合；mixed=报表+订单库
+    商品/服务/交易/流量（成交、类目、曝光、评价）→ mixed；rag 点明类别对象，sql 用订单量与实付对照。
+
+    ===改写规则===
+    1. mixed 时 rag_query 与 sql_query 分离且不得相同
+    2. 保留订单号、SKU、类目与成交等报表原词，勿改成订单量
+    3. intent 对应 query 不得为空；不得编造字段名
+
+    ===示例===
+    问：查询订单号 1902125673135767127 的商品名称、实付销售额、退款原因和问题描述
+    {"need_rewrite":false,"confidence":96,"reason":"订单号联查问句已完整","intent_hint":"sql","rag_query":"","sql_query":"查询订单号 1902125673135767127 的商品名称、实付销售额、退款原因和问题描述","keywords":[],"time_range":null,"entities":{"order_no":"1902125673135767127","sku":"","barcode":""},"cot_summary":"订单号联查走订单库三表。","answer_hints":{"must_have_evidence":["商品名","实付销售额","退款原因","问题描述"],"risk_notes":[]}}
+
+    问：4月文具办公销售额和同期退款订单数
+    {"need_rewrite":true,"confidence":72,"reason":"需拆分报表销售额与订单库退款","intent_hint":"mixed","rag_query":"2026年4月 文具办公 类目 销售额","sql_query":"2026年4月 退款订单数 统计","keywords":["文具办公"],"time_range":{"start":"2026-04-01","end":"2026-04-30"},"entities":{"order_no":"","sku":"","barcode":""},"cot_summary":"销售额在报表，退款订单数在订单库。","answer_hints":{"must_have_evidence":["4月文具办公销售额","4月退款订单数"],"risk_notes":["需确认销售额与退款是否同一类目口径"]}}
+
+  rewrite_decide_prompt_compact: |
+    rewrite_decide（{store_name}）：仅依据当前问句，内部 COT C0～C6（不输出）后仅输出 JSON：
+    need_rewrite, confidence(0-100), reason, intent_hint, rag_query, sql_query, keywords, time_range, entities, cot_summary, answer_hints。
+    confidence>90=不必改写；<=90 必须给出可用改写。rag=报表/SKU/流量；sql=订单/退款/聚合；商品/服务/交易/流量→mixed 双轨且 query 不得相同。
+
+  rewrite_decide_user_template: |
+    <user_query>{question}</user_query>
+    仅依据当前问句；内部 COT C0～C6 不输出；仅输出 JSON。
+
+  # 兼容旧键：与 rewrite_decide 同契约（无 need_rewrite/confidence 时由解析侧默认）
   rewrite_structured_prompt: |
     ===角色
     你是美团运营问题的结构化 query 改写助手。{store_context}

@@ -51,7 +51,17 @@
 
 ---
 
-## 2. 结构化双轨改写
+## 2. 结构化双轨改写（rewrite_decide）
+
+漏斗 L1/L2/L3 之后，LangGraph 节点 `structured_rewrite` **始终**调用 `rewrite_decide`（单次 `qwen-flash` / `agentic_llm_model`）：同一次响应同时给出「是否需要改写」置信度与双轨问句。**不读取多轮原始聊天历史**（上下文已由漏斗 L2 处理为 `enriched_question`）。
+
+| 条件 | 行为 |
+| --- | --- |
+| `confidence > rewrite_decide_confidence_threshold`（默认 90） | `rewrite_decide:use_original`：采用当前/漏斗问句（类别命中时仍用规则双句） |
+| `confidence ≤ 阈值` | `rewrite_decide:use_rewrite`：采用**同响应**中的 `rag_query` / `sql_query` |
+| 漏斗 `skip_as_rewrite` | **不再跳过**本节点 LLM（兼容字段仍可写入 hint，AS 忽略） |
+
+配置：`[agentic_search] rewrite_decide_enabled=true`，`rewrite_decide_confidence_threshold=90`。
 
 ### 2.0 normalize 后处理（方案三）
 
@@ -79,12 +89,15 @@
 
 配置：`config.toml` → `normalize_rewrite = true`
 
-### 2.1 StructuredRewrite 契约
+### 2.1 RewriteDecide / StructuredRewrite 契约
 
-LLM 通过 `rewrite_structured_prompt` 输出 JSON。改写前须完成**内部 COT（C1～C6，中文，不输出）**，再仅输出 JSON；用户消息模板见 `rewrite_structured_user_template`。完整终稿见 **`spec/cot_protocol.md` §3**。
+LLM 通过 `rewrite_decide_prompt`（兼容旧键 `rewrite_structured_prompt`）输出 JSON。改写前须完成**内部 COT（C0～C6，中文，不输出）**，再仅输出 JSON；用户消息模板见 `rewrite_decide_user_template`。完整终稿见 **`spec/cot_protocol.md` §3**。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
+| `need_rewrite` | bool | 是否建议改写 |
+| `confidence` | 0～100 | 「当前问句不必改写、可直接检索」的置信度 |
+| `reason` | string | 判定简要理由 |
 | `intent_hint` | rag / sql / mixed | LLM 建议意图 |
 | `rag_query` | string | 知识库检索问句 |
 | `sql_query` | string | 订单库自然语言问句 |
@@ -98,6 +111,7 @@ LLM 通过 `rewrite_structured_prompt` 输出 JSON。改写前须完成**内部 
 
 | 步骤 | 内容 |
 | --- | --- |
+| C0 | 当前问句是否已足够清晰可直接检索（→ confidence） |
 | C1 | 用户真正要的指标/实体（口语归一） |
 | C2 | 数据来源：rag / sql / mixed |
 | C3 | 时间落 ISO；`{current_year}` / `{current_date}` 占位 |
@@ -105,7 +119,9 @@ LLM 通过 `rewrite_structured_prompt` 输出 JSON。改写前须完成**内部 
 | C5 | 口径歧义与 rag_query/sql_query 写法 |
 | C6 | 信息不足时的保守查询与风险点 |
 
-解析入口：`parse_structured_rewrite(text, raw_question)` → `StructuredRewrite`（含 `AnswerHints`）或 `FallbackRewrite`。
+解析入口：`parse_rewrite_decide` → `apply_rewrite_decide_threshold`；兼容 `parse_structured_rewrite(text, raw_question)` → `StructuredRewrite`（含 `AnswerHints`）或 `FallbackRewrite`。
+
+Trace notes：`rewrite_decide:confidence=N`、`rewrite_decide:use_original` / `rewrite_decide:use_rewrite`。
 
 JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace 标记 `fallback: true`。
 
@@ -201,7 +217,7 @@ JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace �
 | 节点 | 职责 |
 | --- | --- |
 | `preprocess` | trim 问题；空问题早停 |
-| `structured_rewrite` | LLM 结构化改写（COT C1～C6 → JSON）或 fallback |
+| `structured_rewrite` | `rewrite_decide`：单次 qwen-flash（判定+双轨 JSON）；confidence 阈值决定用原问或改写 |
 | `confirm_intent` | 规则与 hint 仲裁 |
 | `normalize_rewrite` | 补全空 query / 实体，写入 autofill notes |
 | `build_subtasks` | 双轨 SubTask 列表 |
@@ -286,7 +302,9 @@ normalize_rewrite = true
 | 方法 | 职责 |
 | --- | --- |
 | `parse_structured_rewrite` | JSON → `StructuredRewrite`（含 `AnswerHints`）/ `FallbackRewrite` |
-| `structured_rewrite_query` | LLM 结构化改写 |
+| `parse_rewrite_decide` / `apply_rewrite_decide_threshold` | 解析 need_rewrite/confidence 并按阈值选用原问或改写 |
+| `rewrite_decide_query` | 单次 qwen-flash 判定+双轨改写 |
+| `structured_rewrite_query` | 兼容入口（委托 rewrite_decide） |
 | `classify_intent_rules` | 纯规则意图 |
 | `confirm_intent` | 规则与 hint 仲裁 |
 | `build_subtasks_from_structured` | 双轨 SubTask（mixed 无 decompose） |
@@ -512,3 +530,4 @@ Gateway 与 CLI/Web 共用同一套 `agentic_search` 编排；主 Agent 系统�
 | 2026-07-23 | **时间契约**：改写强制 `time_range` + rag_query 时间 token；分类命中后检索侧 date 硬过滤与 `time_overlap` 加权 |
 | 2026-07-23 | RAG 检索改为分类∩时间子集内召回；默认不回退仅类别（防错月） |
 | 2026-07-24 | **data_domain**：SubTask/search 传递领域硬过滤；改写优先 `data_domain_rag_hints` |
+| 2026-07-24 | **rewrite_decide**：单次 qwen-flash 判定+双轨；confidence>90 用原问；取消 funnel_skip_rewrite |

@@ -51,6 +51,9 @@ class TestPromptRuntimeProfiles:
         text = pick_prompt_block("agentic_search", "rewrite_structured_prompt", compact=True)
         for needle in REDLINE_SUBSTRINGS[PROFILE_REWRITE]:
             assert needle in text
+        decide = pick_prompt_block("agentic_search", "rewrite_decide_prompt", compact=True)
+        for needle in ("confidence", "intent_hint", "rag_query", "sql_query"):
+            assert needle in decide
 
     def test_main_agent_turn1_redlines(self):
         text = build_system_prompt("tool_loop")

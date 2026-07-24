@@ -57,3 +57,105 @@ class TestConfirmIntent:
         assert out.sql_query.strip()
         assert out.rag_query != out.sql_query
         assert "门店成交明细" in out.rag_query or any("data_category" in n for n in notes)
+
+
+class TestRewriteDecide:
+    def test_parse_rewrite_decide_fields(self):
+        raw = """{
+          "need_rewrite": true,
+          "confidence": 72,
+          "reason": "需拆分双轨",
+          "intent_hint": "mixed",
+          "rag_query": "4月文具办公销售额",
+          "sql_query": "4月退款订单数",
+          "keywords": ["文具办公"],
+          "time_range": null,
+          "entities": {"order_no": "", "sku": "", "barcode": ""}
+        }"""
+        decide = as_mod.parse_rewrite_decide(raw, "4月文具办公销售额和退款")
+        assert decide.need_rewrite is True
+        assert decide.confidence == 72
+        assert isinstance(decide.rewrite, as_mod.StructuredRewrite)
+        assert decide.rewrite.intent_hint == "mixed"
+
+    def test_threshold_use_original_when_confidence_above_90(self):
+        decide = as_mod.RewriteDecideResult(
+            rewrite=as_mod.StructuredRewrite(
+                intent_hint="sql",
+                rag_query="改写后的RAG",
+                sql_query="改写后的SQL",
+            ),
+            need_rewrite=False,
+            confidence=96.0,
+            reason="已完整",
+        )
+        applied = as_mod.apply_rewrite_decide_threshold(
+            "查询订单号 1902125673135767127 的退款原因",
+            decide,
+            threshold=90,
+            funnel_intent="sql",
+        )
+        assert applied.used_original is True
+        assert "rewrite_decide:use_original" in applied.notes
+        assert isinstance(applied.rewrite, as_mod.StructuredRewrite)
+        assert "改写后的SQL" not in applied.rewrite.sql_query
+        assert "1902125673135767127" in applied.rewrite.sql_query
+
+    def test_threshold_use_rewrite_when_confidence_at_or_below_90(self):
+        decide = as_mod.RewriteDecideResult(
+            rewrite=as_mod.StructuredRewrite(
+                intent_hint="mixed",
+                rag_query="报表侧问句",
+                sql_query="订单侧问句",
+            ),
+            need_rewrite=True,
+            confidence=90.0,
+            reason="需改写",
+        )
+        applied = as_mod.apply_rewrite_decide_threshold(
+            "原问",
+            decide,
+            threshold=90,
+        )
+        assert applied.used_original is False
+        assert "rewrite_decide:use_rewrite" in applied.notes
+        assert applied.rewrite.rag_query == "报表侧问句"
+        assert applied.rewrite.sql_query == "订单侧问句"
+
+    def test_funnel_skip_as_rewrite_no_longer_bypasses_llm(self):
+        """漏斗 skip_as_rewrite 不得跳过 rewrite_decide LLM"""
+        from unittest.mock import patch
+
+        decide = as_mod.RewriteDecideResult(
+            rewrite=as_mod.StructuredRewrite(
+                intent_hint="rag",
+                rag_query="LLM改写问句",
+                sql_query="",
+            ),
+            need_rewrite=True,
+            confidence=40.0,
+            reason="test",
+        )
+        state = {
+            "question": "4月曝光",
+            "cfg": {
+                "structured_rewrite": True,
+                "rewrite_decide_enabled": True,
+                "rewrite_decide_confidence_threshold": 90,
+            },
+            "trace": as_mod.SearchTrace(question="4月曝光", intent=""),
+        }
+        with patch.object(as_mod, "rewrite_decide_query", return_value=decide) as mock_decide:
+            with patch(
+                "intent_rules.get_turn_funnel_hint",
+                return_value={
+                    "skip_as_rewrite": True,
+                    "as_intent": "rag",
+                    "enriched_question": "4月曝光",
+                },
+            ):
+                out = as_mod._node_structured_rewrite(state)
+        mock_decide.assert_called_once()
+        assert "funnel_skip_rewrite" not in out["trace"].notes
+        assert "rewrite_decide:use_rewrite" in out["trace"].notes
+        assert out["rewrite"].rag_query == "LLM改写问句"

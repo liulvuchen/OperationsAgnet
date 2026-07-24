@@ -60,12 +60,17 @@ class TestLangGraphFlow:
         )
         return sql
 
-    @patch.object(as_mod, "structured_rewrite_query")
+    @patch.object(as_mod, "rewrite_decide_query")
     @patch.object(as_mod, "expand_rag_query", side_effect=lambda t, a, r, k="": t.query)
     @patch.object(as_mod, "refine_sql_query", side_effect=lambda t, a, o: t.query)
     def test_graph_01_rag_flow(self, _refine, _expand, mock_rewrite):
-        mock_rewrite.return_value = as_mod.parse_structured_rewrite(
-            STRUCTURED_RAG_ONLY, "4月胶带胶水销售额"
+        mock_rewrite.return_value = as_mod.RewriteDecideResult(
+            rewrite=as_mod.parse_structured_rewrite(
+                STRUCTURED_RAG_ONLY, "4月胶带胶水销售额"
+            ),
+            need_rewrite=True,
+            confidence=50.0,
+            reason="test",
         )
         rag = self._make_rag_mock()
         _, output, trace = as_mod.agentic_search(
@@ -82,12 +87,15 @@ class TestLangGraphFlow:
         assert any(t.task_type == as_mod.TaskType.RAG for t in trace.sub_tasks)
         assert any(t.task_type == as_mod.TaskType.SQL for t in trace.sub_tasks)
 
-    @patch.object(as_mod, "structured_rewrite_query")
+    @patch.object(as_mod, "rewrite_decide_query")
     @patch.object(as_mod, "expand_rag_query", side_effect=lambda t, a, r, k="": t.query)
     @patch.object(as_mod, "refine_sql_query", side_effect=lambda t, a, o: t.query)
     def test_graph_02_mixed_parallel(self, _refine, _expand, mock_rewrite):
-        mock_rewrite.return_value = as_mod.parse_structured_rewrite(
-            STRUCTURED_MIXED, "混合"
+        mock_rewrite.return_value = as_mod.RewriteDecideResult(
+            rewrite=as_mod.parse_structured_rewrite(STRUCTURED_MIXED, "混合"),
+            need_rewrite=True,
+            confidence=50.0,
+            reason="test",
         )
         rag = self._make_rag_mock()
         sql = self._make_sql_mock()
@@ -109,11 +117,16 @@ class TestLangGraphFlow:
         assert isinstance(rw, as_mod.StructuredRewrite)
         assert rw.rag_query != rw.sql_query
 
-    @patch.object(as_mod, "structured_rewrite_query")
+    @patch.object(as_mod, "rewrite_decide_query")
     @patch.object(as_mod, "expand_rag_query", side_effect=lambda t, a, r, k="": t.query)
     @patch.object(as_mod, "refine_sql_query", side_effect=lambda t, a, o: t.query)
     def test_graph_03_json_fallback(self, _refine, _expand, mock_rewrite):
-        mock_rewrite.return_value = as_mod.FallbackRewrite(rewritten_query="fallback q")
+        mock_rewrite.return_value = as_mod.RewriteDecideResult(
+            rewrite=as_mod.FallbackRewrite(rewritten_query="fallback q"),
+            need_rewrite=True,
+            confidence=0.0,
+            reason="test_fallback",
+        )
         rag = self._make_rag_mock()
         _, output, trace = as_mod.agentic_search(
             "4月曝光人数",
@@ -124,9 +137,14 @@ class TestLangGraphFlow:
         assert "fallback: true" in output
         assert trace.structured_rewrite is not None
 
-    @patch.object(as_mod, "structured_rewrite_query")
+    @patch.object(as_mod, "rewrite_decide_query")
     def test_graph_05_empty_question(self, mock_rewrite):
-        mock_rewrite.return_value = as_mod.FallbackRewrite(rewritten_query="")
+        mock_rewrite.return_value = as_mod.RewriteDecideResult(
+            rewrite=as_mod.FallbackRewrite(rewritten_query=""),
+            need_rewrite=True,
+            confidence=0.0,
+            reason="test",
+        )
         _, output, trace = as_mod.agentic_search(
             "   ",
             get_rag_qa=lambda: MagicMock(),
@@ -135,12 +153,15 @@ class TestLangGraphFlow:
         )
         assert "问题为空" in trace.notes or "未检索" in output
 
-    @patch.object(as_mod, "structured_rewrite_query")
+    @patch.object(as_mod, "rewrite_decide_query")
     @patch.object(as_mod, "expand_rag_query", side_effect=lambda t, a, r, k="": t.query)
     @patch.object(as_mod, "refine_sql_query", side_effect=lambda t, a, o: t.query)
     def test_graph_sql_only(self, _refine, _expand, mock_rewrite):
-        mock_rewrite.return_value = as_mod.parse_structured_rewrite(
-            STRUCTURED_SQL_ONLY, "订单"
+        mock_rewrite.return_value = as_mod.RewriteDecideResult(
+            rewrite=as_mod.parse_structured_rewrite(STRUCTURED_SQL_ONLY, "订单"),
+            need_rewrite=True,
+            confidence=50.0,
+            reason="test",
         )
         sql = self._make_sql_mock()
         rag = self._make_rag_mock()

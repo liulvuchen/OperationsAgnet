@@ -10,10 +10,10 @@
 | 版本 | 作用域 | prompt.yaml 键 | 步骤 |
 | --- | --- | --- | --- |
 | **二** | 主 Agent（nanobot） | `operations_agent.cot_protocol` | Step 1～4 |
-| **三** | agentic_search 结构化改写 | `agentic_search.rewrite_structured_prompt` | C1～C6 + JSON |
-| **三附** | 结构化改写用户消息 | `agentic_search.rewrite_structured_user_template` | 触发 COT 后仅 JSON |
+| **三** | agentic_search rewrite_decide | `agentic_search.rewrite_decide_prompt` | C0～C6 + JSON |
+| **三附** | rewrite_decide 用户消息 | `agentic_search.rewrite_decide_user_template` | 触发 COT 后仅 JSON |
 
-**实现入口**：主 Agent → [`agent/meituan_assistant.py`](../agent/meituan_assistant.py) / `SOUL.md`；结构化改写 → [`agent/agentic_search.py`](../agent/agentic_search.py) → `structured_rewrite_query()`。
+**实现入口**：主 Agent → [`agent/meituan_assistant.py`](../agent/meituan_assistant.py) / `SOUL.md`；结构化改写 → [`agent/agentic_search.py`](../agent/agentic_search.py) → `rewrite_decide_query()`。
 
 ## 系统架构
 
@@ -144,8 +144,10 @@ Step 8 用户正文起草
 
 ## 3. agentic_search 结构化改写 COT（Version 三）
 
-**配置键**：`prompt.yaml` → `agentic_search.rewrite_structured_prompt`、`rewrite_structured_user_template`  
-**代码入口**：`structured_rewrite_query()` → `parse_structured_rewrite()`  
+**配置键**：`prompt.yaml` → `agentic_search.rewrite_decide_prompt`、`rewrite_decide_user_template`（兼容旧键 `rewrite_structured_*`）  
+**代码入口**：`rewrite_decide_query()` → `parse_rewrite_decide()` → `apply_rewrite_decide_threshold()`  
+**模型**：`rag_qa.agentic_llm_model`（默认 `qwen-flash`）  
+**阈值**：`agentic_search.rewrite_decide_confidence_threshold`（默认 90；高于阈值采用当前问句） 
 **数据类**：`StructuredRewrite`（含 `cot_summary`、`answer_hints`）
 
 ### 3.1 终稿：系统提示（rewrite_structured_prompt）
@@ -323,3 +325,4 @@ C6. 若信息不足，最保守的查询写法是什么？风险点是什么？
 | 2026-07-07 | 纯天气改走 weather skill；运营+天气与运营+地图拆分；禁止 maps_weather 替代 skill |
 | 2026-07-08 | §Harness 门禁：COT 约束与 test_harness_verify_agent 对齐 |
 | 2026-07-12 | Prompt 精简：主 Agent 运行时 SOUL 改为 `tool_loop`（`cot_protocol_compact`）；`prompt_runtime` 接入 nanobot `AgentRunner` |
+| 2026-07-24 | **rewrite_decide**：C0 置信度 + 同响应双轨改写；入口改为 `rewrite_decide_query`（qwen-flash） |

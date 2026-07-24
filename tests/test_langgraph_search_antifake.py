@@ -70,15 +70,18 @@ class TestAntiFakePassQualityGate:
 
 
 class TestAntiFakePassPipelineMock:
-    @patch.object(as_mod, "structured_rewrite_query")
+    @patch.object(as_mod, "rewrite_decide_query")
     @patch.object(as_mod, "expand_rag_query", side_effect=lambda t, a, r, k="": t.query)
     @patch.object(as_mod, "refine_sql_query", side_effect=lambda t, a, o: t.query)
     def test_neg_normalize_disabled_empty_rag_pure_fallback(
         self, _refine, _expand, mock_rewrite
     ):
         """关闭 normalize 时空 rag_query 应被 PureFallback 拦截（质量层）"""
-        mock_rewrite.return_value = as_mod.StructuredRewrite(
-            intent_hint="rag", rag_query=""
+        mock_rewrite.return_value = as_mod.RewriteDecideResult(
+            rewrite=as_mod.StructuredRewrite(intent_hint="rag", rag_query=""),
+            need_rewrite=True,
+            confidence=50.0,
+            reason="test",
         )
         rag = MagicMock()
         rag.search.return_value = ([], MagicMock())
@@ -103,14 +106,17 @@ class TestAntiFakePassPipelineMock:
         v = compute_sqs(trace, case, as_mod)
         assert v.passed is False
 
-    @patch.object(as_mod, "structured_rewrite_query")
+    @patch.object(as_mod, "rewrite_decide_query")
     @patch.object(as_mod, "expand_rag_query", side_effect=lambda t, a, r, k="": t.query)
     @patch.object(as_mod, "refine_sql_query", side_effect=lambda t, a, o: t.query)
     def test_with_normalize_autofill_passes_quality(
         self, _refine, _expand, mock_rewrite
     ):
-        mock_rewrite.return_value = as_mod.StructuredRewrite(
-            intent_hint="rag", rag_query=""
+        mock_rewrite.return_value = as_mod.RewriteDecideResult(
+            rewrite=as_mod.StructuredRewrite(intent_hint="rag", rag_query=""),
+            need_rewrite=True,
+            confidence=50.0,
+            reason="test",
         )
         rag = MagicMock()
         hit = MagicMock(score=0.9, is_parent_context=False)

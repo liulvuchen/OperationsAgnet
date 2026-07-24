@@ -100,6 +100,18 @@ class FallbackRewrite:
 
 
 @dataclass
+class RewriteDecideResult:
+    """rewrite_decide：同一次 LLM 响应中的判定 + 结构化改写"""
+
+    rewrite: StructuredRewrite | FallbackRewrite
+    need_rewrite: bool = True
+    confidence: float = 0.0
+    reason: str = ""
+    used_original: bool = False
+    notes: list[str] = field(default_factory=list)
+
+
+@dataclass
 class SubTask:
     """子搜索任务"""
 
@@ -577,21 +589,10 @@ def _parse_answer_hints(raw: Any) -> AnswerHints | None:
     return AnswerHints(must_have_evidence=must_have, risk_notes=risks)
 
 
-def parse_structured_rewrite(text: str, raw_question: str) -> StructuredRewrite | FallbackRewrite:
-    """解析 LLM 结构化改写 JSON；失败时 fallback 为单行改写"""
-    cleaned = _strip_json_fence(text)
-    if not cleaned:
-        return FallbackRewrite(rewritten_query=raw_question)
-
-    obj_match = re.search(r"\{[\s\S]*\}", cleaned)
-    if not obj_match:
-        return FallbackRewrite(rewritten_query=raw_question)
-
-    try:
-        data = json.loads(obj_match.group(0))
-    except json.JSONDecodeError:
-        return FallbackRewrite(rewritten_query=raw_question)
-
+def _parse_structured_rewrite_dict(
+    data: dict[str, Any], raw_question: str
+) -> StructuredRewrite | FallbackRewrite:
+    """从已解析的 dict 构建 StructuredRewrite"""
     if not isinstance(data, dict):
         return FallbackRewrite(rewritten_query=raw_question)
 
@@ -624,6 +625,231 @@ def parse_structured_rewrite(text: str, raw_question: str) -> StructuredRewrite 
         partial=partial,
         fallback=False,
     )
+
+
+def parse_structured_rewrite(text: str, raw_question: str) -> StructuredRewrite | FallbackRewrite:
+    """解析 LLM 结构化改写 JSON；失败时 fallback 为单行改写"""
+    cleaned = _strip_json_fence(text)
+    if not cleaned:
+        return FallbackRewrite(rewritten_query=raw_question)
+
+    obj_match = re.search(r"\{[\s\S]*\}", cleaned)
+    if not obj_match:
+        return FallbackRewrite(rewritten_query=raw_question)
+
+    try:
+        data = json.loads(obj_match.group(0))
+    except json.JSONDecodeError:
+        return FallbackRewrite(rewritten_query=raw_question)
+
+    return _parse_structured_rewrite_dict(data, raw_question)
+
+
+def _parse_need_rewrite(raw: Any) -> bool | None:
+    """解析 need_rewrite；无法判定时返回 None"""
+    if isinstance(raw, bool):
+        return raw
+    if raw is None:
+        return None
+    text = str(raw).strip().lower()
+    if text in ("true", "1", "yes", "y"):
+        return True
+    if text in ("false", "0", "no", "n"):
+        return False
+    return None
+
+
+def _parse_confidence(raw: Any) -> float | None:
+    """解析 confidence 0～100；无法判定时返回 None"""
+    if raw is None or raw == "":
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if value < 0:
+        return 0.0
+    if value > 100:
+        return 100.0
+    return value
+
+
+def parse_rewrite_decide(text: str, raw_question: str) -> RewriteDecideResult:
+    """解析 rewrite_decide JSON（含 need_rewrite / confidence）"""
+    cleaned = _strip_json_fence(text)
+    if not cleaned:
+        return RewriteDecideResult(
+            rewrite=FallbackRewrite(rewritten_query=raw_question),
+            need_rewrite=True,
+            confidence=0.0,
+            reason="empty_response",
+            notes=["rewrite_decide:parse_fallback"],
+        )
+
+    obj_match = re.search(r"\{[\s\S]*\}", cleaned)
+    if not obj_match:
+        return RewriteDecideResult(
+            rewrite=FallbackRewrite(rewritten_query=raw_question),
+            need_rewrite=True,
+            confidence=0.0,
+            reason="no_json_object",
+            notes=["rewrite_decide:parse_fallback"],
+        )
+
+    try:
+        data = json.loads(obj_match.group(0))
+    except json.JSONDecodeError:
+        return RewriteDecideResult(
+            rewrite=FallbackRewrite(rewritten_query=raw_question),
+            need_rewrite=True,
+            confidence=0.0,
+            reason="json_decode_error",
+            notes=["rewrite_decide:parse_fallback"],
+        )
+
+    if not isinstance(data, dict):
+        return RewriteDecideResult(
+            rewrite=FallbackRewrite(rewritten_query=raw_question),
+            need_rewrite=True,
+            confidence=0.0,
+            reason="not_object",
+            notes=["rewrite_decide:parse_fallback"],
+        )
+
+    rewrite = _parse_structured_rewrite_dict(data, raw_question)
+    need = _parse_need_rewrite(data.get("need_rewrite"))
+    confidence = _parse_confidence(data.get("confidence"))
+    reason = str(data.get("reason", "") or "").strip()
+
+    # 缺省：有 confidence 时以阈值语义为准；否则默认需要改写
+    if confidence is None:
+        confidence = 0.0 if need is not False else 95.0
+    if need is None:
+        need = confidence <= 90.0
+
+    return RewriteDecideResult(
+        rewrite=rewrite,
+        need_rewrite=bool(need),
+        confidence=float(confidence),
+        reason=reason,
+    )
+
+
+def build_original_structured_rewrite(
+    question: str, intent_hint: str = ""
+) -> StructuredRewrite:
+    """采用当前问句作为检索 query（confidence 高时不采用 LLM 改写字段）"""
+    hint = str(intent_hint or "").lower().strip()
+    if hint not in ("rag", "sql", "mixed"):
+        hint = "rag"
+    q = (question or "").strip()
+    cat = _ir.infer_data_category(q)
+    if cat:
+        hint = "mixed"
+        rag_q, sql_q = _ir.build_category_dual_queries(q, cat)
+        return StructuredRewrite(
+            intent_hint=hint,
+            rag_query=rag_q,
+            sql_query=sql_q,
+            keywords=[],
+            time_range=None,
+            entities=_extract_entities_from_question(q),
+            cot_summary="rewrite_decide:use_original",
+            answer_hints=None,
+            fallback=False,
+        )
+    return StructuredRewrite(
+        intent_hint=hint,
+        rag_query=q if hint in ("rag", "mixed") else "",
+        sql_query=q if hint in ("sql", "mixed") else "",
+        keywords=[],
+        time_range=None,
+        entities=_extract_entities_from_question(q),
+        cot_summary="rewrite_decide:use_original",
+        answer_hints=None,
+        fallback=False,
+    )
+
+
+def apply_rewrite_decide_threshold(
+    question: str,
+    decide: RewriteDecideResult,
+    *,
+    threshold: float = 90.0,
+    funnel_intent: str = "",
+) -> RewriteDecideResult:
+    """
+    confidence > threshold → 采用当前问句（不采用同响应中的改写字段）；
+    confidence <= threshold → 采用同响应改写字段。
+    """
+    notes = list(decide.notes)
+    conf = float(decide.confidence)
+    notes.append(f"rewrite_decide:confidence={conf:.0f}")
+
+    hint = ""
+    if isinstance(decide.rewrite, StructuredRewrite):
+        hint = decide.rewrite.intent_hint
+    if funnel_intent in ("rag", "sql", "mixed"):
+        # 漏斗已定意图时优先作为 use_original 的 intent_hint
+        if conf > threshold:
+            hint = funnel_intent
+
+    if conf > threshold:
+        rewrite = build_original_structured_rewrite(question, hint or "rag")
+        notes.append("rewrite_decide:use_original")
+        return RewriteDecideResult(
+            rewrite=rewrite,
+            need_rewrite=False,
+            confidence=conf,
+            reason=decide.reason or "confidence_above_threshold",
+            used_original=True,
+            notes=notes,
+        )
+
+    notes.append("rewrite_decide:use_rewrite")
+    rewrite = decide.rewrite
+    return RewriteDecideResult(
+        rewrite=rewrite,
+        need_rewrite=True,
+        confidence=conf,
+        reason=decide.reason or "confidence_at_or_below_threshold",
+        used_original=False,
+        notes=notes,
+    )
+
+
+def rewrite_decide_query(question: str) -> RewriteDecideResult:
+    """单次 qwen-flash：判定是否改写 + 产出双轨问句（同响应）"""
+    prompts = load_agentic_search_prompts()
+    system = _resolve_agentic_system_prompt("rewrite_decide_prompt", compact=True)
+    if not system.strip():
+        system = _resolve_agentic_system_prompt("rewrite_structured_prompt", compact=True)
+    if not system.strip():
+        system = _format_prompt_template(
+            prompts.get(
+                "rewrite_decide_prompt",
+                "输出 JSON：need_rewrite, confidence, intent_hint, rag_query, sql_query。",
+            )
+        )
+    user_tpl = prompts.get(
+        "rewrite_decide_user_template",
+        prompts.get(
+            "rewrite_structured_user_template",
+            "用户问题：{question}\n请输出 JSON 对象。",
+        ),
+    )
+    user = str(user_tpl).format(question=question)
+    try:
+        raw = call_llm(system, user, profile="agentic_rewrite")
+        return parse_rewrite_decide(raw, question)
+    except Exception:
+        return RewriteDecideResult(
+            rewrite=FallbackRewrite(rewritten_query=question),
+            need_rewrite=True,
+            confidence=0.0,
+            reason="llm_error",
+            notes=["rewrite_decide:llm_error"],
+        )
 
 
 def audit_structured_rewrite_risks(
@@ -668,26 +894,12 @@ def audit_structured_rewrite_risks(
 
 
 def structured_rewrite_query(question: str) -> StructuredRewrite | FallbackRewrite:
-    """调用 LLM 产出结构化双轨改写"""
-    prompts = load_agentic_search_prompts()
-    system = _resolve_agentic_system_prompt("rewrite_structured_prompt", compact=True)
-    if not system.strip():
-        system = _format_prompt_template(
-            prompts.get(
-                "rewrite_structured_prompt",
-                "输出 JSON：intent_hint, rag_query, sql_query, keywords, time_range, entities。",
-            )
-        )
-    user_tpl = prompts.get(
-        "rewrite_structured_user_template",
-        "用户问题：{question}\n请输出 JSON 对象。",
-    )
-    user = user_tpl.format(question=question)
-    try:
-        raw = call_llm(system, user, profile="agentic_rewrite")
-        return parse_structured_rewrite(raw, question)
-    except Exception:
-        return FallbackRewrite(rewritten_query=question)
+    """兼容入口：委托 rewrite_decide_query，返回改写结果"""
+    decide = rewrite_decide_query(question)
+    cfg = get_agentic_search_config()
+    threshold = float(cfg.get("rewrite_decide_confidence_threshold", 90))
+    applied = apply_rewrite_decide_threshold(question, decide, threshold=threshold)
+    return applied.rewrite
 
 
 def _extract_entities_from_question(question: str) -> Entities:
@@ -1735,57 +1947,64 @@ def _node_structured_rewrite(state: SearchGraphState) -> SearchGraphState:
             enabled=bool(cfg.get("structured_rewrite", True)),
         )
 
-        if cfg.get("structured_rewrite", True):
-            hint = {}
+        # 漏斗 enriched_question 作为 rewrite_decide 输入；不再因 skip_as_rewrite 跳过 LLM
+        decide_question = question
+        funnel_intent = ""
+        try:
+            from intent_rules import get_turn_funnel_hint
+
+            hint = get_turn_funnel_hint() or {}
+            enriched = str(hint.get("enriched_question") or "").strip()
+            if enriched:
+                decide_question = enriched
+            as_intent = str(hint.get("as_intent") or "").strip().lower()
+            if as_intent in ("rag", "sql", "mixed"):
+                funnel_intent = as_intent
+            cat = _ir.infer_data_category(decide_question)
+            if cat and f"funnel_data_category_mixed:{cat}" not in trace.notes:
+                trace.notes.append(f"funnel_data_category_mixed:{cat}")
+        except Exception:
+            pass
+
+        decide_enabled = bool(cfg.get("rewrite_decide_enabled", True))
+        if cfg.get("structured_rewrite", True) and decide_enabled:
+            threshold = float(cfg.get("rewrite_decide_confidence_threshold", 90))
+            decide = rewrite_decide_query(decide_question)
+            trace.planner_calls += 1
+            applied = apply_rewrite_decide_threshold(
+                decide_question,
+                decide,
+                threshold=threshold,
+                funnel_intent=funnel_intent,
+            )
+            for note in applied.notes:
+                if note not in trace.notes:
+                    trace.notes.append(note)
+            rewrite = applied.rewrite
+        elif cfg.get("structured_rewrite", True):
+            # rewrite_decide 关闭时回退旧结构化改写 prompt（仍走 LLM）
+            prompts = load_agentic_search_prompts()
+            system = _resolve_agentic_system_prompt("rewrite_structured_prompt", compact=True)
+            user_tpl = prompts.get(
+                "rewrite_structured_user_template",
+                "用户问题：{question}\n请输出 JSON 对象。",
+            )
             try:
-                from intent_rules import get_turn_funnel_hint
-
-                hint = get_turn_funnel_hint()
+                raw = call_llm(
+                    system,
+                    str(user_tpl).format(question=decide_question),
+                    profile="agentic_rewrite",
+                )
+                rewrite = parse_structured_rewrite(raw, decide_question)
             except Exception:
-                hint = {}
-            if hint.get("skip_as_rewrite") and hint.get("as_intent") in (
-                "rag",
-                "sql",
-                "mixed",
-            ):
-                intent_hint = str(hint["as_intent"])
-                q = str(hint.get("enriched_question") or question).strip() or question
-                cat = _ir.infer_data_category(q)
-                if cat:
-                    intent_hint = "mixed"
-                    rag_q, sql_q = _ir.build_category_dual_queries(q, cat)
-                    rewrite = StructuredRewrite(
-                        intent_hint=intent_hint,
-                        rag_query=rag_q,
-                        sql_query=sql_q,
-                        keywords=[],
-                        time_range=None,
-                        entities=None,
-                        answer_hints=None,
-                        fallback=False,
-                    )
-                    if f"funnel_data_category_mixed:{cat}" not in trace.notes:
-                        trace.notes.append(f"funnel_data_category_mixed:{cat}")
-                else:
-                    rewrite = StructuredRewrite(
-                        intent_hint=intent_hint,
-                        rag_query=q if intent_hint in ("rag", "mixed") else "",
-                        sql_query=q if intent_hint in ("sql", "mixed") else "",
-                        keywords=[],
-                        time_range=None,
-                        entities=None,
-                        answer_hints=None,
-                        fallback=False,
-                    )
-                if "funnel_skip_rewrite" not in trace.notes:
-                    trace.notes.append("funnel_skip_rewrite")
-            else:
-                rewrite = structured_rewrite_query(question)
-                trace.planner_calls += 1
+                rewrite = FallbackRewrite(rewritten_query=decide_question)
+            trace.planner_calls += 1
+            if "rewrite_decide:disabled" not in trace.notes:
+                trace.notes.append("rewrite_decide:disabled")
         else:
-            rewrite = FallbackRewrite(rewritten_query=question)
+            rewrite = FallbackRewrite(rewritten_query=decide_question)
 
-        risk_notes = audit_structured_rewrite_risks(question, rewrite)
+        risk_notes = audit_structured_rewrite_risks(decide_question, rewrite)
         if risk_notes:
             for note in risk_notes:
                 tagged = f"flash_rewrite_risk:{note}"
@@ -1798,6 +2017,10 @@ def _node_structured_rewrite(state: SearchGraphState) -> SearchGraphState:
             trace.intent_hint = rewrite.intent_hint
 
         summary = "structured" if not getattr(rewrite, "fallback", False) else "fallback"
+        if any(n.startswith("rewrite_decide:use_original") for n in trace.notes):
+            summary = f"{summary}|use_original"
+        elif any(n.startswith("rewrite_decide:use_rewrite") for n in trace.notes):
+            summary = f"{summary}|use_rewrite"
         if risk_notes:
             summary = f"{summary}|risks={len(risk_notes)}"
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
@@ -1805,13 +2028,13 @@ def _node_structured_rewrite(state: SearchGraphState) -> SearchGraphState:
         _pipeline_langgraph(
             "structured_rewrite",
             "done",
-            question=question,
+            question=decide_question,
             summary=summary,
             intent_hint=getattr(trace, "intent_hint", ""),
             flash_rewrite_risks=",".join(risk_notes) if risk_notes else "",
             elapsed_ms=elapsed_ms,
         )
-        return {**state, "rewrite": rewrite, "trace": trace}
+        return {**state, "question": decide_question, "rewrite": rewrite, "trace": trace}
 
     return _run_langgraph_node_span("structured_rewrite", question, _body)
 

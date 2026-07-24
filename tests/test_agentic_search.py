@@ -114,12 +114,17 @@ class TestAgenticSearchIntegrationMock:
         )
         return sql
 
-    @patch.object(as_mod, "structured_rewrite_query")
+    @patch.object(as_mod, "rewrite_decide_query")
     @patch.object(as_mod, "expand_rag_query", side_effect=lambda t, a, r, k="": t.query)
     @patch.object(as_mod, "refine_sql_query", side_effect=lambda t, a, o: t.query)
     def test_rag_only_flow(self, _rw_sql, _rw_rag, mock_structured):
-        mock_structured.return_value = as_mod.parse_structured_rewrite(
-            STRUCTURED_RAG_ONLY, "4月胶带胶水销售额"
+        mock_structured.return_value = as_mod.RewriteDecideResult(
+            rewrite=as_mod.parse_structured_rewrite(
+                STRUCTURED_RAG_ONLY, "4月胶带胶水销售额"
+            ),
+            need_rewrite=True,
+            confidence=50.0,
+            reason="test",
         )
         rag = self._make_rag_mock()
         _, output, trace = as_mod.agentic_search(
@@ -133,12 +138,15 @@ class TestAgenticSearchIntegrationMock:
         assert "ctx" in output
         rag.search.assert_called()
 
-    @patch.object(as_mod, "structured_rewrite_query")
+    @patch.object(as_mod, "rewrite_decide_query")
     @patch.object(as_mod, "expand_rag_query", side_effect=lambda t, a, r, k="": t.query)
     @patch.object(as_mod, "refine_sql_query", side_effect=lambda t, a, o: t.query)
     def test_mixed_parallel_flow(self, _rw_sql, _rw_rag, mock_structured):
-        mock_structured.return_value = as_mod.parse_structured_rewrite(
-            STRUCTURED_MIXED, "混合问题"
+        mock_structured.return_value = as_mod.RewriteDecideResult(
+            rewrite=as_mod.parse_structured_rewrite(STRUCTURED_MIXED, "混合问题"),
+            need_rewrite=True,
+            confidence=50.0,
+            reason="test",
         )
         rag = self._make_rag_mock()
         sql = self._make_sql_mock()
