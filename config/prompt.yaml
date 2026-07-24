@@ -238,10 +238,11 @@ operations_agent:
     别着急，我已经在为你抓紧查询啦！😊 目前进度很稳，预计{eta_seconds}秒左右就能出结果~这段时间麻烦稍等片刻，等我把答案梳理清楚反馈给你，咱们再无缝衔接下一个问题，我一直在线陪着你~ 💪
 
   # 钉钉阶段进度（与最终答案分开发送；终态撤回，正文禁止拼接）
+  # {sender_name} 为群聊/单聊显示名；{eta_seconds} 仅 received 使用
   dingtalk_progress:
-    received: "已收到，开始处理（预计约 {eta_seconds} 秒）…"
-    searching: "正在检索运营数据…"
-    summarizing: "正在整理答复…"
+    received: "@{sender_name}，请稍等，当前进程：已收到，开始处理（预计约 {eta_seconds} 秒）…"
+    searching: "@{sender_name}，请稍等，当前进程：正在检索运营数据…"
+    summarizing: "@{sender_name}，请稍等，当前进程：正在整理答复…"
 
   dingtalk_busy_eta_seconds:
     default: 60

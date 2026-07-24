@@ -204,22 +204,42 @@ class TestDingtalkProgressStateMachine:
 
         async def _run() -> None:
             with patch.object(tools_mod, "is_dingtalk_progress_enabled", return_value=True):
-                await tools_mod.dingtalk_progress_set_stage(sk, cid, "received", eta_seconds=90)
+                await tools_mod.dingtalk_progress_set_stage(
+                    sk, cid, "received", eta_seconds=90, sender_name="测用户"
+                )
                 await tools_mod.dingtalk_progress_set_stage(sk, cid, "searching")
                 await tools_mod.dingtalk_progress_set_stage(sk, cid, "searching")  # 同阶段跳过
                 await tools_mod.dingtalk_progress_set_stage(sk, cid, "summarizing")
                 state = tools_mod._dingtalk_progress_states[sk]
                 assert state.process_query_key == "key-3"
                 assert state.stage == "summarizing"
+                assert state.sender_name == "测用户"
                 await tools_mod.dingtalk_progress_finalize(sk)
                 assert sk not in tools_mod._dingtalk_progress_states
 
         asyncio.run(_run())
         assert len(sent) == 3
+        assert "@测用户" in sent[0] or "请稍等，当前进程" in sent[0]
         assert "已收到" in sent[0]
         assert "正在检索" in sent[1]
         assert "正在整理" in sent[2]
         assert recalled == ["key-1", "key-2", "key-3"]
+
+    def test_progress_text_includes_sender_name(self):
+        text = tools_mod.load_dingtalk_progress_text(
+            "summarizing", sender_name="刘瑶林", eta_seconds=60
+        )
+        assert text.startswith("@刘瑶林，请稍等，当前进程：")
+        assert "正在整理答复" in text
+
+    def test_resolve_progress_session_by_chat_id(self):
+        tools_mod._dingtalk_progress_states["dingtalk:group:cidA:u1"] = (
+            tools_mod.DingTalkProgressState(chat_id="group:cidA", sender_name="甲")
+        )
+        assert (
+            tools_mod.resolve_dingtalk_progress_session_key("group:cidA", {"sender_id": "u1"})
+            == "dingtalk:group:cidA:u1"
+        )
 
     def test_final_reply_must_not_contain_progress_phrase(self):
         answer = "5月销售额为 **12.3** 万元，环比略有上升。"
@@ -233,7 +253,9 @@ class TestDingtalkProgressStateMachine:
         )
         assert not tools_mod.final_reply_contains_progress_phrase(wrapped)
         for stage in tools_mod.DINGTALK_PROGRESS_STAGES:
-            text = tools_mod.load_dingtalk_progress_text(stage, eta_seconds=60)
+            text = tools_mod.load_dingtalk_progress_text(
+                stage, sender_name="测", eta_seconds=60
+            )
             assert tools_mod.final_reply_contains_progress_phrase(text)
 
     def test_finalize_before_answer_clears_key(self):

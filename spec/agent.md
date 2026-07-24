@@ -349,10 +349,14 @@ sequenceDiagram
 
 | 时机 | 阶段键 | 文案键 |
 | --- | --- | --- |
-| turn 获得锁并开始 | `received` | `dingtalk_progress.received`（含 ETA） |
+| turn 获得锁并开始 | `received` | `dingtalk_progress.received`（含 ETA、`@{sender_name}`） |
 | 首次工具开始 | `searching` | `dingtalk_progress.searching` |
 | 无工具终答迭代 | `summarizing` | `dingtalk_progress.summarizing` |
 | 最终 Outbound（非 `_progress`） | 撤回当前进度 | 再发纯答案（正文不含进度句） |
+
+文案样式：`@{sender_name}，请稍等，当前进程：正在整理答复…`（`sender_name` 来自入站 metadata）。
+
+撤回时机：出站 `send` 前先 `dingtalk_progress_finalize`（ContextVar 丢失时按 `chat_id` 反查 session）；turn `finally` 再兜底一次。`processQueryKey` 解析兼容嵌套 `result`/`body`；撤旧失败的 key 记入 `pending_recall_keys` 终态一并撤。
 
 撤回失败时打 WARN，仍发送最终答案（可能残留 1 条进度）。Web/Gradio 流式行为不变。
 
@@ -682,6 +686,7 @@ python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 | 2026-07-09 | §Harness 门禁交叉引用 [`spec/harness_system.md`](harness_system.md) |
 | 2026-07-12 | §7.2～7.3：SOUL 运行时改为 `tool_loop`；主 Agent 接入 `prompt_runtime`（`AgentRunner._request_model` 前压缩） |
 | 2026-07-23 | §6.1.1：同轮 `ops_evidence_ready` 护栏——agentic_search 有效证据后禁止 find_files/读美团报表绕路；提示词 COT 补强 |
+| 2026-07-24 | 钉钉进度文案加 `@{sender_name}`；出站前按 chat_id 反查撤回；增强 processQueryKey 解析与 pending 补撤 |
 
 ---
 

@@ -1398,7 +1398,9 @@ def _patch_dingtalk_channel_group_quote_reply() -> Any:
             except Exception:
                 result = {}
             errcode = result.get("errcode")
-            if errcode not in (None, 0):
+            if errcode is None:
+                errcode = result.get("code")
+            if errcode not in (None, 0, "0"):
                 self.logger.error(
                     "progress send api error msgKey={} errcode={} body={}",
                     msg_key,
@@ -1406,12 +1408,14 @@ def _patch_dingtalk_channel_group_quote_reply() -> Any:
                     body[:500],
                 )
                 return None
-            key = result.get("processQueryKey")
+            key = _extract_dingtalk_process_query_key(result)
             if not key:
-                keys = result.get("processQueryKeys") or []
-                if isinstance(keys, list) and keys:
-                    key = keys[0]
-            return str(key) if key else None
+                self.logger.warning(
+                    "progress send missing processQueryKey msgKey={} body={}",
+                    msg_key,
+                    body[:500],
+                )
+            return key
         except Exception:
             self.logger.exception("Error sending progress message msgKey={}", msg_key)
             return None
@@ -1466,12 +1470,19 @@ def _patch_dingtalk_channel_group_quote_reply() -> Any:
             except Exception:
                 result = {}
             errcode = result.get("errcode")
-            if errcode not in (None, 0):
+            if errcode is None:
+                errcode = result.get("code")
+            if errcode not in (None, 0, "0"):
                 self.logger.warning(
                     "recall api error errcode={} body={}",
                     errcode,
                     body[:500],
                 )
+                return False
+            # 部分接口用 failedResult 表示部分失败
+            failed = result.get("failedResult")
+            if isinstance(failed, dict) and failed:
+                self.logger.warning("recall partial fail failedResult={}", failed)
                 return False
             return True
         except Exception:
@@ -1483,7 +1494,10 @@ def _patch_dingtalk_channel_group_quote_reply() -> Any:
         meta = dict(msg.metadata or {})
         # 最终答案（非进度）出站前先撤回进度气泡
         if not meta.get("_progress"):
-            scope = agent_tools.get_dingtalk_progress_scope()
+            scope = agent_tools.resolve_dingtalk_progress_session_key(
+                msg.chat_id,
+                meta,
+            )
             if scope and agent_tools.is_dingtalk_progress_enabled():
                 await agent_tools.dingtalk_progress_finalize(scope)
         pipeline_trace(
@@ -1511,6 +1525,36 @@ def _patch_dingtalk_channel_group_quote_reply() -> Any:
     DingTalkChannel.send_markdown_returning_key = send_markdown_returning_key  # type: ignore[method-assign]
     DingTalkChannel.recall_robot_messages = recall_robot_messages  # type: ignore[method-assign]
     return original_send, original_start
+
+
+def _extract_dingtalk_process_query_key(payload: dict[str, Any]) -> str | None:
+    """从钉钉发消息响应中解析 processQueryKey（兼容嵌套 result/body）"""
+    if not isinstance(payload, dict):
+        return None
+
+    def _from_obj(obj: Any) -> str | None:
+        if not isinstance(obj, dict):
+            return None
+        key = obj.get("processQueryKey")
+        if key:
+            return str(key)
+        keys = obj.get("processQueryKeys")
+        if isinstance(keys, list) and keys:
+            return str(keys[0])
+        return None
+
+    direct = _from_obj(payload)
+    if direct:
+        return direct
+    for nest in ("result", "body", "data"):
+        nested = payload.get(nest)
+        found = _from_obj(nested)
+        if found:
+            return found
+        if isinstance(nested, str) and nested.strip():
+            # 少数接口 result 直接是 key 字符串
+            return nested.strip()
+    return None
 
 
 def _patch_message_bus_pipeline_trace() -> tuple[Any, Any]:
@@ -1682,6 +1726,7 @@ def _patch_agent_loop_for_dingtalk_single_turn() -> tuple[Any, Any]:
                 msg.chat_id,
                 "received",
                 eta_seconds=agent_tools.estimate_dingtalk_query_seconds(original_question),
+                sender_name=str(meta.get("sender_name") or ""),
             )
             from nanobot_config import agent_turn_context, is_langfuse_enabled
 
