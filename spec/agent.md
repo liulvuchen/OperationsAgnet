@@ -356,7 +356,7 @@ sequenceDiagram
 
 文案样式：`@{sender_name}，请稍等，当前进程：正在整理答复…`（`sender_name` 来自入站 metadata）。
 
-撤回时机：出站 `send` 前先 `dingtalk_progress_finalize`（ContextVar 丢失时按 `chat_id` 反查 session）；turn `finally` 再兜底一次。`processQueryKey` 解析兼容嵌套 `result`/`body`；撤旧失败的 key 记入 `pending_recall_keys` 终态一并撤。
+撤回时机：出站 `send` 前先 `dingtalk_progress_finalize`（**空内容出站不撤**；ContextVar 丢失时按 `chat_id` 反查 session）；turn `finally` 再兜底一次。刚发出的进度若立刻撤回，钉钉可能报「机器人不是消息的发送者」——`dingtalk_recall_messages_with_retry` 先等满约 0.8s 再按 0.6/1.2/2.0s 退避重试。`processQueryKey` 解析兼容嵌套 `result`/`body`；撤旧失败的 key 记入 `pending_recall_keys` 终态一并撤。
 
 撤回失败时打 WARN，仍发送最终答案（可能残留 1 条进度）。Web/Gradio 流式行为不变。
 
@@ -687,6 +687,7 @@ python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 | 2026-07-12 | §7.2～7.3：SOUL 运行时改为 `tool_loop`；主 Agent 接入 `prompt_runtime`（`AgentRunner._request_model` 前压缩） |
 | 2026-07-23 | §6.1.1：同轮 `ops_evidence_ready` 护栏——agentic_search 有效证据后禁止 find_files/读美团报表绕路；提示词 COT 补强 |
 | 2026-07-24 | 钉钉进度文案加 `@{sender_name}`；出站前按 chat_id 反查撤回；增强 processQueryKey 解析与 pending 补撤 |
+| 2026-07-24 | 进度撤回：空内容不提前 finalize；刚发送气泡退避重试（防「不是消息的发送者」） |
 
 ---
 

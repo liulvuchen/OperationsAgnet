@@ -855,6 +855,7 @@ class DingTalkProgressState:
     process_query_key: str | None = None
     pending_recall_keys: list[str] = field(default_factory=list)
     sender_name: str = ""
+    last_sent_at: float = 0.0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -1063,6 +1064,43 @@ async def dingtalk_recall_messages(chat_id: str, process_query_keys: list[str]) 
         return False
 
 
+async def dingtalk_recall_messages_with_retry(
+    chat_id: str,
+    process_query_keys: list[str],
+    *,
+    delays_sec: tuple[float, ...] = (0.6, 1.2, 2.0),
+    min_age_sec: float = 0.8,
+    sent_at: float = 0.0,
+) -> bool:
+    """
+    撤回消息；刚发出的进度气泡钉钉侧可能尚未可撤（报「不是消息的发送者」），
+    故先等满 min_age，再按 delays 退避重试。
+    """
+    keys = [k for k in process_query_keys if k]
+    if not keys:
+        return True
+    if sent_at > 0:
+        wait = min_age_sec - (time.monotonic() - sent_at)
+        if wait > 0:
+            await asyncio.sleep(wait)
+    ok = await dingtalk_recall_messages(chat_id, keys)
+    if ok:
+        return True
+    for i, delay in enumerate(delays_sec, start=1):
+        pipeline_trace(
+            "dingtalk.progress.recall_retry",
+            chat_id=chat_id,
+            attempt=i,
+            delay_sec=delay,
+            key_count=len(keys),
+        )
+        await asyncio.sleep(delay)
+        ok = await dingtalk_recall_messages(chat_id, keys)
+        if ok:
+            return True
+    return False
+
+
 async def dingtalk_progress_set_stage(
     session_key: str,
     chat_id: str,
@@ -1103,7 +1141,13 @@ async def dingtalk_progress_set_stage(
 
         old_key = state.process_query_key
         if old_key:
-            ok = await dingtalk_recall_messages(cid, [old_key])
+            ok = await dingtalk_recall_messages_with_retry(
+                cid,
+                [old_key],
+                delays_sec=(0.5, 1.0),
+                min_age_sec=0.5,
+                sent_at=state.last_sent_at,
+            )
             pipeline_trace(
                 "dingtalk.progress.recall_old",
                 session_key=sk,
@@ -1118,6 +1162,7 @@ async def dingtalk_progress_set_stage(
         new_key = await dingtalk_send_progress_message(cid, text)
         state.stage = stage
         state.process_query_key = new_key
+        state.last_sent_at = time.monotonic()
         pipeline_trace(
             "dingtalk.progress.stage",
             session_key=sk,
@@ -1145,8 +1190,15 @@ async def dingtalk_progress_finalize(session_key: str) -> None:
                 keys.append(k)
         if state.process_query_key and state.process_query_key not in keys:
             keys.append(state.process_query_key)
+        sent_at = state.last_sent_at
         if keys:
-            ok = await dingtalk_recall_messages(cid, keys)
+            ok = await dingtalk_recall_messages_with_retry(
+                cid,
+                keys,
+                delays_sec=(0.6, 1.2, 2.0),
+                min_age_sec=0.8,
+                sent_at=sent_at,
+            )
             pipeline_trace(
                 "dingtalk.progress.finalize",
                 session_key=sk,
@@ -1164,6 +1216,7 @@ async def dingtalk_progress_finalize(session_key: str) -> None:
         state.process_query_key = None
         state.stage = None
         state.pending_recall_keys.clear()
+        state.last_sent_at = 0.0
     _dingtalk_progress_states.pop(sk, None)
 
 

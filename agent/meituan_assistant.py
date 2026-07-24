@@ -1492,8 +1492,10 @@ def _patch_dingtalk_channel_group_quote_reply() -> Any:
     async def _send_with_group_quote(self: Any, msg: OutboundMessage) -> None:
         agent_tools.register_dingtalk_channel(self)
         meta = dict(msg.metadata or {})
-        # 最终答案（非进度）出站前先撤回进度气泡
-        if not meta.get("_progress"):
+        content = str(msg.content or "")
+        # 空内容出站不撤进度（避免中间空包提前清掉进度状态）
+        # 最终答案出站前先撤回进度气泡
+        if content.strip() and not meta.get("_progress"):
             scope = agent_tools.resolve_dingtalk_progress_session_key(
                 msg.chat_id,
                 meta,
@@ -1503,7 +1505,7 @@ def _patch_dingtalk_channel_group_quote_reply() -> Any:
         pipeline_trace(
             "dingtalk.outbound.send",
             chat_id=msg.chat_id,
-            content_len=len(msg.content or ""),
+            content_len=len(content),
             sender_id=str(meta.get("sender_id") or ""),
         )
         wrapped = agent_tools.wrap_dingtalk_outbound_content(

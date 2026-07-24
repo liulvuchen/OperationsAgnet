@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -204,18 +204,19 @@ class TestDingtalkProgressStateMachine:
 
         async def _run() -> None:
             with patch.object(tools_mod, "is_dingtalk_progress_enabled", return_value=True):
-                await tools_mod.dingtalk_progress_set_stage(
-                    sk, cid, "received", eta_seconds=90, sender_name="测用户"
-                )
-                await tools_mod.dingtalk_progress_set_stage(sk, cid, "searching")
-                await tools_mod.dingtalk_progress_set_stage(sk, cid, "searching")  # 同阶段跳过
-                await tools_mod.dingtalk_progress_set_stage(sk, cid, "summarizing")
-                state = tools_mod._dingtalk_progress_states[sk]
-                assert state.process_query_key == "key-3"
-                assert state.stage == "summarizing"
-                assert state.sender_name == "测用户"
-                await tools_mod.dingtalk_progress_finalize(sk)
-                assert sk not in tools_mod._dingtalk_progress_states
+                with patch.object(tools_mod.asyncio, "sleep", new_callable=AsyncMock):
+                    await tools_mod.dingtalk_progress_set_stage(
+                        sk, cid, "received", eta_seconds=90, sender_name="测用户"
+                    )
+                    await tools_mod.dingtalk_progress_set_stage(sk, cid, "searching")
+                    await tools_mod.dingtalk_progress_set_stage(sk, cid, "searching")  # 同阶段跳过
+                    await tools_mod.dingtalk_progress_set_stage(sk, cid, "summarizing")
+                    state = tools_mod._dingtalk_progress_states[sk]
+                    assert state.process_query_key == "key-3"
+                    assert state.stage == "summarizing"
+                    assert state.sender_name == "测用户"
+                    await tools_mod.dingtalk_progress_finalize(sk)
+                    assert sk not in tools_mod._dingtalk_progress_states
 
         asyncio.run(_run())
         assert len(sent) == 3
@@ -271,12 +272,38 @@ class TestDingtalkProgressStateMachine:
 
         async def _run() -> None:
             with patch.object(tools_mod, "is_dingtalk_progress_enabled", return_value=True):
-                await tools_mod.dingtalk_progress_set_stage(
-                    "dingtalk:u1", "u1", "received", eta_seconds=30
-                )
-                await tools_mod.dingtalk_progress_finalize("dingtalk:u1")
-                # 再次 finalize 应为幂等空操作
-                await tools_mod.dingtalk_progress_finalize("dingtalk:u1")
+                with patch.object(tools_mod.asyncio, "sleep", new_callable=AsyncMock):
+                    await tools_mod.dingtalk_progress_set_stage(
+                        "dingtalk:u1", "u1", "received", eta_seconds=30
+                    )
+                    await tools_mod.dingtalk_progress_finalize("dingtalk:u1")
+                    # 再次 finalize 应为幂等空操作
+                    await tools_mod.dingtalk_progress_finalize("dingtalk:u1")
 
         asyncio.run(_run())
+        assert not tools_mod._dingtalk_progress_states
+
+    def test_recall_retry_after_initial_failure(self):
+        calls = {"n": 0}
+
+        class _FakeChannel:
+            async def send_markdown_returning_key(self, chat_id: str, content: str) -> str:
+                return "pqk-retry"
+
+            async def recall_robot_messages(self, chat_id: str, keys: list[str]) -> bool:
+                calls["n"] += 1
+                return calls["n"] >= 2
+
+        tools_mod.register_dingtalk_channel(_FakeChannel())
+
+        async def _run() -> None:
+            with patch.object(tools_mod, "is_dingtalk_progress_enabled", return_value=True):
+                with patch.object(tools_mod.asyncio, "sleep", new_callable=AsyncMock):
+                    await tools_mod.dingtalk_progress_set_stage(
+                        "dingtalk:u2", "u2", "summarizing", sender_name="刘瑶林"
+                    )
+                    await tools_mod.dingtalk_progress_finalize("dingtalk:u2")
+
+        asyncio.run(_run())
+        assert calls["n"] >= 2
         assert not tools_mod._dingtalk_progress_states
