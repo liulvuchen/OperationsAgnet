@@ -177,6 +177,21 @@ class TestAgenticFlashModelRouting:
         assert as_mod.resolve_llm_model_for_profile("rag_answer") == "qwen3.7-plus"
 
 
+class TestRewriteLlmConstraints:
+    """方案 A：rewrite 路径 max_tokens / enable_thinking（对齐 SQL）"""
+
+    def test_rewrite_max_tokens_from_config(self):
+        assert as_mod.get_rewrite_max_tokens() == 512
+
+    def test_rewrite_enable_thinking_default_false(self):
+        assert as_mod.get_rewrite_enable_thinking() is False
+
+    def test_build_rewrite_llm_create_kwargs(self):
+        kwargs = as_mod.build_rewrite_llm_create_kwargs()
+        assert kwargs["max_tokens"] == 512
+        assert kwargs["extra_body"]["enable_thinking"] is False
+
+
 class TestNormalizeSqlQueryGuard:
     def test_reject_raw_sql_query(self):
         q = "查询订单号 1902125673135767127 的商品名称、实付销售额、退款原因和问题描述"

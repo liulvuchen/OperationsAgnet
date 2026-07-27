@@ -294,6 +294,41 @@ def load_agentic_search_prompts() -> dict[str, Any]:
     return data.get("agentic_search", {})
 
 
+def _parse_bool(value: Any) -> bool:
+    """将 config.toml 中的布尔或字符串值转为 bool"""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).lower() in ("1", "true", "yes")
+
+
+def get_rewrite_max_tokens() -> int:
+    """rewrite_decide / structured_rewrite 路径 max_tokens"""
+    raw = get_agentic_search_config().get("rewrite_max_tokens", 512)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = 512
+    return max(64, value)
+
+
+def get_rewrite_enable_thinking() -> bool:
+    """rewrite 路径是否启用 Qwen 思考链"""
+    return _parse_bool(get_agentic_search_config().get("rewrite_enable_thinking", False))
+
+
+def build_rewrite_llm_create_kwargs(*, max_tokens: int | None = None) -> dict[str, Any]:
+    """组装 rewrite LLM 调用参数，保证 max_tokens 与 enable_thinking 写入请求体"""
+    tokens = get_rewrite_max_tokens() if max_tokens is None else int(max_tokens)
+    tokens = max(64, tokens)
+    return {
+        "max_tokens": tokens,
+        # AGICTO/Qwen：非标准字段经 extra_body 传递
+        "extra_body": {"enable_thinking": get_rewrite_enable_thinking()},
+    }
+
+
 def _get_llm_credentials() -> tuple[str, str]:
     cfg = load_config().get("rag_qa", {})
     import os
@@ -323,6 +358,9 @@ AGENTIC_FLASH_PROFILES = frozenset(
         "intent_rules_mine",
     }
 )
+
+# rewrite 路径单独压 max_tokens / 关 thinking（对齐 SQL 路径）
+REWRITE_LLM_PROFILES = frozenset({"agentic_rewrite"})
 
 
 def get_agentic_llm_model() -> str:
@@ -428,12 +466,23 @@ def call_llm(system: str, user: str, *, profile: str = "agentic_classify") -> st
         ],
         profile,
     )
-    print(f"[LLM] profile={profile} model={model}", flush=True)
-    response = client.chat.completions.create(
-        model=model,
-        messages=messages,
-        name=profile,
-    )
+    create_kwargs: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "name": profile,
+    }
+    if profile in REWRITE_LLM_PROFILES:
+        rewrite_kwargs = build_rewrite_llm_create_kwargs()
+        create_kwargs.update(rewrite_kwargs)
+        print(
+            f"[LLM] profile={profile} model={model} "
+            f"max_tokens={rewrite_kwargs['max_tokens']} "
+            f"enable_thinking={rewrite_kwargs['extra_body']['enable_thinking']}",
+            flush=True,
+        )
+    else:
+        print(f"[LLM] profile={profile} model={model}", flush=True)
+    response = client.chat.completions.create(**create_kwargs)
     return (response.choices[0].message.content or "").strip()
 
 

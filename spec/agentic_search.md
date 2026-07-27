@@ -63,6 +63,8 @@
 
 配置：`[agentic_search] rewrite_decide_enabled=true`，`rewrite_decide_confidence_threshold=90`。
 
+LLM 约束（与 SQL 路径对齐）：`rewrite_max_tokens=512`、`rewrite_enable_thinking=false`，由 `call_llm(profile=agentic_rewrite)` 经 `max_tokens` + `extra_body.enable_thinking` 下发，避免 Qwen 思考链把 completion 拉到数千 token。
+
 ### 2.0 normalize 后处理（方案三）
 
 节点 `normalize_rewrite` 在 `confirm_intent` 之后执行，补全空 `rag_query` / `sql_query` 并写入可追溯 notes：
@@ -332,8 +334,16 @@ use_llm_classify = true
 structured_rewrite = true
 langgraph_enabled = true
 normalize_rewrite = true
+rewrite_decide_enabled = true
+rewrite_decide_confidence_threshold = 90
+rewrite_max_tokens = 512
+rewrite_enable_thinking = false
 ```
 
+| 键 | 含义 |
+| --- | --- |
+| `rewrite_max_tokens` | `agentic_rewrite`（rewrite_decide / 结构化改写）completion 上限 |
+| `rewrite_enable_thinking` | 是否经 `extra_body.enable_thinking` 打开 Qwen 思考链；默认 `false` |
 ---
 
 ## 9. 核心方法清单
@@ -343,6 +353,7 @@ normalize_rewrite = true
 | `parse_structured_rewrite` | JSON → `StructuredRewrite`（含 `AnswerHints`）/ `FallbackRewrite` |
 | `parse_rewrite_decide` / `apply_rewrite_decide_threshold` | 解析 need_rewrite/confidence 并按阈值选用原问或改写 |
 | `rewrite_decide_query` | 单次 qwen3.5-35b-a3b 判定+双轨改写 |
+| `get_rewrite_max_tokens` / `get_rewrite_enable_thinking` / `build_rewrite_llm_create_kwargs` | rewrite 路径 max_tokens / thinking 约束 |
 | `structured_rewrite_query` | 兼容入口（委托 rewrite_decide） |
 | `classify_intent_rules` | 纯规则意图 |
 | `confirm_intent` | 规则与 hint 仲裁 |
@@ -574,3 +585,4 @@ Gateway 与 CLI/Web 共用同一套 `agentic_search` 编排；主 Agent 系统�
 | 2026-07-27 | RAG 证据 `score_threshold` 与 `rerank_threshold` 对齐（0.35）：低分切片不入证据、不凑满 top_k |
 | 2026-07-27 | **程序化汇总表**：finalize 从参考片段抽类目→指标 HTML 表注入证据；主 Agent 原样粘贴成文 |
 | 2026-07-28 | 入站已可经 QueryType SubAgent 消歧；AS rewrite_decide 仍负责双轨；全库 qwen-flash→qwen3.5-35b-a3b |
+| 2026-07-28 | **方案 A**：`rewrite_max_tokens=512` + `rewrite_enable_thinking=false`；`call_llm(agentic_rewrite)` 下发，防思考链爆长 |

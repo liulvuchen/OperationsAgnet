@@ -113,6 +113,10 @@ normalize_rewrite = true
 # rewrite_decide：漏斗后单次 qwen3.5-35b-a3b（判定+改写同响应）；confidence>阈值则采用当前问句
 rewrite_decide_enabled = true
 rewrite_decide_confidence_threshold = 90
+# A：structured_rewrite / rewrite_decide 独立 max_tokens（与主 Agent 8192 解耦，防思考链爆长）
+rewrite_max_tokens = 512
+# rewrite 路径关闭 Qwen 思考链（经 extra_body.enable_thinking 下发；默认 false）
+rewrite_enable_thinking = false
 # 方案一：类目汇总意图强制商品分类销售域，并关闭 BM25（防 SKU CSV 翻盘）
 category_aggregate_force_domain = true
 category_aggregate_disable_bm25 = true
