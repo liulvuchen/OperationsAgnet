@@ -53,7 +53,7 @@ N_RESULTS_SQL = 4
 MAX_SQL_FEW_SHOT = 4
 
 # LLM 配置（AGICTO 接口；模型以 config.toml → rag_qa.sql_llm_model 为准）
-LLM_MODEL = "qwen-flash"
+LLM_MODEL = "qwen3.5-35b-a3b"
 LLM_TEMPERATURE = 0.2
 EMBEDDING_MODEL_DEFAULT = r"D:\dev\models\BAAI\bge-m3"
 EMBEDDING_DIM = 1024

@@ -83,8 +83,8 @@ def get_main_agent_turn1_model() -> str:
 def get_main_agent_tool_loop_model() -> str:
     """主 Agent 工具循环成文模型（rag_qa.main_agent_tool_loop_model）"""
     rag = _load_project_config().get("rag_qa", {}) or {}
-    model = str(rag.get("main_agent_tool_loop_model", "qwen-flash")).strip()
-    return model or "qwen-flash"
+    model = str(rag.get("main_agent_tool_loop_model", "qwen3.5-35b-a3b")).strip()
+    return model or "qwen3.5-35b-a3b"
 
 
 def resolve_main_agent_model(profile: str) -> str:

@@ -150,7 +150,7 @@ Step 8 用户正文起草
 
 **配置键**：`prompt.yaml` → `agentic_search.rewrite_decide_prompt`、`rewrite_decide_user_template`（兼容旧键 `rewrite_structured_*`）  
 **代码入口**：`rewrite_decide_query()` → `parse_rewrite_decide()` → `apply_rewrite_decide_threshold()`  
-**模型**：`rag_qa.agentic_llm_model`（默认 `qwen-flash`）  
+**模型**：`rag_qa.agentic_llm_model`（默认 `qwen3.5-35b-a3b`）  
 **阈值**：`agentic_search.rewrite_decide_confidence_threshold`（默认 90；高于阈值采用当前问句） 
 **数据类**：`StructuredRewrite`（含 `cot_summary`、`answer_hints`）
 
@@ -329,6 +329,6 @@ C6. 若信息不足，最保守的查询写法是什么？风险点是什么？
 | 2026-07-07 | 纯天气改走 weather skill；运营+天气与运营+地图拆分；禁止 maps_weather 替代 skill |
 | 2026-07-08 | §Harness 门禁：COT 约束与 test_harness_verify_agent 对齐 |
 | 2026-07-12 | Prompt 精简：主 Agent 运行时 SOUL 改为 `tool_loop`（`cot_protocol_compact`）；`prompt_runtime` 接入 nanobot `AgentRunner` |
-| 2026-07-24 | **rewrite_decide**：C0 置信度 + 同响应双轨改写；入口改为 `rewrite_decide_query`（qwen-flash） |
+| 2026-07-24 | **rewrite_decide**：C0 置信度 + 同响应双轨改写；入口改为 `rewrite_decide_query`（qwen3.5-35b-a3b） |
 | 2026-07-27 | Step 7～8：多片段制表须同行同片段对齐数字；禁历史会话数字顶替本轮证据；禁写入未返回指标 |
 | 2026-07-27 | Step 7～8：有【程序化汇总表】须原样粘贴，成文仅开场+表+结论 |

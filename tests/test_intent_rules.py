@@ -205,3 +205,128 @@ class TestGoldenRuleIntent:
         final, note = as_mod.confirm_intent(q, rw)
         assert final == as_mod.Intent.SQL
         assert "rag" not in (final.value,)
+
+
+class TestQueryRewriteSubAgent:
+    """入站查询类型 SubAgent：分类优先级、context_dep 跳过 L2、低置信回退。"""
+
+    def test_normalize_query_type_priority_aliases(self):
+        assert ir._normalize_query_type("多意图型") == "multi_intent"
+        assert ir._normalize_query_type("fuzzy_ref") == "fuzzy_ref"
+        assert ir._normalize_query_type("未知") == "none"
+
+    def test_query_type_resolve_disabled_uses_original(self, monkeypatch):
+        monkeypatch.setattr(
+            ir,
+            "get_query_rewrite_config",
+            lambda: {"enabled": False, "confidence_threshold": 0.85},
+        )
+        ir.clear_dialogue_state("test:qr1")
+        out = ir.query_type_resolve("那5月呢？", "test:qr1")
+        assert out.query_type == "none"
+        assert out.rewritten_query == "那5月呢？"
+        assert "query_rewrite:disabled" in out.notes
+
+    def test_query_type_resolve_low_conf_use_original(self, monkeypatch):
+        monkeypatch.setattr(
+            ir,
+            "get_query_rewrite_config",
+            lambda: {"enabled": True, "confidence_threshold": 0.85},
+        )
+        monkeypatch.setattr(
+            ir,
+            "classify_query_type",
+            lambda q, conversation_history="": ("fuzzy_ref", 0.5, "low"),
+        )
+        ir.clear_dialogue_state("test:qr2")
+        out = ir.query_type_resolve("它怎么样", "test:qr2")
+        assert out.used_rewrite is False
+        assert out.rewritten_query == "它怎么样"
+        assert out.query_type == "none"
+
+    def test_query_type_resolve_rewrite_applied(self, monkeypatch):
+        monkeypatch.setattr(
+            ir,
+            "get_query_rewrite_config",
+            lambda: {"enabled": True, "confidence_threshold": 0.85},
+        )
+        monkeypatch.setattr(
+            ir,
+            "classify_query_type",
+            lambda q, conversation_history="": ("fuzzy_ref", 0.92, "指代"),
+        )
+        monkeypatch.setattr(
+            ir,
+            "rewrite_by_query_type",
+            lambda q, qt, conversation_history="": (
+                "文具办公类目退款多吗",
+                [],
+                0.95,
+            ),
+        )
+        ir.clear_dialogue_state("test:qr3")
+        out = ir.query_type_resolve("它退款多吗", "test:qr3")
+        assert out.used_rewrite is True
+        assert out.query_type == "fuzzy_ref"
+        assert out.rewritten_query == "文具办公类目退款多吗"
+
+    def test_funnel_context_dep_skips_l2(self, monkeypatch):
+        """mid band + context_dep → 跳过 L2 直进 L3。"""
+        ir.clear_dialogue_state("test:skip_l2")
+
+        class FakeRule:
+            theme = "ops"
+            score = 0.70
+            matched = "soft"
+            agentic_intent = "mixed"
+
+        monkeypatch.setattr(ir, "score_intent_rules", lambda q: FakeRule())
+        monkeypatch.setattr(
+            ir,
+            "merge_ellipsis_question",
+            lambda q, state: q,
+        )
+        called = {"l2": False}
+
+        def _fake_l2(*args, **kwargs):
+            called["l2"] = True
+            return ir.FunnelResult(layer="context", theme="ops", score=0.9, question=args[0])
+
+        monkeypatch.setattr(ir, "_resolve_context_layer", _fake_l2)
+        fr = ir.funnel_resolve("那5月呢？", "test:skip_l2", query_type="context_dep")
+        assert called["l2"] is False
+        assert fr.layer == "llm"
+        assert "skip_L2:context_dep" in fr.notes
+        assert fr.need_llm_fc is True
+
+    def test_funnel_other_type_enters_l2(self, monkeypatch):
+        """mid band + fuzzy_ref → 仍进 L2。"""
+        ir.clear_dialogue_state("test:keep_l2")
+
+        class FakeRule:
+            theme = "ops"
+            score = 0.70
+            matched = "soft"
+            agentic_intent = "mixed"
+
+        monkeypatch.setattr(ir, "score_intent_rules", lambda q: FakeRule())
+        monkeypatch.setattr(ir, "merge_ellipsis_question", lambda q, state: q)
+
+        def _fake_l2(question, state, rule, cfg):
+            return ir.FunnelResult(
+                layer="context",
+                theme="ops",
+                score=0.9,
+                question=question,
+                notes="from_l2",
+            )
+
+        monkeypatch.setattr(ir, "_resolve_context_layer", _fake_l2)
+        fr = ir.funnel_resolve("它怎么样", "test:keep_l2", query_type="fuzzy_ref")
+        assert fr.layer == "context"
+        assert "L2:as_before:fuzzy_ref" in fr.notes
+
+    def test_agentic_model_is_35b(self):
+        assert as_mod.get_agentic_llm_model() == "qwen3.5-35b-a3b"
+        assert as_mod.resolve_llm_model_for_profile("query_rewrite") == "qwen3.5-35b-a3b"
+        assert as_mod.resolve_llm_model_for_profile("query_rewrite_classify") == "qwen-turbo"

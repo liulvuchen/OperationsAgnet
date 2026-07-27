@@ -272,6 +272,8 @@ class GuardedInbound:
     skip_as_rewrite: bool = False
     as_intent: str = ""
     enriched_question: str = ""
+    query_type: str = ""
+    split_queries: list[str] = field(default_factory=list)
 
 
 def prepare_guarded_inbound_message(
@@ -279,15 +281,51 @@ def prepare_guarded_inbound_message(
     *,
     session_key: str | None = None,
 ) -> GuardedInbound:
-    """入站 Guard + 意图漏斗 + trust boundary 包裹（Web / Gateway 共用）"""
+    """入站 Guard ∥ 查询类型 SubAgent，再意图漏斗 + trust boundary 包裹（Web / Gateway 共用）"""
+    from concurrent.futures import ThreadPoolExecutor
     from dead_loop_detector import set_pure_weather_turn
-    from intent_rules import build_intent_fc_nudge, funnel_resolve
+    from intent_rules import (
+        build_intent_fc_nudge,
+        funnel_resolve,
+        get_query_rewrite_config,
+        query_type_resolve,
+    )
     from prompt_guard import GuardAction, guard_inbound_message
     from trust_boundary import build_turn_user_message, wrap_user_query
 
     sk = str(session_key or "default")
     pipeline_trace("inbound.guard.start", question=message, session_key=sk)
-    inbound = guard_inbound_message(message, session_key=sk)
+
+    qr_cfg = get_query_rewrite_config()
+    qr_enabled = bool(qr_cfg.get("enabled", True))
+    timeout_sec = float(qr_cfg.get("parallel_timeout_sec", 25.0))
+
+    inbound = None
+    qr_result = None
+    if qr_enabled:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_guard = pool.submit(guard_inbound_message, message, session_key=sk)
+            fut_qr = pool.submit(query_type_resolve, message, sk)
+            try:
+                inbound = fut_guard.result(timeout=timeout_sec)
+            except Exception as exc:
+                pipeline_trace("inbound.guard.error", error=str(exc))
+                raise
+            try:
+                qr_result = fut_qr.result(timeout=timeout_sec)
+            except Exception as exc:
+                pipeline_trace("inbound.query_rewrite.error", error=str(exc))
+                from intent_rules import QueryRewriteResult
+
+                qr_result = QueryRewriteResult(
+                    query_type="none",
+                    rewritten_query=str(message or "").strip(),
+                    confidence=0.0,
+                    notes=["query_rewrite:timeout_or_error"],
+                )
+    else:
+        inbound = guard_inbound_message(message, session_key=sk)
+
     if inbound.action == GuardAction.BLOCK:
         set_pure_weather_turn(False)
         pipeline_trace(
@@ -306,8 +344,37 @@ def prepare_guarded_inbound_message(
             funnel_score=1.0,
         )
 
-    funnel = funnel_resolve(inbound.message.strip(), sk, guard_result=inbound)
-    work_q = (funnel.question or inbound.message).strip()
+    # Guard 通过后再采用 SubAgent 改写结果
+    work_raw = inbound.message.strip()
+    qtype = ""
+    splits: list[str] = []
+    if qr_result is not None:
+        for note in qr_result.notes:
+            pipeline_trace("inbound.query_rewrite.note", note=note)
+        if qr_result.used_rewrite and (qr_result.rewritten_query or "").strip():
+            work_raw = qr_result.rewritten_query.strip()
+            qtype = qr_result.query_type
+            splits = list(qr_result.split_queries or [])
+            pipeline_trace(
+                "inbound.query_rewrite.applied",
+                query_type=qtype,
+                confidence=qr_result.confidence,
+                rewritten=work_raw,
+            )
+        else:
+            qtype = qr_result.query_type if qr_result.confidence >= float(
+                qr_cfg.get("confidence_threshold", 0.85)
+            ) else "none"
+            pipeline_trace(
+                "inbound.query_rewrite.skipped",
+                query_type=qtype or "none",
+                confidence=qr_result.confidence,
+            )
+
+    funnel = funnel_resolve(
+        work_raw, sk, guard_result=inbound, query_type=qtype
+    )
+    work_q = (funnel.question or work_raw).strip()
 
     need_amap = requires_amap_mcp(work_q) or ("amap" in (funnel.tools or []))
     need_weather = ((not need_amap) and is_pure_weather(work_q)) or (
@@ -346,6 +413,8 @@ def prepare_guarded_inbound_message(
         funnel_layer=funnel.layer,
         funnel_theme=funnel.theme,
         funnel_score=funnel.score,
+        query_type=qtype or funnel.query_type,
+        funnel_notes=funnel.notes,
     )
     return GuardedInbound(
         block_reply=None,
@@ -358,6 +427,8 @@ def prepare_guarded_inbound_message(
         skip_as_rewrite=bool(funnel.skip_structured_rewrite),
         as_intent=str(funnel.agentic_intent or ""),
         enriched_question=work_q,
+        query_type=str(qtype or funnel.query_type or ""),
+        split_queries=splits,
     )
 
 

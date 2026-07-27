@@ -55,11 +55,11 @@ parent_recall_enabled = true
 # DEV_AGI_API_KEY、DEV_AGI_URL
 llm_model = "qwen3.7-plus"
 # 主 Agent tool_loop（iteration>=1 成文）专用；turn1 规划仍用上方 llm_model
-main_agent_tool_loop_model = "qwen-flash"
+main_agent_tool_loop_model = "qwen3.5-35b-a3b"
 # Text-to-SQL（vanna）专用模型；RAG 成文仍用上方 llm_model
-sql_llm_model = "qwen-flash"
+sql_llm_model = "qwen3.5-35b-a3b"
 # classify / structured_rewrite / 单句改写 / guard 专用（agentic_classify|agentic_rewrite|guard_classify）
-agentic_llm_model = "qwen-flash"
+agentic_llm_model = "qwen3.5-35b-a3b"
 # 意图漏斗上下文层轻量分类（延续 vs 新意图）；profile: intent_context_classify
 intent_context_model = "qwen-turbo"
 xlsx_header_row = 1
@@ -74,6 +74,16 @@ context_high = 0.85
 embedding_enabled = true
 # 语义相似度复用 [rag_qa].embedding_model（本地 bge-m3），不用云端 embedding
 similarity_threshold = 0.82
+
+# 入站查询类型识别 + 分型改写（方案二 Intent SubAgent 工作器）
+[query_rewrite]
+enabled = true
+confidence_threshold = 0.85
+# 分类模型；空则回退 rag_qa.intent_context_model
+classify_model = "qwen-turbo"
+# 分型改写模型；空则回退 rag_qa.agentic_llm_model
+rewrite_model = "qwen3.5-35b-a3b"
+parallel_timeout_sec = 25.0
 
 [rag_qa.store]
 store_name = "鲸条甄选超市（大居店）"
@@ -100,7 +110,7 @@ use_llm_classify = true
 structured_rewrite = true
 langgraph_enabled = true
 normalize_rewrite = true
-# rewrite_decide：漏斗后单次 qwen-flash（判定+改写同响应）；confidence>阈值则采用当前问句
+# rewrite_decide：漏斗后单次 qwen3.5-35b-a3b（判定+改写同响应）；confidence>阈值则采用当前问句
 rewrite_decide_enabled = true
 rewrite_decide_confidence_threshold = 90
 # 方案一：类目汇总意图强制商品分类销售域，并关闭 BM25（防 SKU CSV 翻盘）
@@ -185,7 +195,7 @@ progress_enabled = true
 [nanobot_agent.prompt_guard]
 enabled = true
 llm_guard_enabled = false
-# 仅 medium_risk 入站时启用 guard_classify（qwen-flash）
+# 仅 medium_risk 入站时启用 guard_classify（qwen3.5-35b-a3b）
 medium_risk_llm = true
 # 同会话短时越狱/泄密命中次数达到后升级 block
 abuse_threshold = 3
@@ -205,6 +215,8 @@ main_agent_tool_loop = 2800
 main_agent_dingtalk_group = 2200
 guard_classify = 1200
 intent_context_classify = 800
+query_rewrite_classify = 600
+query_rewrite = 800
 weather_polish = 1600
 [prompt_runtime.max_tool_chars]
 default = 8000
@@ -232,6 +244,13 @@ default = 1200
 "agentic_search.classify_prompt" = 400
 "agentic_search.rewrite_sql_prompt" = 400
 "agentic_search.refine_sql_prompt" = 400
+"query_rewrite.classify_system" = 900
+"query_rewrite.rewrite_context_dep" = 500
+"query_rewrite.rewrite_compare" = 500
+"query_rewrite.rewrite_fuzzy_ref" = 500
+"query_rewrite.rewrite_multi_intent" = 600
+"query_rewrite.rewrite_rhetorical" = 500
+"query_rewrite.rewrite_conditional" = 500
 "operations_agent.weather_polish_system" = 700
 "operations_agent.weather_polish_user_template" = 200
 

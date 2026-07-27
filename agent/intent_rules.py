@@ -795,6 +795,7 @@ class FunnelResult:
     skip_structured_rewrite: bool = False
     need_llm_fc: bool = False
     notes: str = ""
+    query_type: str = ""
 
 
 def _policy_scores() -> dict[str, float]:
@@ -1275,9 +1276,14 @@ def funnel_resolve(
     session_key: str,
     *,
     guard_result: Any = None,
+    query_type: str = "",
 ) -> FunnelResult:
-    """方案二漏斗：Guard 短路 → 规则高分直出 → 中带上下文 → 低分 LLM FC。"""
+    """方案二漏斗：Guard 短路 → 规则高分直出 → 中带上下文 → 低分 LLM FC。
+
+    query_type=context_dep 且落入 mid band 时跳过 L2，直接进 L3。
+    """
     cfg = get_intent_funnel_config()
+    qtype = _normalize_query_type(query_type) if query_type else ""
     blocked, block_msg = _guard_is_blocked(guard_result)
     if blocked:
         return FunnelResult(
@@ -1288,6 +1294,7 @@ def funnel_resolve(
             guard_blocked=True,
             guard_message=block_msg,
             question=question.strip(),
+            query_type=qtype,
         )
 
     if not cfg.get("enabled", True):
@@ -1304,6 +1311,7 @@ def funnel_resolve(
             question=question.strip(),
             skip_structured_rewrite=rule.score >= cfg.get("rule_high", 0.92),
             need_llm_fc=rule.score < cfg.get("rule_mid", 0.55),
+            query_type=qtype,
         )
 
     state = get_dialogue_state(session_key)
@@ -1339,10 +1347,42 @@ def funnel_resolve(
             question=merged_q,
             skip_structured_rewrite=True,
             need_llm_fc=False,
+            query_type=qtype,
         )
 
     if rule.score >= rule_mid:
-        return _resolve_context_layer(merged_q, state, rule, cfg)
+        # 上下文依赖型：跳过 L2，直接 L3
+        if qtype == "context_dep":
+            update_dialogue_slots(
+                session_key,
+                active_task="unknown",
+                active_intent="clarify",
+                slots=slots,
+                last_question=merged_q,
+                last_action="skip_L2:context_dep",
+            )
+            return FunnelResult(
+                layer="llm",
+                theme=rule.theme,
+                score=rule.score,
+                matched=rule.matched,
+                intent="clarify",
+                agentic_intent=rule.agentic_intent,
+                tools=tools or ["agentic_search"],
+                slots=slots,
+                question=merged_q,
+                skip_structured_rewrite=False,
+                need_llm_fc=True,
+                notes="funnel:skip_L2:context_dep",
+                query_type=qtype,
+            )
+        result = _resolve_context_layer(merged_q, state, rule, cfg)
+        result.query_type = qtype
+        if result.notes:
+            result.notes = f"{result.notes};funnel:L2:as_before:{qtype or 'none'}"
+        else:
+            result.notes = f"funnel:L2:as_before:{qtype or 'none'}"
+        return result
 
     update_dialogue_slots(
         session_key,
@@ -1365,6 +1405,7 @@ def funnel_resolve(
         skip_structured_rewrite=False,
         need_llm_fc=True,
         notes="low_confidence",
+        query_type=qtype,
     )
 
 
@@ -1551,7 +1592,7 @@ def collect_store_candidates() -> list[str]:
 
 
 def _flash_classify_candidates(phrases: list[str], *, batch_size: int = 40) -> list[dict[str, str]]:
-    """qwen-flash 批分类候选短语（离线挖掘，非在线漏斗）。"""
+    """qwen3.5-35b-a3b 批分类候选短语（离线挖掘，非在线漏斗）。"""
     if not phrases:
         return []
     from agentic_search import call_llm
@@ -1696,12 +1737,264 @@ _turn_funnel_hint: ContextVar[dict[str, Any]] = ContextVar(
     "turn_funnel_hint", default={}
 )
 
+_QUERY_TYPE_PRIORITY = (
+    "multi_intent",
+    "conditional",
+    "compare",
+    "fuzzy_ref",
+    "context_dep",
+    "rhetorical",
+    "none",
+)
+
+_REWRITE_PROMPT_KEYS = {
+    "context_dep": "rewrite_context_dep",
+    "compare": "rewrite_compare",
+    "fuzzy_ref": "rewrite_fuzzy_ref",
+    "multi_intent": "rewrite_multi_intent",
+    "rhetorical": "rewrite_rhetorical",
+    "conditional": "rewrite_conditional",
+}
+
+
+@dataclass
+class QueryRewriteResult:
+    """入站查询类型识别 + 分型改写结果。"""
+
+    query_type: str = "none"
+    rewritten_query: str = ""
+    confidence: float = 0.0
+    split_queries: list[str] = field(default_factory=list)
+    reason: str = ""
+    notes: list[str] = field(default_factory=list)
+    used_rewrite: bool = False
+
+
+def get_query_rewrite_config() -> dict[str, Any]:
+    """读取 [query_rewrite] 配置。"""
+    raw = _load_config_toml().get("query_rewrite") or {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _load_query_rewrite_prompts() -> dict[str, Any]:
+    try:
+        from project_paths import PROMPT_YAML_PATH
+
+        data = yaml.safe_load(PROMPT_YAML_PATH.read_text(encoding="utf-8")) or {}
+        block = data.get("query_rewrite") or {}
+        return block if isinstance(block, dict) else {}
+    except Exception:
+        return {}
+
+
+def _format_conversation_history(state: DialogueState) -> str:
+    """从对话状态拼简短历史（仅上一轮问句等）。"""
+    parts: list[str] = []
+    if state.last_question:
+        parts.append(f"上一轮问题：{state.last_question}")
+    if state.active_task:
+        parts.append(f"当前任务主题：{state.active_task}")
+    if state.slots:
+        slot_bits = [f"{k}={v}" for k, v in list(state.slots.items())[:8] if v]
+        if slot_bits:
+            parts.append("槽位：" + "；".join(slot_bits))
+    return "\n".join(parts) if parts else "（无）"
+
+
+def _parse_query_classify_json(raw: str) -> dict[str, Any]:
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.I)
+    if fence:
+        text = fence.group(1).strip()
+    try:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start >= 0 and end > start:
+            obj = json.loads(text[start : end + 1])
+            return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+    return {}
+
+
+def _normalize_query_type(raw: str) -> str:
+    t = str(raw or "").strip().lower()
+    aliases = {
+        "上下文依赖": "context_dep",
+        "上下文依赖型": "context_dep",
+        "对比": "compare",
+        "对比型": "compare",
+        "模糊指代": "fuzzy_ref",
+        "模糊指代型": "fuzzy_ref",
+        "多意图": "multi_intent",
+        "多意图型": "multi_intent",
+        "反问": "rhetorical",
+        "反问型": "rhetorical",
+        "条件": "conditional",
+        "条件型": "conditional",
+        "直述": "none",
+    }
+    if t in aliases:
+        return aliases[t]
+    if t in _QUERY_TYPE_PRIORITY:
+        return t
+    return "none"
+
+
+def classify_query_type(
+    question: str,
+    *,
+    conversation_history: str = "",
+) -> tuple[str, float, str]:
+    """第1段：查询类型分类（qwen-turbo）。返回 (query_type, confidence, reason)。"""
+    from agentic_search import call_llm
+
+    prompts = _load_query_rewrite_prompts()
+    system = str(prompts.get("classify_system") or "").strip()
+    user_tpl = str(prompts.get("classify_user_template") or "").strip()
+    if not system or not user_tpl:
+        return "none", 0.0, "missing_prompt"
+    user = user_tpl.format(
+        conversation_history=conversation_history or "（无）",
+        query=question.strip(),
+    )
+    try:
+        raw = call_llm(system, user, profile="query_rewrite_classify")
+        obj = _parse_query_classify_json(raw)
+        qtype = _normalize_query_type(str(obj.get("query_type") or ""))
+        conf = float(obj.get("confidence") or 0.0)
+        conf = max(0.0, min(1.0, conf))
+        reason = str(obj.get("reason") or "").strip()
+        return qtype, conf, reason
+    except Exception as exc:
+        logger.warning("query_rewrite classify 失败: %s", exc)
+        return "none", 0.0, "classify_error"
+
+
+def rewrite_by_query_type(
+    question: str,
+    query_type: str,
+    *,
+    conversation_history: str = "",
+) -> tuple[str, list[str], float]:
+    """第2段：按类型分型改写。返回 (rewritten_query, split_queries, rewrite_confidence)。"""
+    from agentic_search import call_llm
+
+    qtype = _normalize_query_type(query_type)
+    if qtype == "none":
+        return question.strip(), [], 1.0
+    prompts = _load_query_rewrite_prompts()
+    key = _REWRITE_PROMPT_KEYS.get(qtype)
+    if not key:
+        return question.strip(), [], 0.0
+    system = str(prompts.get(key) or "").strip()
+    user_tpl = str(prompts.get("rewrite_user_template") or "").strip()
+    if not system or not user_tpl:
+        return question.strip(), [], 0.0
+    user = user_tpl.format(
+        conversation_history=conversation_history or "（无）",
+        current_query=question.strip(),
+    )
+    try:
+        raw = call_llm(system, user, profile="query_rewrite").strip()
+    except Exception as exc:
+        logger.warning("query_rewrite rewrite 失败 type=%s: %s", qtype, exc)
+        return question.strip(), [], 0.0
+
+    if qtype == "multi_intent":
+        obj = _parse_query_classify_json(raw)
+        rewritten = str(obj.get("rewritten_query") or "").strip() or question.strip()
+        splits_raw = obj.get("split_queries") or []
+        splits: list[str] = []
+        if isinstance(splits_raw, list):
+            splits = [str(x).strip() for x in splits_raw if str(x).strip()]
+        conf = float(obj.get("confidence") or 0.9)
+        conf = max(0.0, min(1.0, conf))
+        return rewritten, splits, conf
+
+    # 纯文本问句：去掉可能的引号/代码块
+    text = raw
+    fence = re.search(r"```(?:\w+)?\s*([\s\S]*?)```", text)
+    if fence:
+        text = fence.group(1).strip()
+    text = text.strip().strip('"').strip("'").strip()
+    if not text:
+        text = question.strip()
+    return text, [], 0.9
+
+
+def query_type_resolve(
+    question: str,
+    session_key: str,
+) -> QueryRewriteResult:
+    """意图 SubAgent 工作器：分类 +（高置信）分型改写。"""
+    cfg = get_query_rewrite_config()
+    q = str(question or "").strip()
+    notes: list[str] = []
+    if not cfg.get("enabled", True):
+        return QueryRewriteResult(
+            query_type="none",
+            rewritten_query=q,
+            confidence=1.0,
+            notes=["query_rewrite:disabled"],
+        )
+    if not q:
+        return QueryRewriteResult(notes=["query_rewrite:empty"])
+
+    state = get_dialogue_state(session_key)
+    history = _format_conversation_history(state)
+    qtype, conf, reason = classify_query_type(q, conversation_history=history)
+    notes.append(f"query_type:{qtype}")
+    notes.append(f"query_rewrite:confidence={conf:.3f}")
+    threshold = float(cfg.get("confidence_threshold", 0.85))
+
+    if conf < threshold or qtype == "none":
+        notes.append("query_rewrite:use_original")
+        return QueryRewriteResult(
+            query_type="none" if conf < threshold else qtype,
+            rewritten_query=q,
+            confidence=conf,
+            reason=reason,
+            notes=notes,
+            used_rewrite=False,
+        )
+
+    rewritten, splits, rewrite_conf = rewrite_by_query_type(
+        q, qtype, conversation_history=history
+    )
+    final_conf = min(conf, rewrite_conf)
+    if final_conf < threshold:
+        notes.append("query_rewrite:rewrite_low_conf_use_original")
+        return QueryRewriteResult(
+            query_type="none",
+            rewritten_query=q,
+            confidence=final_conf,
+            reason=reason,
+            notes=notes,
+            used_rewrite=False,
+        )
+    notes.append("query_rewrite:use_rewrite")
+    notes.append(f"query_rewrite:rewrite_model_done:{qtype}")
+    return QueryRewriteResult(
+        query_type=qtype,
+        rewritten_query=rewritten or q,
+        confidence=final_conf,
+        split_queries=splits,
+        reason=reason,
+        notes=notes,
+        used_rewrite=True,
+    )
+
 
 def set_turn_funnel_hint(
     *,
     skip_as_rewrite: bool = False,
     as_intent: str = "",
     enriched_question: str = "",
+    query_type: str = "",
+    split_queries: list[str] | None = None,
 ) -> None:
     """写入本轮漏斗提示。"""
     _turn_funnel_hint.set(
@@ -1709,6 +2002,8 @@ def set_turn_funnel_hint(
             "skip_as_rewrite": bool(skip_as_rewrite),
             "as_intent": str(as_intent or ""),
             "enriched_question": str(enriched_question or ""),
+            "query_type": str(query_type or ""),
+            "split_queries": list(split_queries or []),
         }
     )
 
@@ -1775,6 +2070,11 @@ __all__ = [
     "raw_sql_risk_force_sql_if_order_agg",
     "record_guard_hit",
     "report_exclusive_markers",
+    "query_type_resolve",
+    "QueryRewriteResult",
+    "classify_query_type",
+    "rewrite_by_query_type",
+    "get_query_rewrite_config",
     "score_intent_rules",
     "security",
     "security_injection_risk_patterns",

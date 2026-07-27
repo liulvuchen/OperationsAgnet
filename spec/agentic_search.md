@@ -53,7 +53,7 @@
 
 ## 2. 结构化双轨改写（rewrite_decide）
 
-漏斗 L1/L2/L3 之后，LangGraph 节点 `structured_rewrite` **始终**调用 `rewrite_decide`（单次 `qwen-flash` / `agentic_llm_model`）：同一次响应同时给出「是否需要改写」置信度与双轨问句。**不读取多轮原始聊天历史**（上下文已由漏斗 L2 处理为 `enriched_question`）。
+漏斗 L1/L2/L3 之后，LangGraph 节点 `structured_rewrite` **始终**调用 `rewrite_decide`（单次 `qwen3.5-35b-a3b` / `agentic_llm_model`）：同一次响应同时给出「是否需要改写」置信度与双轨问句。**不读取多轮原始聊天历史**（上下文已由漏斗 L2 处理为 `enriched_question`）。
 
 | 条件 | 行为 |
 | --- | --- |
@@ -236,7 +236,7 @@ JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace �
 | 节点 | 职责 |
 | --- | --- |
 | `preprocess` | trim 问题；空问题早停 |
-| `structured_rewrite` | `rewrite_decide`：单次 qwen-flash（判定+双轨 JSON）；confidence 阈值决定用原问或改写 |
+| `structured_rewrite` | `rewrite_decide`：单次 qwen3.5-35b-a3b（判定+双轨 JSON）；confidence 阈值决定用原问或改写 |
 | `confirm_intent` | 规则与 hint 仲裁 |
 | `normalize_rewrite` | 补全空 query / 实体，写入 autofill notes |
 | `build_subtasks` | 双轨 SubTask 列表 |
@@ -342,7 +342,7 @@ normalize_rewrite = true
 | --- | --- |
 | `parse_structured_rewrite` | JSON → `StructuredRewrite`（含 `AnswerHints`）/ `FallbackRewrite` |
 | `parse_rewrite_decide` / `apply_rewrite_decide_threshold` | 解析 need_rewrite/confidence 并按阈值选用原问或改写 |
-| `rewrite_decide_query` | 单次 qwen-flash 判定+双轨改写 |
+| `rewrite_decide_query` | 单次 qwen3.5-35b-a3b 判定+双轨改写 |
 | `structured_rewrite_query` | 兼容入口（委托 rewrite_decide） |
 | `classify_intent_rules` | 纯规则意图 |
 | `confirm_intent` | 规则与 hint 仲裁 |
@@ -569,7 +569,8 @@ Gateway 与 CLI/Web 共用同一套 `agentic_search` 编排；主 Agent 系统�
 | 2026-07-23 | **时间契约**：改写强制 `time_range` + rag_query 时间 token；分类命中后检索侧 date 硬过滤与 `time_overlap` 加权 |
 | 2026-07-23 | RAG 检索改为分类∩时间子集内召回；默认不回退仅类别（防错月） |
 | 2026-07-24 | **data_domain**：SubTask/search 传递领域硬过滤；改写优先 `data_domain_rag_hints` |
-| 2026-07-24 | **rewrite_decide**：单次 qwen-flash 判定+双轨；confidence>90 用原问；取消 funnel_skip_rewrite |
+| 2026-07-24 | **rewrite_decide**：单次 qwen3.5-35b-a3b 判定+双轨；confidence>90 用原问；取消 funnel_skip_rewrite |
 | 2026-07-27 | **类目汇总方案一**：强制 `商品分类销售` 域 + 关闭 BM25；Trace `category_aggregate_disable_bm25` |
 | 2026-07-27 | RAG 证据 `score_threshold` 与 `rerank_threshold` 对齐（0.35）：低分切片不入证据、不凑满 top_k |
 | 2026-07-27 | **程序化汇总表**：finalize 从参考片段抽类目→指标 HTML 表注入证据；主 Agent 原样粘贴成文 |
+| 2026-07-28 | 入站已可经 QueryType SubAgent 消歧；AS rewrite_decide 仍负责双轨；全库 qwen-flash→qwen3.5-35b-a3b |

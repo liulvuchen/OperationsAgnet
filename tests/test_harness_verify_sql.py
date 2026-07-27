@@ -171,7 +171,7 @@ class TestSqlVanna_SqlLatencyGuards:
 
     def test_sql_llm_model_is_flash(self):
         sql_vanna = _load_sql_vanna()
-        assert sql_vanna.get_sql_llm_model() == "qwen-flash"
+        assert sql_vanna.get_sql_llm_model() == "qwen3.5-35b-a3b"
 
     def test_sql_enable_thinking_default_false(self):
         sql_vanna = _load_sql_vanna()

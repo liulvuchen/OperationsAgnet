@@ -40,7 +40,7 @@ class TestPromptRuntimeProfiles:
         assert resolve_main_agent_profile(0) == PROFILE_MAIN_TURN1
         assert resolve_main_agent_profile(1) == PROFILE_MAIN_TOOL_LOOP
         assert resolve_main_agent_model(PROFILE_MAIN_TURN1) == "qwen3.7-plus"
-        assert resolve_main_agent_model(PROFILE_MAIN_TOOL_LOOP) == "qwen-flash"
+        assert resolve_main_agent_model(PROFILE_MAIN_TOOL_LOOP) == "qwen3.5-35b-a3b"
 
     def test_classify_compact_block(self):
         text = pick_prompt_block("agentic_search", "classify_prompt", compact=True)

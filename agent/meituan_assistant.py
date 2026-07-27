@@ -989,6 +989,8 @@ async def _stream_agent_turn_impl(
             skip_as_rewrite=bool(getattr(inbound, "skip_as_rewrite", False)),
             as_intent=str(getattr(inbound, "as_intent", "") or ""),
             enriched_question=str(getattr(inbound, "enriched_question", "") or ""),
+            query_type=str(getattr(inbound, "query_type", "") or ""),
+            split_queries=list(getattr(inbound, "split_queries", None) or []),
         )
     except Exception:
         pass
@@ -1710,6 +1712,8 @@ def _patch_agent_loop_for_dingtalk_single_turn() -> tuple[Any, Any]:
                 skip_as_rewrite=bool(getattr(inbound, "skip_as_rewrite", False)),
                 as_intent=str(getattr(inbound, "as_intent", "") or ""),
                 enriched_question=str(getattr(inbound, "enriched_question", "") or ""),
+                query_type=str(getattr(inbound, "query_type", "") or ""),
+                split_queries=list(getattr(inbound, "split_queries", None) or []),
             )
         except Exception:
             pass

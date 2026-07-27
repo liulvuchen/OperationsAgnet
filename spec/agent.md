@@ -26,6 +26,13 @@
 接入通道（CLI / Web / 钉钉）
       |
       v
+prepare_guarded_inbound_message
+  L0 Guard ∥ QueryType SubAgent（classify→rewrite）
+      |
+      v
+意图漏斗 L1～L3（context_dep 跳过 L2）
+      |
+      v
 nanobot AgentLoop + COT Step 1～6
       |
       +-- 运营/订单 --> agentic_search --> LangGraph
@@ -699,6 +706,7 @@ python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 | 2026-07-27 | C3/成文：多片段制表须同行同片段抄录数字；【检索充分】前缀与 anti_hallucination_rules 同步禁跨片段挪数、禁臆造未返回指标 |
 | 2026-07-27 | C3：【程序化汇总表】须原样粘贴；成文开场+粘贴表+结论，禁止自填数字 |
 | 2026-07-27 | 钉钉 Markdown title：用正文首行替代框架默认 Nanobot Reply（会话列表预览） |
+| 2026-07-28 | 入站 QueryType SubAgent：L0∥分类+分型改写；漏斗 context_dep 跳过 L2；模型 qwen-flash→qwen3.5-35b-a3b |
 
 ---
 

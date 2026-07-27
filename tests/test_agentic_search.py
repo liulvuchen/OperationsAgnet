@@ -168,10 +168,10 @@ class TestAgenticSearchIntegrationMock:
 
 class TestAgenticFlashModelRouting:
     def test_flash_profiles_use_agentic_llm_model(self):
-        assert as_mod.get_agentic_llm_model() == "qwen-flash"
-        assert as_mod.resolve_llm_model_for_profile("agentic_classify") == "qwen-flash"
-        assert as_mod.resolve_llm_model_for_profile("agentic_rewrite") == "qwen-flash"
-        assert as_mod.resolve_llm_model_for_profile("guard_classify") == "qwen-flash"
+        assert as_mod.get_agentic_llm_model() == "qwen3.5-35b-a3b"
+        assert as_mod.resolve_llm_model_for_profile("agentic_classify") == "qwen3.5-35b-a3b"
+        assert as_mod.resolve_llm_model_for_profile("agentic_rewrite") == "qwen3.5-35b-a3b"
+        assert as_mod.resolve_llm_model_for_profile("guard_classify") == "qwen3.5-35b-a3b"
 
     def test_non_flash_profile_keeps_plus(self):
         assert as_mod.resolve_llm_model_for_profile("rag_answer") == "qwen3.7-plus"

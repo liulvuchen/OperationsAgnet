@@ -313,7 +313,7 @@ def _get_llm_model() -> str:
     return str(cfg.get("llm_model", "qwen3.7-plus"))
 
 
-# 走 agentic_llm_model（默认 qwen-flash）的 profile
+# 走 agentic_llm_model（默认 qwen3.5-35b-a3b）的 profile
 AGENTIC_FLASH_PROFILES = frozenset(
     {
         "agentic_classify",
@@ -328,8 +328,8 @@ AGENTIC_FLASH_PROFILES = frozenset(
 def get_agentic_llm_model() -> str:
     """classify / rewrite / guard 模型，读取 config.toml → rag_qa.agentic_llm_model"""
     cfg = load_config().get("rag_qa", {}) or {}
-    model = str(cfg.get("agentic_llm_model", "qwen-flash")).strip()
-    return model or "qwen-flash"
+    model = str(cfg.get("agentic_llm_model", "qwen3.5-35b-a3b")).strip()
+    return model or "qwen3.5-35b-a3b"
 
 
 def get_intent_context_model() -> str:
@@ -340,12 +340,34 @@ def get_intent_context_model() -> str:
 
 
 def resolve_llm_model_for_profile(profile: str) -> str:
-    """按 prompt_runtime profile 选择模型：轻量路径用 flash，上下文用 turbo，其余用 llm_model"""
+    """按 prompt_runtime profile 选择模型：轻量路径用 agentic 模型，上下文用 turbo，其余用 llm_model"""
     if profile == "intent_context_classify":
         return get_intent_context_model()
+    if profile == "query_rewrite_classify":
+        return get_query_rewrite_classify_model()
+    if profile == "query_rewrite":
+        return get_query_rewrite_model()
     if profile in AGENTIC_FLASH_PROFILES:
         return get_agentic_llm_model()
     return _get_llm_model()
+
+
+def get_query_rewrite_classify_model() -> str:
+    """入站查询类型分类模型（默认 qwen-turbo）。"""
+    qr = load_config().get("query_rewrite", {}) or {}
+    model = str(qr.get("classify_model") or "").strip()
+    if model:
+        return model
+    return get_intent_context_model()
+
+
+def get_query_rewrite_model() -> str:
+    """入站分型改写模型（默认 qwen3.5-35b-a3b / agentic_llm_model）。"""
+    qr = load_config().get("query_rewrite", {}) or {}
+    model = str(qr.get("rewrite_model") or "").strip()
+    if model:
+        return model
+    return get_agentic_llm_model()
 
 
 def _format_prompt_template(template: str) -> str:
@@ -825,7 +847,7 @@ def apply_rewrite_decide_threshold(
 
 
 def rewrite_decide_query(question: str) -> RewriteDecideResult:
-    """单次 qwen-flash：判定是否改写 + 产出双轨问句（同响应）"""
+    """单次 qwen3.5-35b-a3b：判定是否改写 + 产出双轨问句（同响应）"""
     prompts = load_agentic_search_prompts()
     system = _resolve_agentic_system_prompt("rewrite_decide_prompt", compact=True)
     if not system.strip():
