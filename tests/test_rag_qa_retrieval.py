@@ -424,3 +424,44 @@ class TestSearchPipelineMocked:
              patch.object(rag_qa, "rerank", return_value=[]):
             _, trace = rag_qa.search("流量", use_bm25=False, return_trace=True)
         assert trace.bm25_results == []
+
+    def test_score_threshold_drops_low_rerank_not_pad_top_k(self, rag_qa, mini_persistence):
+        """Rerank 绝对门槛：低分切片丢弃，不凑满 top_k"""
+        q_vec = np.zeros(1024, dtype=np.float32)
+        q_vec[0] = 1.0
+        base_cfg = dict(rag_qa.get_rag_qa_config())
+        base_cfg.update(
+            {
+                "score_threshold": 0.35,
+                "parent_recall_enabled": False,
+                "default_store_id": "29800447",
+            }
+        )
+
+        def fake_rerank(query, candidates, top_k):
+            # 末位模拟低分噪声（如护发素 0.244）；前部高分保留
+            out = []
+            for i, (cid, meta) in enumerate(candidates[:top_k]):
+                score = 0.244 if i == len(candidates[:top_k]) - 1 else 0.90 - i * 0.01
+                out.append((cid, score, meta))
+            return out
+
+        with patch.object(rag_qa, "load_persistence", return_value=mini_persistence), \
+             patch.object(rag_qa, "generate_embedding", return_value=q_vec), \
+             patch.object(rag_qa, "rerank", side_effect=fake_rerank), \
+             patch.object(rag_qa, "get_rag_qa_config", return_value=base_cfg):
+            results = rag_qa.search(
+                "4月文具办公一级类目",
+                top_k=5,
+                retrieve_k=5,
+                store_id="29800447",
+                use_rerank=True,
+                use_bm25=False,
+            )
+        direct = [r for r in results if not r.is_parent_context]
+        assert direct
+        assert all(r.score >= 0.35 for r in direct)
+        assert all(r.score > 0.5 for r in direct)
+        # 低分噪声被丢弃后条数少于 top_k，不凑满
+        assert len(direct) < 5
+        assert len(direct) >= 1

@@ -2246,7 +2246,8 @@ def search(
     retrieve_k = retrieve_k or int(cfg.get("retrieve_k", 20))
     alpha = alpha if alpha is not None else float(cfg.get("hybrid_alpha", 0.5))
     store_id = store_id or cfg.get("default_store_id")
-    score_threshold = float(cfg.get("score_threshold", 0.0))
+    # 与 [agentic_search].rerank_threshold 对齐：低于门槛的切片不入证据（宁缺毋滥，不凑满 top_k）
+    score_threshold = float(cfg.get("score_threshold", 0.35))
     parent_enabled = _parse_bool(cfg.get("parent_recall_enabled", True))
     category = str(data_category or "").strip() or None
     domain = str(data_domain or "").strip() or None
@@ -2449,8 +2450,11 @@ def search(
 
         results: list[RetrievalResult] = []
         hit_ids: list[str] = []
+        dropped_by_threshold = 0
         for cid, rscore, meta in reranked:
+            # Rerank 绝对门槛：分数不足则丢弃，不为凑满 top_k 保留低相关切片
             if score_threshold > 0 and rscore < score_threshold:
+                dropped_by_threshold += 1
                 continue
             hybrid, v, b = score_lookup.get(cid, (0.0, 0.0, 0.0))
             hit_ids.append(cid)
@@ -2464,9 +2468,18 @@ def search(
                     hybrid_score=hybrid,
                 )
             )
+        if dropped_by_threshold:
+            logger.info(
+                "Rerank 绝对门槛过滤: threshold=%.3f, 丢弃 %d 条, 保留 %d 条（top_k 上限=%d）",
+                score_threshold,
+                dropped_by_threshold,
+                len(hit_ids),
+                top_k,
+            )
 
         parent_ids: list[str] = []
         with _measure_step(step_ms, "parent_recall"):
+            # 父块仅基于门槛过滤后的 hit_ids，避免低分噪声拖入错误父块
             if parent_enabled:
                 parent_ids = resolve_parent_chunks(hit_ids, metadata)
                 for pid in parent_ids:

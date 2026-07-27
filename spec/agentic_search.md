@@ -205,6 +205,8 @@ JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace �
 | top rerank < `rerank_threshold`（默认 0.35） | 不充分 |
 | 否则 | 充分，停止循环 |
 
+> 证据组装侧：`rag_qa.search` 的 `score_threshold`（默认 0.35）与本项对齐；低于门槛的切片不会进入证据（不凑满 `top_k`）。
+
 ### 3.3 停止条件与扩展
 
 - 充分性满足，或达到 `max_rag_attempts`（默认 3）
@@ -239,7 +241,7 @@ JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace �
 | `normalize_rewrite` | 补全空 query / 实体，写入 autofill notes |
 | `build_subtasks` | 双轨 SubTask 列表 |
 | `execute` | 并行/顺序 RAG+SQL |
-| `finalize` | fuse_evidence + format_search_trace |
+| `finalize` | fuse_evidence + 程序化汇总表注入 + format_search_trace |
 
 边：`confirm_intent` → `normalize_rewrite` → `build_subtasks`（`normalize_rewrite=false` 时跳过补全逻辑）。
 
@@ -255,6 +257,26 @@ JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace �
 | 否则 | 顺序执行 |
 
 `fuse_evidence()` / `merge_evidence()` 按子任务合并，标注 `[知识库]` / `[订单库]`。
+
+### 6.1 程序化汇总表（成文护栏）
+
+`finalize`（及 legacy 收口）在融合后调用 `inject_programmatic_evidence_table(context)`：
+
+1. 仅解析 `===参考片段` 块（**忽略** `===父块上下文`，避免一级类目汇总重复）
+2. 类目名优先 `二级类目`，否则 `一级类目`
+3. 解析片段内 Markdown `| 指标 | 值 |`；销售额键优先「实际销售额（元）」等，可回退「实付销售额」；无销售额则跳过该行
+4. 同类目保留首次出现
+5. 抽到 ≥1 行时，在 context **最前**注入：
+
+```text
+【程序化汇总表】…成文时必须原样粘贴…
+<table>
+<tr><th>二级类目</th><th>实际销售额（元）</th><th>总销量</th><th>实际销售额占比(%)</th></tr>
+…
+</table>
+```
+
+主 Agent 成文：开场 → **原样粘贴该 HTML 表** → 结论；禁止自填数字/自建同类表。
 
 ---
 
@@ -549,3 +571,5 @@ Gateway 与 CLI/Web 共用同一套 `agentic_search` 编排；主 Agent 系统�
 | 2026-07-24 | **data_domain**：SubTask/search 传递领域硬过滤；改写优先 `data_domain_rag_hints` |
 | 2026-07-24 | **rewrite_decide**：单次 qwen-flash 判定+双轨；confidence>90 用原问；取消 funnel_skip_rewrite |
 | 2026-07-27 | **类目汇总方案一**：强制 `商品分类销售` 域 + 关闭 BM25；Trace `category_aggregate_disable_bm25` |
+| 2026-07-27 | RAG 证据 `score_threshold` 与 `rerank_threshold` 对齐（0.35）：低分切片不入证据、不凑满 top_k |
+| 2026-07-27 | **程序化汇总表**：finalize 从参考片段抽类目→指标 HTML 表注入证据；主 Agent 原样粘贴成文 |

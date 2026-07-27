@@ -103,6 +103,33 @@ class TestAgent_C3_AntiHallucination:
             text = f.read()
         assert "反幻觉" in text
 
+    def test_fragment_aligned_table_rules(self):
+        """成文须禁止跨片段挪数字；有程序化汇总表须原样粘贴。"""
+        with (PROJECT_ROOT / "config" / "prompt.yaml").open(encoding="utf-8") as f:
+            text = f.read()
+        assert "跨片段" in text
+        assert "程序化汇总表" in text
+        assert "原样粘贴" in text
+        assert "未返回的指标" in text or "工具未返回" in text
+
+    def test_ops_evidence_prefix_forbids_cross_fragment(self):
+        agent_dir = str(AGENT_DIR)
+        if agent_dir not in sys.path:
+            sys.path.insert(0, agent_dir)
+        from dead_loop_detector import note_ops_evidence_from_tool_output
+
+        raw = (
+            "【Agentic Search 过程】intent=mixed\n"
+            "===参考片段===\n"
+            "## 胶带胶水\n实付销售额：330.24 | 销量：53 | 占比：0.3\n"
+            "## 办公用品\n实付销售额：519.07 | 销量：114 | 占比：0.47\n"
+        )
+        out = note_ops_evidence_from_tool_output(raw)
+        assert out.startswith("【检索充分】")
+        assert "跨片段" in out
+        assert "程序化汇总表" in out
+        assert "未返回" in out
+
 
 class TestAgent_C4_NoCotLeak:
     def test_sanitize_removes_step(self):

@@ -1754,6 +1754,137 @@ def _sanitize_sql_context(output: str) -> str:
     return scan_tool_result(sanitize_sql_result_text(output))
 
 
+# 程序化汇总表：优先列与销售额同义键
+_EVIDENCE_SALES_KEYS = (
+    "实际销售额（元）",
+    "实际销售额",
+    "实付销售额（元）",
+    "实付销售额",
+)
+_EVIDENCE_QTY_KEYS = ("总销量", "销量", "销售量")
+_EVIDENCE_SHARE_KEYS = (
+    "实际销售额占比(%)",
+    "实际销售额占比",
+    "实付销售额占比(%)",
+    "实付销售额占比",
+)
+_PROGRAMMATIC_TABLE_HEADER = (
+    "【程序化汇总表】以下 HTML 表已由系统从参考片段逐行抽取。"
+    "成文时必须原样粘贴该表，禁止改数字、禁止自建同类表、禁止用历史会话数字替换。"
+)
+
+
+def _split_reference_fragments(context: str) -> list[str]:
+    """按参考片段切块；忽略父块上下文。"""
+    text = str(context or "")
+    if "===参考片段" not in text:
+        return []
+    parts = re.split(r"(?=^===参考片段)", text, flags=re.M)
+    return [p.strip() for p in parts if p.strip().startswith("===参考片段")]
+
+
+def _extract_category_name(fragment: str) -> str:
+    """从片段标题或正文提取类目名（优先二级）。"""
+    m = re.search(r"二级类目[：:]\s*([^\s>|，,；;）)\]]+)", fragment)
+    if m:
+        return m.group(1).strip()
+    m = re.search(r"^##\s*二级类目[：:]\s*(.+)$", fragment, flags=re.M)
+    if m:
+        return m.group(1).strip()
+    m = re.search(r"一级类目[：:]\s*([^\s>|，,；;）)\]]+)", fragment)
+    if m:
+        return m.group(1).strip()
+    m = re.search(r"^#\s*一级类目[：:]\s*(.+)$", fragment, flags=re.M)
+    if m:
+        return m.group(1).strip()
+    return ""
+
+
+def _parse_metric_map(fragment: str) -> dict[str, str]:
+    """解析片段内 Markdown 指标表为 指标名→值。"""
+    metrics: dict[str, str] = {}
+    for line in str(fragment or "").splitlines():
+        s = line.strip()
+        if not s.startswith("|"):
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if len(cells) < 2:
+            continue
+        key, val = cells[0], cells[1]
+        if not key or key in ("指标", "------", "---"):
+            continue
+        if re.fullmatch(r"[:\-\s]+", key) or re.fullmatch(r"[:\-\s]+", val):
+            continue
+        if key not in metrics:
+            metrics[key] = val
+    return metrics
+
+
+def _pick_metric(metrics: dict[str, str], keys: tuple[str, ...]) -> str:
+    for k in keys:
+        if k in metrics and str(metrics[k]).strip():
+            return str(metrics[k]).strip()
+    return ""
+
+
+def extract_category_metric_rows(context: str) -> list[dict[str, str]]:
+    """从参考片段解析类目→指标行（忽略父块；同类目保留首次）。"""
+    rows: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for frag in _split_reference_fragments(context):
+        category = _extract_category_name(frag)
+        if not category or category in seen:
+            continue
+        metrics = _parse_metric_map(frag)
+        sales = _pick_metric(metrics, _EVIDENCE_SALES_KEYS)
+        if not sales:
+            continue
+        qty = _pick_metric(metrics, _EVIDENCE_QTY_KEYS)
+        share = _pick_metric(metrics, _EVIDENCE_SHARE_KEYS)
+        seen.add(category)
+        rows.append(
+            {
+                "category": category,
+                "sales": sales,
+                "qty": qty,
+                "share": share,
+            }
+        )
+    return rows
+
+
+def render_evidence_metric_html_table(rows: list[dict[str, str]]) -> str:
+    """将抽表结果拼成 HTML 表（固定列；缺销量/占比列则留空单元格）。"""
+    if not rows:
+        return ""
+    lines = [
+        "<table>",
+        "<tr><th>二级类目</th><th>实际销售额（元）</th><th>总销量</th><th>实际销售额占比(%)</th></tr>",
+    ]
+    for row in rows:
+        cat = str(row.get("category") or "").strip()
+        sales = str(row.get("sales") or "").strip()
+        qty = str(row.get("qty") or "").strip()
+        share = str(row.get("share") or "").strip()
+        lines.append(
+            f"<tr><td>{cat}</td><td>{sales}</td><td>{qty}</td><td>{share}</td></tr>"
+        )
+    lines.append("</table>")
+    return "\n".join(lines)
+
+
+def inject_programmatic_evidence_table(context: str) -> str:
+    """抽到 ≥1 行时在 context 最前注入【程序化汇总表】；否则原样返回。"""
+    text = str(context or "")
+    if text.lstrip().startswith("【程序化汇总表】"):
+        return text
+    rows = extract_category_metric_rows(text)
+    html = render_evidence_metric_html_table(rows)
+    if not html:
+        return text
+    return f"{_PROGRAMMATIC_TABLE_HEADER}\n\n{html}\n\n{text}"
+
+
 def fuse_evidence(sub_results: list[SubTaskResult]) -> tuple[str, str]:
     """方案二：按来源融合证据（与 merge_evidence 等价）"""
     return merge_evidence(sub_results)
@@ -2401,6 +2532,7 @@ def _node_finalize(state: SearchGraphState) -> SearchGraphState:
         }
 
     context, citations = fuse_evidence(sub_results)
+    context = inject_programmatic_evidence_table(context)
     trace_text = format_search_trace(trace)
 
     tool_output = _finalize_tool_output(trace_text, context, citations)
@@ -2659,6 +2791,7 @@ def agentic_search(
     trace.sub_results = sub_results
     trace.total_elapsed_ms = (time.perf_counter() - t0) * 1000
     context, citations = merge_evidence(sub_results)
+    context = inject_programmatic_evidence_table(context)
     trace_text = format_search_trace(trace)
     tool_output = _finalize_tool_output(trace_text, context, citations)
     pipeline_trace(

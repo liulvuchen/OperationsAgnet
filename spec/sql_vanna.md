@@ -10,7 +10,7 @@
 | 项目 | 说明 |
 | --- | --- |
 | 源文件 | [`data/sql/sql_vanna.py`](../data/sql/sql_vanna.py) |
-| 核心模式 | **方案 B：NL-SQL 样例库向量召回（few-shot）+ 静态紧凑 schema + MySQL 执行** |
+| 核心模式 | **方案 B few-shot + 方案 A Schema Linking（表卡/列卡向量召回 Top2 表）+ MySQL 执行** |
 | 配置 | [`config/config.toml`](../config/config.toml) → `[vanna_sql]`、`business_tables`；样例 [`config/sql_examples.yaml`](../config/sql_examples.yaml) |
 | 交互形式 | Web（Vanna Flask）/ CLI demo / Agent 工具 `query_operations_db` |
 
@@ -99,20 +99,37 @@
 
 ## 3. Prompt 与 SQL 生成规范
 
-### 3.1 紧凑 Prompt 策略（当前实现）
+### 3.1 Prompt 策略（Schema Linking + few-shot）
 
-问答阶段**不**向 LLM 注入完整 `CREATE TABLE` DDL，也不做 DDL/文档向量检索，以降低 token 消耗：
+问答阶段**不**向 LLM 注入完整 `CREATE TABLE` DDL：
 
 | 组成部分 | 来源 | 说明 |
 |----------|------|------|
 | 系统规则 | `build_sql_system_prompt()` | `-- language: SQL` + `sql_system_prompt` + `date_time_rules` |
-| 表字段说明 | `get_sql_prompt_schema()` | `prompt.yaml → sql_prompt_schema`（fallback：`table_documentation`） |
-| 召回文档（可选） | `doc_list` | 仅 `intermediate_sql` 二次推理时注入中间查询结果 |
-| 回复规范 | `get_sql_response_guidelines()` | LIMIT、反幻觉、intermediate_sql 规则 |
-| Few-shot | LanceDB 召回 | 最多 2 条 question-sql 对，按 question 去重 |
+| **Schema Linking**（默认开） | `build_linked_schema_for_question()` | 表卡+列卡向量粗排 → Rerank → Top2 表（含 JOIN 补全）→ 拼真实列名+注释+示例值 |
+| 紧凑 schema（仅 Linking 关闭） | `get_sql_prompt_schema()` | `prompt.yaml → sql_prompt_schema` |
+| 回复规范 | `get_sql_response_guidelines()` | LIMIT、反幻觉 |
+| Few-shot | LanceDB `sql` 表 | `max_sql_few_shot` 条 question-sql |
 | 用户问题 | 当前输入 | 最后一条 user 消息 |
 
-`MyVanna.generate_sql()` **重写**父类逻辑：仅调用 `get_similar_question_sql()`，`ddl_list=[]`、`doc_list=[]`。
+#### Schema Linking（方案 A）
+
+**离线**（`train` / `train-schema`）：
+
+1. 从 `information_schema` + 抽样示例值生成**表卡**与**列卡**自然语言文档。
+2. bge-m3 嵌入，写入 LanceDB 表 `schema_docs`（`data/sql/lancedb_data`）。
+3. 元数据：`doc_type=table|column`、`table_name`、`column_name`、`content_hash`。
+
+**在线**（`generate_sql` → `get_sql_prompt`）：
+
+1. 问句 embedding → `schema_docs` TopK（`schema_retrieve_k`，默认 10）。
+2. bge-reranker 精排（`schema_rerank_model`）。
+3. 按表聚合得分，取 `schema_rerank_top_tables`（默认 2）；**JOIN 补全**：售后/问题表出现或问句含退款/问题单时强制补 `order_product_item` 等。
+4. 将选中表的**全部列卡**（真实列名，禁止 `*`）拼进 Prompt；固定注入关联规则。
+
+配置键（`[vanna_sql]`）：`schema_link_enabled`、`schema_retrieve_k`、`schema_rerank_top_tables`、`schema_sample_values`、`schema_rerank_model`。
+
+`MyVanna.generate_sql()` 仅召回 SQL few-shot（`ddl_list=[]`、`doc_list=[]`）；schema 由 Linking 提供。
 
 ### 3.2 业务规则（两条路径均注入）
 
@@ -337,7 +354,8 @@ sequenceDiagram
 | 子命令 | 功能 | 示例 |
 |--------|------|------|
 | `web`（默认） | 启动 Vanna Web 界面 | `python data/sql/sql_vanna.py web` |
-| `train` | 手动全量训练向量库 | `python data/sql/sql_vanna.py train` |
+| `train` | 全量训练（DDL/文档/SQL 样例 + Schema Linking 索引） | `python data/sql/sql_vanna.py train` |
+| `train-schema` | 仅重建 Schema Linking 索引 | `python data/sql/sql_vanna.py train-schema` |
 | `demo` | CLI 示例查询（默认 demo 问题） | `python data/sql/sql_vanna.py demo` |
 
 ### 8.2 通用参数
@@ -767,7 +785,8 @@ Constrain Lint：禁止 LangChain SQL Agent 双路径（C4）；`run_sql` 执行
 | 2026-06-29 | `N_RESULTS_SQL=2`、`MAX_SQL_FEW_SHOT=2`；`query_database` 走 Vanna 原生链路 |
 | 2026-07-08 | §Harness 门禁：`run_sql` 前 `assert_readonly_sql`；C1～C6 注册 registry |
 | 2026-07-21 | **方案 B**：`sql_examples.yaml` ≥30 样例；问句嵌入；`n_results_sql`/`max_sql_few_shot` 配置化；约束扩展 C1～C9；TDD 红-绿-重构 |
+| 2026-07-27 | **方案 A Schema Linking**：表卡+列卡 → TopK → Rerank → Top2 表（JOIN 补全）拼进 Prompt；`train-schema` CLI |
 
 ---
 
-*文档版本：与 `data/sql/sql_vanna.py` 当前实现（方案 B）同步。*
+*文档版本：与 `data/sql/sql_vanna.py` 当前实现（方案 B + Schema Linking A）同步。*

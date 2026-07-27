@@ -336,8 +336,406 @@ def get_table_documentation() -> str:
 
 
 def get_sql_prompt_schema() -> str:
-    """SQL Prompt 紧凑表结构，替代完整 DDL"""
+    """SQL Prompt 紧凑表结构（Schema Linking 关闭时使用）"""
     return load_prompts().get("sql_prompt_schema", "").strip() or get_table_documentation()
+
+
+# ---------------------------------------------------------------------------
+# Schema Linking（方案 A）：表卡+列卡离线索引 → TopK → Rerank → Top2 表
+# ---------------------------------------------------------------------------
+
+SCHEMA_DOCS_TABLE = "schema_docs"
+
+# 表级业务含义（写入表卡）
+SCHEMA_TABLE_MEANINGS: dict[str, str] = {
+    "order_product_item": (
+        "订单商品明细，一单多商品行；查订单量、销量、实付销售额、城市、商品类目时用此表"
+    ),
+    "order_after_sales": "售后与退款明细；退款原因、退款成功金额、售后类型",
+    "order_problem": "问题订单；商家服务问题描述、问题单退款、是否平台介入",
+    "data_import_log": "CSV 导入日志；查导入文件路径、表名与行数",
+}
+
+# 关键列业务含义（补充 COMMENT / 示例）
+SCHEMA_COLUMN_MEANINGS: dict[tuple[str, str], str] = {
+    ("order_product_item", "order_no"): "订单号，关联售后/问题单的主键",
+    ("order_product_item", "order_date"): "订单日期 DATE，按日/月筛选用此列",
+    ("order_product_item", "product_category"): (
+        "商品类目路径；一级类目过滤用 LIKE '一级类目>%'，勿编造 product_category_level1"
+    ),
+    ("order_product_item", "product_name"): "商品名称",
+    ("order_product_item", "product_qty"): "商品销量/件数",
+    ("order_product_item", "product_actual_sales"): "商品实付销售额（元）",
+    ("order_product_item", "store_city"): "门店城市",
+    ("order_product_item", "store_id"): "店铺ID",
+    ("order_after_sales", "display_order_no"): "售后侧订单号，对应 p.order_no",
+    ("order_after_sales", "refund_reason"): "退款原因",
+    ("order_after_sales", "refund_success_amount"): "退款成功金额",
+    ("order_problem", "merchant_service_issue"): "商家服务问题描述",
+    ("order_problem", "refund_amount"): "问题单退款金额",
+    ("data_import_log", "table_name"): "导入目标表名",
+    ("data_import_log", "row_count"): "导入行数",
+}
+
+SCHEMA_JOIN_RULES = (
+    "关联：order_product_item.order_no = order_after_sales.display_order_no；"
+    "order_product_item.order_no = order_problem.order_no；推荐别名 p/a/pr"
+)
+
+_schema_reranker = None
+
+
+def is_schema_link_enabled() -> bool:
+    """是否启用 Schema Linking，读取 [vanna_sql].schema_link_enabled"""
+    return _parse_bool(get_vanna_sql_config().get("schema_link_enabled", True))
+
+
+def get_schema_retrieve_k() -> int:
+    """Schema 粗排 TopK"""
+    return int(get_vanna_sql_config().get("schema_retrieve_k", 10))
+
+
+def get_schema_rerank_top_tables() -> int:
+    """精排后保留表数上限（JOIN 补全后可超过）"""
+    return int(get_vanna_sql_config().get("schema_rerank_top_tables", 2))
+
+
+def get_schema_sample_values() -> int:
+    """每列抽样示例值个数"""
+    return int(get_vanna_sql_config().get("schema_sample_values", 3))
+
+
+def get_schema_rerank_model() -> str:
+    """Schema Rerank 模型路径，须在 [vanna_sql].schema_rerank_model 配置"""
+    path = str(get_vanna_sql_config().get("schema_rerank_model") or "").strip()
+    if not path:
+        raise ValueError("缺少 [vanna_sql].schema_rerank_model，无法做 Schema Linking 精排")
+    return path
+
+
+def _safe_sql_ident(name: str) -> str:
+    """校验表/列标识符，防止拼接 SQL 注入"""
+    text = str(name or "").strip()
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", text):
+        raise ValueError(f"非法 SQL 标识符: {name}")
+    return text
+
+
+def get_schema_reranker():
+    """懒加载 Schema Linking 用 CrossEncoder"""
+    global _schema_reranker
+    if _schema_reranker is None:
+        from sentence_transformers import CrossEncoder
+
+        _schema_reranker = CrossEncoder(get_schema_rerank_model())
+    return _schema_reranker
+
+
+def fetch_schema_column_meta(conn: Any) -> list[dict[str, str]]:
+    """从 information_schema 读取白名单表的列元数据"""
+    tables = get_business_tables()
+    database = get_mysql_connection_params()["database"]
+    placeholders = ", ".join(["%s"] * len(tables))
+    sql = (
+        "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_COMMENT "
+        "FROM information_schema.COLUMNS "
+        f"WHERE TABLE_SCHEMA = %s AND TABLE_NAME IN ({placeholders}) "
+        "ORDER BY TABLE_NAME, ORDINAL_POSITION"
+    )
+    rows_out: list[dict[str, str]] = []
+    with conn.cursor() as cursor:
+        cursor.execute(sql, [database, *tables])
+        rows = cursor.fetchall()
+    for row in rows:
+        if isinstance(row, dict):
+            table = str(row.get("TABLE_NAME") or "")
+            column = str(row.get("COLUMN_NAME") or "")
+            data_type = str(row.get("DATA_TYPE") or "")
+            comment = str(row.get("COLUMN_COMMENT") or "")
+        else:
+            table, column, data_type, comment = (
+                str(row[0]),
+                str(row[1]),
+                str(row[2]),
+                str(row[3] or ""),
+            )
+        rows_out.append(
+            {
+                "table_name": table,
+                "column_name": column,
+                "data_type": data_type,
+                "column_comment": comment,
+            }
+        )
+    return rows_out
+
+
+def fetch_column_sample_values(
+    conn: Any,
+    table_name: str,
+    column_name: str,
+    limit: int,
+) -> list[str]:
+    """抽样列非空示例值"""
+    table = _safe_sql_ident(table_name)
+    column = _safe_sql_ident(column_name)
+    n = max(1, int(limit))
+    sql = (
+        f"SELECT DISTINCT `{column}` AS v FROM `{table}` "
+        f"WHERE `{column}` IS NOT NULL AND CAST(`{column}` AS CHAR) <> '' "
+        f"LIMIT {n}"
+    )
+    values: list[str] = []
+    with conn.cursor() as cursor:
+        cursor.execute(sql)
+        rows = cursor.fetchall()
+    for row in rows:
+        if isinstance(row, dict):
+            raw = row.get("v")
+        else:
+            raw = row[0]
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if text:
+            values.append(text[:80])
+    return values
+
+
+def _content_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def build_schema_doc_records(conn: Any) -> list[dict[str, Any]]:
+    """离线生成表卡 + 列卡文档记录（尚未嵌入）"""
+    sample_n = get_schema_sample_values()
+    meta_rows = fetch_schema_column_meta(conn)
+    by_table: dict[str, list[dict[str, str]]] = {}
+    for row in meta_rows:
+        by_table.setdefault(row["table_name"], []).append(row)
+
+    records: list[dict[str, Any]] = []
+    for table_name, cols in by_table.items():
+        meaning = SCHEMA_TABLE_MEANINGS.get(
+            table_name, f"业务表 {table_name}"
+        )
+        col_names = ", ".join(c["column_name"] for c in cols)
+        table_text = (
+            f"表 {table_name}：{meaning}。"
+            f"字段列表：{col_names}。"
+            f"{SCHEMA_JOIN_RULES}。"
+        )
+        records.append(
+            {
+                "id": deterministic_uuid(f"schema-table-{table_name}")[:36],
+                "doc_type": "table",
+                "table_name": table_name,
+                "column_name": "",
+                "text": table_text,
+                "content_hash": _content_hash(table_text),
+            }
+        )
+        for col in cols:
+            column_name = col["column_name"]
+            samples = fetch_column_sample_values(
+                conn, table_name, column_name, sample_n
+            )
+            sample_part = "；".join(samples) if samples else "无"
+            biz = SCHEMA_COLUMN_MEANINGS.get((table_name, column_name), "")
+            comment = col["column_comment"] or "无"
+            col_text = (
+                f"列 {table_name}.{column_name}：类型 {col['data_type']}。"
+                f"注释：{comment}。"
+                f"示例值：{sample_part}。"
+            )
+            if biz:
+                col_text += f"业务含义：{biz}。"
+            records.append(
+                {
+                    "id": deterministic_uuid(
+                        f"schema-col-{table_name}-{column_name}"
+                    )[:36],
+                    "doc_type": "column",
+                    "table_name": table_name,
+                    "column_name": column_name,
+                    "text": col_text,
+                    "content_hash": _content_hash(col_text),
+                }
+            )
+    return records
+
+
+def clear_schema_docs_table(vn: "MyVanna") -> None:
+    """清空 Schema Linking 向量表"""
+    if SCHEMA_DOCS_TABLE in vn._list_table_names():
+        vn.db.drop_table(SCHEMA_DOCS_TABLE)
+
+
+def train_schema_index(vn: "MyVanna", conn: Any | None = None) -> int:
+    """离线训练 Schema Linking 索引（表卡+列卡写入 LanceDB schema_docs）"""
+    own_conn = False
+    if conn is None:
+        mysql = get_mysql_connection_params()
+        conn = pymysql.connect(
+            host=mysql["host"],
+            port=mysql["port"],
+            user=mysql["user"],
+            password=mysql["password"],
+            database=mysql["database"],
+            charset="utf8mb4",
+            cursorclass=pymysql.cursors.DictCursor,
+        )
+        own_conn = True
+    try:
+        records = build_schema_doc_records(conn)
+        clear_schema_docs_table(vn)
+        for rec in records:
+            vector = vn.generate_embedding(rec["text"])
+            payload = {
+                "id": rec["id"],
+                "doc_type": rec["doc_type"],
+                "table_name": rec["table_name"],
+                "column_name": rec["column_name"],
+                "text": rec["text"],
+                "content_hash": rec["content_hash"],
+                "vector": vector,
+            }
+            vn._upsert_record(SCHEMA_DOCS_TABLE, payload)
+        print(f"Schema Linking 索引完成，共 {len(records)} 条（表卡+列卡）")
+        return len(records)
+    finally:
+        if own_conn and conn is not None:
+            conn.close()
+
+
+def load_all_schema_docs(vn: "MyVanna") -> list[dict[str, Any]]:
+    """读取全部 schema_docs 记录"""
+    if SCHEMA_DOCS_TABLE not in vn._list_table_names():
+        return []
+    df = vn.db.open_table(SCHEMA_DOCS_TABLE).to_pandas()
+    if df.empty:
+        return []
+    return [row for row in df.to_dict(orient="records") if row.get("id") != "_init"]
+
+
+def search_schema_docs(
+    vn: "MyVanna",
+    question: str,
+    retrieve_k: int | None = None,
+) -> list[dict[str, Any]]:
+    """问句向量粗排 Schema 文档"""
+    k = retrieve_k if retrieve_k is not None else get_schema_retrieve_k()
+    rows = vn._search_table(SCHEMA_DOCS_TABLE, question, k)
+    return rows
+
+
+def rerank_schema_docs(
+    question: str,
+    docs: list[dict[str, Any]],
+) -> list[tuple[dict[str, Any], float]]:
+    """CrossEncoder 精排 Schema 文档"""
+    if not docs:
+        return []
+    model = get_schema_reranker()
+    pairs = [(question, str(d.get("text") or "")) for d in docs]
+    scores = model.predict(pairs)
+    ranked = list(zip(docs, [float(s) for s in scores]))
+    ranked.sort(key=lambda x: x[1], reverse=True)
+    return ranked
+
+
+def apply_schema_join_completion(tables: list[str], question: str) -> list[str]:
+    """JOIN 强制补全：售后/问题表出现时补上商品主表"""
+    selected: list[str] = []
+    for name in tables:
+        if name and name not in selected:
+            selected.append(name)
+    q = question or ""
+    needs_fact = any(
+        t in ("order_after_sales", "order_problem") for t in selected
+    ) or any(k in q for k in ("退款", "售后", "问题单", "问题订单"))
+    if needs_fact and "order_product_item" not in selected:
+        selected.insert(0, "order_product_item")
+    # 问句含售后但 Top 未命中时补售后表
+    if any(k in q for k in ("退款", "售后")) and "order_after_sales" not in selected:
+        selected.append("order_after_sales")
+    if any(k in q for k in ("问题单", "问题订单")) and "order_problem" not in selected:
+        selected.append("order_problem")
+    return selected
+
+
+def aggregate_top_tables(
+    ranked_docs: list[tuple[dict[str, Any], float]],
+    *,
+    top_n: int,
+    question: str,
+) -> list[str]:
+    """按表聚合精排分，取 TopN 表并做 JOIN 补全"""
+    table_scores: dict[str, float] = {}
+    for doc, score in ranked_docs:
+        table = str(doc.get("table_name") or "").strip()
+        if not table:
+            continue
+        prev = table_scores.get(table)
+        if prev is None or score > prev:
+            table_scores[table] = score
+    ordered = sorted(table_scores.items(), key=lambda x: x[1], reverse=True)
+    selected = [name for name, _ in ordered[: max(1, int(top_n))]]
+    return apply_schema_join_completion(selected, question)
+
+
+def format_linked_schema_prompt(
+    selected_tables: list[str],
+    all_docs: list[dict[str, Any]],
+) -> str:
+    """将选中表的完整列清单拼成 Prompt 块（真实列名，禁止通配）"""
+    lines: list[str] = [
+        "仅允许使用下列表与列名生成 SQL；禁止编造未列出的字段（如 product_category_level1）。",
+    ]
+    docs_by_table: dict[str, list[dict[str, Any]]] = {}
+    for doc in all_docs:
+        docs_by_table.setdefault(str(doc.get("table_name") or ""), []).append(doc)
+
+    for table in selected_tables:
+        meaning = SCHEMA_TABLE_MEANINGS.get(table, table)
+        lines.append(f"【{table}】{meaning}")
+        col_docs = [
+            d
+            for d in docs_by_table.get(table, [])
+            if str(d.get("doc_type") or "") == "column"
+        ]
+        col_docs.sort(key=lambda d: str(d.get("column_name") or ""))
+        for d in col_docs:
+            text = str(d.get("text") or "").strip()
+            if text:
+                lines.append(f"- {text}")
+    lines.append(f"===表关联===\n{SCHEMA_JOIN_RULES}")
+    return "\n".join(lines)
+
+
+def build_linked_schema_for_question(vn: "MyVanna", question: str) -> str:
+    """在线 Schema Linking：粗排→精排→Top表→完整列清单"""
+    if SCHEMA_DOCS_TABLE not in vn._list_table_names():
+        raise RuntimeError(
+            "Schema Linking 索引未建立，请先执行: "
+            "python data/sql/sql_vanna.py train-schema"
+        )
+    retrieved = search_schema_docs(vn, question)
+    if not retrieved:
+        raise RuntimeError("Schema Linking 粗排无结果，请检查 schema_docs 索引")
+    ranked = rerank_schema_docs(question, retrieved)
+    tables = aggregate_top_tables(
+        ranked,
+        top_n=get_schema_rerank_top_tables(),
+        question=question,
+    )
+    all_docs = load_all_schema_docs(vn)
+    linked = format_linked_schema_prompt(tables, all_docs)
+    print(
+        f"Schema Linking: retrieve={len(retrieved)}, "
+        f"tables={tables}, prompt_chars={len(linked)}"
+    )
+    return linked
 
 
 def get_sql_response_guidelines() -> str:
@@ -835,13 +1233,17 @@ class MyVanna(LanceDB_VectorStore, OpenAI_Chat):
         doc_list: list,
         **kwargs,
     ):
-        """紧凑 Prompt：系统规则 + 表字段说明 + 少量 few-shot，不注入完整 DDL"""
+        """系统规则 + Schema Linking（或紧凑 schema）+ few-shot，不注入完整 DDL"""
         if initial_prompt is None:
             initial_prompt = build_sql_system_prompt(compact=True)
 
-        schema = get_sql_prompt_schema()
-        if schema:
-            initial_prompt += f"\n===表字段说明\n{schema}\n"
+        if is_schema_link_enabled():
+            linked = build_linked_schema_for_question(self, question)
+            initial_prompt += f"\n===Schema Linking（仅下列表/列可用）\n{linked}\n"
+        else:
+            schema = get_sql_prompt_schema()
+            if schema:
+                initial_prompt += f"\n===表字段说明\n{schema}\n"
 
         if doc_list:
             initial_prompt = self.add_documentation_to_prompt(
@@ -874,7 +1276,8 @@ class MyVanna(LanceDB_VectorStore, OpenAI_Chat):
                 for m in message_log
             )
         )
-        print(f"SQL Prompt 约 {approx_tokens} tokens（紧凑模式，未含完整 DDL）")
+        mode = "Schema Linking" if is_schema_link_enabled() else "紧凑 schema"
+        print(f"SQL Prompt 约 {approx_tokens} tokens（{mode}，未含完整 DDL）")
 
         return message_log
 
@@ -1277,7 +1680,7 @@ def is_training_stale(vn: MyVanna) -> bool:
 
 
 def train_vanna(vn: MyVanna) -> None:
-    """训练 Vanna：同步业务表 DDL、业务文档与 SQL 样例"""
+    """训练 Vanna：同步业务表 DDL、业务文档、SQL 样例与 Schema Linking 索引"""
     mysql = get_mysql_connection_params()
     ddls = fetch_table_ddls(
         mysql["host"],
@@ -1302,6 +1705,9 @@ def train_vanna(vn: MyVanna) -> None:
     print(f"训练完成，共 {len(training_data)} 条训练数据")
     print(training_data[["training_data_type", "content"]].head(10))
 
+    if is_schema_link_enabled():
+        train_schema_index(vn)
+
 
 def ensure_trained(vn: MyVanna) -> None:
     """向量库无数据或与业务表不一致时自动重新训练"""
@@ -1311,7 +1717,9 @@ def ensure_trained(vn: MyVanna) -> None:
     else:
         training_data = vn.get_training_data()
         print(f"已加载 {len(training_data)} 条训练数据")
-
+    if is_schema_link_enabled() and SCHEMA_DOCS_TABLE not in vn._list_table_names():
+        print("Schema Linking 索引缺失，开始构建...")
+        train_schema_index(vn)
 
 def run_web_ui(vn: MyVanna, host: str = "0.0.0.0", port: int = 8084) -> None:
     """启动 Vanna Web 界面"""
@@ -1466,8 +1874,8 @@ if __name__ == "__main__":
         "command",
         nargs="?",
         default="web",
-        choices=["web", "train", "demo"],
-        help="web=启动Web界面(默认), train=训练向量库, demo=命令行示例查询",
+        choices=["web", "train", "train-schema", "demo"],
+        help="web=启动Web界面(默认), train=训练向量库, train-schema=仅Schema Linking索引, demo=命令行示例查询",
     )
     parser.add_argument("--host", default="0.0.0.0", help="Web 服务监听地址")
     parser.add_argument("--port", type=int, default=8084, help="Web 服务端口")
@@ -1477,6 +1885,8 @@ if __name__ == "__main__":
 
     if args.command == "train":
         train_vanna(vanna)
+    elif args.command == "train-schema":
+        train_schema_index(vanna)
     elif args.command == "web":
         ensure_trained(vanna)
         run_web_ui(vanna, host=args.host, port=args.port)

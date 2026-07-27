@@ -47,7 +47,8 @@ build_stages = [
     "美团/流量数据",
     "美团/商品列表.xlsx",
 ]
-score_threshold = 0.0
+# Rerank 证据绝对门槛（与 [agentic_search].rerank_threshold 对齐）；低于此分不入证据，top_k 为上限而非凑满
+score_threshold = 0.35
 max_context_tokens = 6000
 parent_recall_enabled = true
 # LLM（AGICTO 接口）；凭证从环境变量读取，与 at/DEV_AGI进行LLM请求.py 一致
@@ -88,6 +89,7 @@ max_sql_attempts = 1
 sql_column_refine_attempts = 1
 max_planner_calls = 2
 rerank_threshold = 0.35
+# 与 [rag_qa].score_threshold 对齐：充分性看 top1；证据组装丢弃低于该分的切片
 top_k = 5
 retrieve_k = 20
 top_k_boost = 8
@@ -121,6 +123,12 @@ sql_enable_thinking = false
 # 方案 B：LanceDB sql 表召回条数 / Prompt few-shot 上限
 n_results_sql = 4
 max_sql_few_shot = 4
+# 方案 A：Schema Linking（表卡+列卡 → TopK → Rerank → Top2 表拼进 Prompt）
+schema_link_enabled = true
+schema_retrieve_k = 10
+schema_rerank_top_tables = 2
+schema_sample_values = 3
+schema_rerank_model = "D:/dev/models/BAAI/bge-reranker-base"
 # AGICTO 接口；凭证从环境变量读取，与 at/DEV_AGI进行LLM请求.py 一致
 # DEV_AGI_API_KEY、DEV_AGI_URL
 

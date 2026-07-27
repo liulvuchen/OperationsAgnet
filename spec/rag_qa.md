@@ -679,9 +679,9 @@ sequenceDiagram
 4. **向量召回日志**：控制台以表格打印 Query、来源、位置、日期范围、切片预览与 **similarity（内积/余弦）**。
 5. **BM25 路**：`jieba.lcut(question)` → BM25.get_scores → 取 top `retrieve_k` → 同样可按门店 / `data_category` / `data_domain` 过滤。
 6. **融合**：两路候选并集去重；各分数 min-max 归一化；`hybrid_score = alpha * vec + (1-alpha) * bm25`；按 hybrid_score 降序。
-7. **Rerank**：对融合后的候选（最多 `retrieve_k` 条）逐对 `(question, chunk.text)` 调用 bge-reranker 打分；按 rerank 分数取 top_k。
-8. **父块召回**：对 top_k 中 `parent_chunk_id` 非空的 MD 块，从 metadata 取父块（及祖先链）text 追加到上下文，去重。
-9. 过滤 rerank 分数低于 `score_threshold` 的 chunk（可选，默认不启用）。
+7. **Rerank**：对融合后的候选（最多 `retrieve_k` 条）逐对 `(question, chunk.text)` 调用 bge-reranker 打分；按 rerank 分数取至多 `top_k`。
+8. **Rerank 绝对门槛**：丢弃 `rerank_score < score_threshold` 的切片（默认 `0.35`，与 `[agentic_search].rerank_threshold` 对齐）。`top_k` 为**上限**而非凑满配额；源数据不足时宁缺毋滥，禁止用低分噪声补位。
+9. **父块召回**：仅对门槛过滤后的 hit 取 `parent_chunk_id` 非空的 MD 块，从 metadata 取父块（及祖先链）追加上下文，去重。
 10. 返回 `List[RetrievalResult]`。
 
 **`data_category` 过滤**：`filter_by_data_category(chunk_ids, metadata, cat)` 要求 `metadata[cid].data_category` 与入参完全相等（商品/服务/交易/流量）。**仅类别**过滤后向量路为空时可回退全库召回（日志 WARN）。
@@ -811,7 +811,8 @@ Query: 4月流量转化情况
 ...
 ```
 
-- 默认 `top_k = 5`（Rerank 后保留数），`retrieve_k = 20`（混合检索候选数）。
+- 默认 `top_k = 5`（Rerank 后**最多**保留数，经 `score_threshold` 过滤后可少于 top_k），`retrieve_k = 20`（混合检索候选数）。
+- `score_threshold` 默认 `0.35`（与 `[agentic_search].rerank_threshold` 对齐）：低于门槛的切片不入证据，不为凑满配额补低分片。
 - 父块上下文不计入 top_k，但占用 token 预算。
 - 总上下文 token 上限建议 6000（预留 generation 空间），超出时从低分 chunk 开始截断（父块上下文优先保留）。
 
@@ -1036,7 +1037,8 @@ rag_qa:
     - "美团/商品列表.xlsx"
 
   # 检索与问答
-  score_threshold: 0.0            # 0 表示不过滤
+  # Rerank 证据绝对门槛（与 [agentic_search].rerank_threshold 对齐）；低于此分不入证据
+  score_threshold: 0.35
   max_context_tokens: 6000
   parent_recall_enabled: true     # MD 父块召回开关
 
@@ -1402,6 +1404,7 @@ python data/rag/rag_qa.py eval --verbose       # 检索指标报告（§16.7）
 | 2026-07-23 | **分类∩时间子集内检索**：`build_allowed_chunk_ids` + `search_*_in_allowed`；默认 `time_fallback_relax_category=false` 禁止错月回退 |
 | 2026-07-24 | **data_domain 领域硬过滤**：路径推断 8 类领域；检索 `category∩domain∩time`；意图层 `infer_data_domain` + SubTask 传递；`backfill-domain` CLI |
 | 2026-07-27 | **类目汇总方案一**：意图强制 `商品分类销售`；SubTask `disable_bm25` 防 CSV 翻盘 |
+| 2026-07-27 | **Rerank 绝对门槛**：`score_threshold=0.35`（对齐 `rerank_threshold`）；低于门槛不入证据、不凑满 top_k；父块仅基于过滤后 hit |
 
 
 ---

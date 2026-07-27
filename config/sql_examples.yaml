@@ -86,6 +86,15 @@ pairs:
       WHERE order_date BETWEEN '2026-07-01' AND '2026-07-31'
       GROUP BY order_date
       ORDER BY order_date
+  - intent: daily_orders
+    question: 4月文具办公一级类目的销售订单与实付销售额
+    sql: |
+      SELECT
+          SUM(product_qty) AS total_quantity,
+          SUM(product_actual_sales) AS total_actual_sales
+      FROM order_product_item
+      WHERE order_date BETWEEN '2026-04-01' AND '2026-04-30'
+        AND product_category LIKE '文具办公>%'
 
   # --- refund ---
   - intent: refund
