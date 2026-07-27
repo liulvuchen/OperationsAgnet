@@ -343,6 +343,7 @@ sequenceDiagram
 | 群聊按人隔离 | `dingtalk_busy_scope_key` | `group_user_isolation = true` |
 | 动态 ETA | `estimate_dingtalk_query_seconds` | `prompt.yaml` → `dingtalk_busy_eta_seconds` |
 | 群聊引用回复 | `_patch_dingtalk_channel_group_quote_reply` | `dingtalk_group_quote_*` 模板 |
+| Markdown title | `_send_markdown_text` 补丁 | 正文首行（fallback「回复」），替代 Nanobot Reply |
 | 阶段进度（方案二） | `dingtalk_progress_set_stage` / `finalize` | `progress_enabled`；文案 `dingtalk_progress` |
 
 **阶段进度**（单条气泡，发新撤旧；终态只留纯答案）：
@@ -697,6 +698,7 @@ python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 | 2026-07-24 | 进度文案去掉「预计约 N 秒」，仅保留阶段描述 |
 | 2026-07-27 | C3/成文：多片段制表须同行同片段抄录数字；【检索充分】前缀与 anti_hallucination_rules 同步禁跨片段挪数、禁臆造未返回指标 |
 | 2026-07-27 | C3：【程序化汇总表】须原样粘贴；成文开场+粘贴表+结论，禁止自填数字 |
+| 2026-07-27 | 钉钉 Markdown title：用正文首行替代框架默认 Nanobot Reply（会话列表预览） |
 
 ---
 

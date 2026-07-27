@@ -1339,7 +1339,26 @@ async def _dingtalk_busy_reply_if_active(agent: Any, msg: Any, effective_key: st
     return True
 
 
-def _patch_dingtalk_channel_group_quote_reply() -> Any:
+def _dingtalk_markdown_title(content: str, *, default: str = "回复") -> str:
+    """钉钉 sampleMarkdown 的 title（会话列表预览）；避免框架默认 Nanobot Reply。"""
+    import re
+
+    for raw in str(content or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith(">"):
+            line = line.lstrip(">").strip()
+        if not line:
+            continue
+        # 去掉简单 markdown 标记，取首行作预览
+        line = re.sub(r"[*_`#]+", "", line).strip()
+        if line:
+            return line[:40]
+    return default
+
+
+def _patch_dingtalk_channel_group_quote_reply() -> tuple[Any, Any, Any]:
     """钉钉群聊出站：引用回复 + 进度发送/撤回（返回 processQueryKey）"""
     import json
     from dataclasses import replace
@@ -1349,10 +1368,22 @@ def _patch_dingtalk_channel_group_quote_reply() -> Any:
 
     original_send = DingTalkChannel.send
     original_start = DingTalkChannel.start
+    original_send_markdown = DingTalkChannel._send_markdown_text
 
     async def _start_and_register(self: Any) -> None:
         agent_tools.register_dingtalk_channel(self)
         await original_start(self)
+
+    async def _send_markdown_text_with_title(
+        self: Any, token: str, chat_id: str, content: str
+    ) -> bool:
+        """正式回复 Markdown：title 用正文首行，会话列表不再显示 Nanobot Reply"""
+        return await self._send_batch_message(
+            token,
+            chat_id,
+            "sampleMarkdown",
+            {"text": content, "title": _dingtalk_markdown_title(content)},
+        )
 
     async def _send_batch_message_returning_key(
         self: Any,
@@ -1524,9 +1555,10 @@ def _patch_dingtalk_channel_group_quote_reply() -> Any:
 
     DingTalkChannel.start = _start_and_register  # type: ignore[method-assign]
     DingTalkChannel.send = _send_with_group_quote  # type: ignore[method-assign]
+    DingTalkChannel._send_markdown_text = _send_markdown_text_with_title  # type: ignore[method-assign]
     DingTalkChannel.send_markdown_returning_key = send_markdown_returning_key  # type: ignore[method-assign]
     DingTalkChannel.recall_robot_messages = recall_robot_messages  # type: ignore[method-assign]
-    return original_send, original_start
+    return original_send, original_start, original_send_markdown
 
 
 def _extract_dingtalk_process_query_key(payload: dict[str, Any]) -> str | None:
@@ -1905,7 +1937,9 @@ def run_gateway(
 
     AgentLoop.from_config = _from_config_with_operations_tools  # type: ignore[method-assign]
     original_dispatch, original_run = _patch_agent_loop_for_dingtalk_single_turn()
-    original_dingtalk_send, original_dingtalk_start = _patch_dingtalk_channel_group_quote_reply()
+    original_dingtalk_send, original_dingtalk_start, original_dingtalk_markdown = (
+        _patch_dingtalk_channel_group_quote_reply()
+    )
     from nanobot_config import is_log_qa_enabled
 
     original_publish_inbound: Any = None
@@ -1928,6 +1962,7 @@ def run_gateway(
             MessageBus.publish_outbound = original_publish_outbound  # type: ignore[method-assign]
         DingTalkChannel.send = original_dingtalk_send  # type: ignore[method-assign]
         DingTalkChannel.start = original_dingtalk_start  # type: ignore[method-assign]
+        DingTalkChannel._send_markdown_text = original_dingtalk_markdown  # type: ignore[method-assign]
         for attr in ("send_markdown_returning_key", "recall_robot_messages"):
             if hasattr(DingTalkChannel, attr):
                 delattr(DingTalkChannel, attr)
