@@ -86,8 +86,25 @@
 | `intent_override:colloquial_mixed` | 口语双问 → mixed |
 | `intent_override:data_category_mixed:{cat}` | 商品/服务/交易/流量信号 → 固定 mixed（禁止 rule_wins 吞掉 RAG） |
 | `funnel_data_category_mixed:{cat}` | 漏斗层已标类别 MIXED（Trace） |
+| `category_aggregate_disable_bm25` | 类目汇总意图：RAG 子任务关闭 BM25 |
+| `data_domain:商品分类销售` | 类目汇总强制领域 |
+| `rag_query_sanitize:category_aggregate_domain` | 将误写的「商品销售」路径纠正为「商品分类销售」 |
 
 配置：`config.toml` → `normalize_rewrite = true`
+
+### 2.0.1 类目汇总 → 商品分类销售（方案一）
+
+一级/二级/任意层级**类目销售汇总**问句（非 SKU/条码主诉求）：
+
+| 项 | 行为 |
+| --- | --- |
+| 判定 | `intent_rules.is_category_sales_aggregate`（`category_sales_aggregate_markers` / 类目+指标 / 领域=商品分类销售） |
+| 领域 | `resolve_rag_data_domain` → 强制 `商品分类销售`（配置 `category_aggregate_force_domain`） |
+| 路径提示 | `build_category_dual_queries` 写入「商品数据 商品分类销售」，纠正误带的「商品销售」 |
+| BM25 | SubTask.`disable_bm25=true`（配置 `category_aggregate_disable_bm25`）；重试轮次也不开 BM25 |
+| 目的 | 避免商品热销 CSV 在 BM25+Rerank 翻盘，挤掉分类热销榜 MD |
+
+配置：`[agentic_search] category_aggregate_force_domain=true`，`category_aggregate_disable_bm25=true`。
 
 ### 2.1 RewriteDecide / StructuredRewrite 契约
 
@@ -531,3 +548,4 @@ Gateway 与 CLI/Web 共用同一套 `agentic_search` 编排；主 Agent 系统�
 | 2026-07-23 | RAG 检索改为分类∩时间子集内召回；默认不回退仅类别（防错月） |
 | 2026-07-24 | **data_domain**：SubTask/search 传递领域硬过滤；改写优先 `data_domain_rag_hints` |
 | 2026-07-24 | **rewrite_decide**：单次 qwen-flash 判定+双轨；confidence>90 用原问；取消 funnel_skip_rewrite |
+| 2026-07-27 | **类目汇总方案一**：强制 `商品分类销售` 域 + 关闭 BM25；Trace `category_aggregate_disable_bm25` |

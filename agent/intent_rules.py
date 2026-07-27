@@ -259,6 +259,62 @@ def data_domain_rag_hints() -> dict[str, str]:
     return {str(k).strip(): str(v).strip() for k, v in raw.items() if str(k).strip()}
 
 
+def category_sales_aggregate_markers() -> tuple[str, ...]:
+    """类目汇总强触发词"""
+    return _as_tuple(layer2().get("category_sales_aggregate_markers"))
+
+
+def category_sales_aggregate_metrics() -> tuple[str, ...]:
+    """类目汇总配套指标词"""
+    return _as_tuple(layer2().get("category_sales_aggregate_metrics"))
+
+
+def is_sku_or_barcode_primary(question: str) -> bool:
+    """SKU/条码主诉求（类目汇总不应覆盖）"""
+    q = str(question or "").strip()
+    if not q:
+        return False
+    if sku_code_re().search(q) or barcode_re().search(q):
+        return True
+    # 明确单品热销且无类目词
+    if any(m in q for m in ("商品热销", "商品列表")) and "类目" not in q:
+        return True
+    return False
+
+
+def is_category_sales_aggregate(question: str) -> bool:
+    """
+    是否为商品类目汇总意图（一级/二级/任意类目销售汇总等）。
+    命中后应强制 data_domain=商品分类销售，并关闭 BM25。
+    """
+    q = str(question or "").strip()
+    if not q or is_sku_or_barcode_primary(q):
+        return False
+    for marker in category_sales_aggregate_markers():
+        if marker and marker in q:
+            return True
+    # 「类目」+ 汇总类指标
+    if "类目" in q and any(m in q for m in category_sales_aggregate_metrics()):
+        return True
+    # 已能推断为商品分类销售领域
+    if infer_data_domain(q) == "商品分类销售":
+        return True
+    return False
+
+
+def resolve_rag_data_domain(question: str) -> str | None:
+    """
+    解析 RAG 用 data_domain；类目汇总意图强制商品分类销售，
+    避免落入商品销售 CSV 池。
+    """
+    q = str(question or "").strip()
+    if not q:
+        return None
+    if is_category_sales_aggregate(q):
+        return "商品分类销售"
+    return infer_data_domain(q)
+
+
 def infer_data_domain(question: str) -> str | None:
     """从问句推断向量库 data_domain；按最长触发词优先"""
     q = str(question or "").strip()
@@ -330,14 +386,23 @@ def build_category_dual_queries(question: str, category: str | None = None) -> t
     """按 data_category/data_domain 生成 RAG/SQL 双句（口径分离）；缺年/月时才注入时间 token"""
     q = str(question or "").strip()
     cat = (category or infer_data_category(q) or "").strip()
-    domain = infer_data_domain(q) or ""
+    # 类目汇总强制商品分类销售，避免默认落到「商品数据 商品销售」
+    domain = resolve_rag_data_domain(q) or ""
     domain_hints = data_domain_rag_hints()
     cat_hints = data_category_rag_hints()
     if domain and domain in domain_hints:
         rag_hint = domain_hints[domain]
+    elif is_category_sales_aggregate(q):
+        rag_hint = domain_hints.get("商品分类销售", "商品数据 商品分类销售")
+        domain = "商品分类销售"
     else:
         rag_hint = cat_hints.get(cat, cat or "运营报表")
     rag_query = f"{q} {rag_hint}".strip() if q else rag_hint
+    # 类目汇总：若问句/改写误带「商品销售」路径词，替换为分类销售
+    if domain == "商品分类销售" or is_category_sales_aggregate(q):
+        rag_query = rag_query.replace("商品数据 商品销售", "商品数据 商品分类销售")
+        if "商品分类销售" not in rag_query and "商品销售" in rag_query:
+            rag_query = rag_query.replace("商品销售", "商品分类销售")
     sql_query = f"{q}（订单库对照：订单量与实付销售额）".strip() if q else "订单量与实付销售额统计"
     tr = parse_question_time_range(q)
     # 仅日/仅月等需补默认年（或月）时才做时间改写注入；已有具体年月日则不改
@@ -1680,6 +1745,8 @@ __all__ = [
     "has_data_category_signal",
     "infer_data_category",
     "infer_data_domain",
+    "is_category_sales_aggregate",
+    "resolve_rag_data_domain",
     "build_category_dual_queries",
     "data_category_markers",
     "data_category_rag_hints",

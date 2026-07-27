@@ -101,6 +101,9 @@ normalize_rewrite = true
 # rewrite_decide：漏斗后单次 qwen-flash（判定+改写同响应）；confidence>阈值则采用当前问句
 rewrite_decide_enabled = true
 rewrite_decide_confidence_threshold = 90
+# 方案一：类目汇总意图强制商品分类销售域，并关闭 BM25（防 SKU CSV 翻盘）
+category_aggregate_force_domain = true
+category_aggregate_disable_bm25 = true
 
 # vanna_sql 模块（data/sql/sql_vanna.py）
 [vanna_sql]

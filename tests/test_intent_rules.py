@@ -116,6 +116,23 @@ class TestGoldenRuleIntent:
         assert "门店流量明细" in rag_q
         assert "流量渠道明细" not in rag_q
 
+    def test_category_sales_aggregate_force_domain(self):
+        """方案一：类目汇总强制商品分类销售，不走商品销售 CSV 路径"""
+        q = "4月文具办公一级类目的销售汇总情况"
+        assert ir.is_category_sales_aggregate(q) is True
+        assert ir.resolve_rag_data_domain(q) == "商品分类销售"
+        rag_q, _sql_q = ir.build_category_dual_queries(q, "商品")
+        assert "商品分类销售" in rag_q
+        assert "商品数据 商品销售" not in rag_q
+
+        q2 = "花生二级类目4月销量和实际销售额"
+        assert ir.is_category_sales_aggregate(q2) is True
+        assert ir.resolve_rag_data_domain(q2) == "商品分类销售"
+
+        # SKU 主诉求不触发类目汇总
+        sku_q = "SKU TJ13204 的销量"
+        assert ir.is_category_sales_aggregate(sku_q) is False
+
     def test_parse_question_time_range_variants(self):
         # 已有具体年月日：解析供检索，但 needs_rewrite=False
         tr = ir.parse_question_time_range(

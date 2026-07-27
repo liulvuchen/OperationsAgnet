@@ -59,6 +59,26 @@ class TestConfirmIntent:
         assert "门店成交明细" in out.rag_query or any("data_category" in n for n in notes)
 
 
+class TestCategoryAggregateSubtasks:
+    def test_build_subtasks_disable_bm25_and_force_domain(self):
+        q = "4月文具办公一级类目的销售汇总情况"
+        rw = as_mod.StructuredRewrite(
+            intent_hint="mixed",
+            rag_query="4月文具办公销售额 商品数据 商品销售",
+            sql_query="4月订单量",
+            keywords=["文具办公"],
+        )
+        notes: list[str] = []
+        tasks = as_mod.build_subtasks_from_structured(q, as_mod.Intent.MIXED, rw, notes)
+        rag = next(t for t in tasks if t.task_type == as_mod.TaskType.RAG)
+        assert rag.data_domain == "商品分类销售"
+        assert rag.disable_bm25 is True
+        assert rag.force_bm25 is False
+        assert "商品分类销售" in rag.query
+        assert "商品数据 商品销售" not in rag.query
+        assert "category_aggregate_disable_bm25" in notes
+
+
 class TestRewriteDecide:
     def test_parse_rewrite_decide_fields(self):
         raw = """{

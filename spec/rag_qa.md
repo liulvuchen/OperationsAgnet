@@ -126,7 +126,7 @@
 | `美团/流量数据/门店流量明细/` | 门店流量明细 |
 | `美团/流量数据/流量渠道明细/` | 流量渠道明细 |
 
-**检索侧用法**：`search(..., data_domain=…)` 硬过滤；`metadata.data_domain` 缺失时按 `source_file` 即时推断（`resolve_chunk_data_domain`）。有领域时类别空召回**不**回退全库，避免门店流量/渠道明细串扰。意图层 `infer_data_domain` + `data_domain_rag_hints` 写入 `rag_query` 路径提示，SubTask 传 `data_domain` 给检索。
+**检索侧用法**：`search(..., data_domain=…)` 硬过滤；`metadata.data_domain` 缺失时按 `source_file` 即时推断（`resolve_chunk_data_domain`）。有领域时类别空召回**不**回退全库，避免门店流量/渠道明细串扰。意图层 `resolve_rag_data_domain`（类目汇总强制 `商品分类销售`）+ `data_domain_rag_hints` 写入 `rag_query` 路径提示，SubTask 传 `data_domain` 给检索；类目汇总时 `disable_bm25` 关闭 BM25，避免商品热销 CSV 在精排翻盘。
 
 CLI：`python data/rag/rag_qa.py backfill-domain` 可从 `source_file` 回填现有 `metadata.pkl`（不重算向量）。
 
@@ -1401,6 +1401,7 @@ python data/rag/rag_qa.py eval --verbose       # 检索指标报告（§16.7）
 | 2026-07-23 | 分类命中后时间硬过滤 + `time_overlap` 加权（`time_start`/`time_end`）；配置 `time_hard_filter_with_category` / `time_overlap_lambda_*` |
 | 2026-07-23 | **分类∩时间子集内检索**：`build_allowed_chunk_ids` + `search_*_in_allowed`；默认 `time_fallback_relax_category=false` 禁止错月回退 |
 | 2026-07-24 | **data_domain 领域硬过滤**：路径推断 8 类领域；检索 `category∩domain∩time`；意图层 `infer_data_domain` + SubTask 传递；`backfill-domain` CLI |
+| 2026-07-27 | **类目汇总方案一**：意图强制 `商品分类销售`；SubTask `disable_bm25` 防 CSV 翻盘 |
 
 
 ---

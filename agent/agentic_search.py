@@ -120,6 +120,8 @@ class SubTask:
     query: str
     source_question: str = ""
     force_bm25: bool = False
+    # 方案一：类目汇总关闭 BM25，避免商品热销 CSV 翻盘
+    disable_bm25: bool = False
     data_category: str = ""
     data_domain: str = ""
     time_start: str = ""
@@ -439,8 +441,12 @@ def _infer_question_data_category(question: str) -> str | None:
 
 
 def _infer_question_data_domain(question: str) -> str | None:
-    """结合漏斗原问推断 data_domain（细于 data_category）"""
-    return _ir.infer_data_domain(_category_source_question(question))
+    """结合漏斗原问解析 data_domain（类目汇总强制商品分类销售）"""
+    cfg = get_agentic_search_config()
+    src = _category_source_question(question)
+    if cfg.get("category_aggregate_force_domain", True):
+        return _ir.resolve_rag_data_domain(src)
+    return _ir.infer_data_domain(src)
 
 
 def is_order_no_primary_sql(question: str) -> bool:
@@ -1042,6 +1048,16 @@ def normalize_structured_rewrite(
                     notes.append(f"rag_query_augment:data_domain:{domain}")
                 else:
                     notes.append(f"rag_query_augment:data_category:{cat}")
+            # 类目汇总：纠正 LLM/改写误带的商品销售路径
+            if domain == "商品分类销售" or _ir.is_category_sales_aggregate(src_q):
+                before = rw.rag_query
+                rw.rag_query = rw.rag_query.replace(
+                    "商品数据 商品销售", "商品数据 商品分类销售"
+                )
+                if "商品分类销售" not in rw.rag_query and "商品销售" in rw.rag_query:
+                    rw.rag_query = rw.rag_query.replace("商品销售", "商品分类销售")
+                if rw.rag_query != before and "rag_query_sanitize:category_aggregate_domain" not in notes:
+                    notes.append("rag_query_sanitize:category_aggregate_domain")
         if (
             not rw.sql_query.strip()
             or rw.sql_query.strip() == rw.rag_query.strip()
@@ -1195,14 +1211,33 @@ def build_subtasks_from_structured(
     cat = _infer_question_data_category(question) or ""
     domain = _infer_question_data_domain(question) or ""
     t_start, t_end = _rewrite_time_bounds(question, rewrite)
+    cfg = get_agentic_search_config()
+    src_q = _category_source_question(question)
+    disable_bm25 = False
+    if cfg.get("category_aggregate_disable_bm25", True) and (
+        _ir.is_category_sales_aggregate(src_q) or domain == "商品分类销售"
+    ):
+        disable_bm25 = True
+        force_bm25 = False
+        if "category_aggregate_disable_bm25" not in notes:
+            notes.append("category_aggregate_disable_bm25")
+    if domain == "商品分类销售" and "data_domain:商品分类销售" not in notes:
+        notes.append("data_domain:商品分类销售")
 
     def _rag_task(task_id: str, query: str) -> SubTask:
+        q = query
+        # 类目汇总：纠正误写入的商品销售路径词
+        if domain == "商品分类销售" or disable_bm25:
+            q = q.replace("商品数据 商品销售", "商品数据 商品分类销售")
+            if "商品分类销售" not in q and "商品销售" in q:
+                q = q.replace("商品销售", "商品分类销售")
         return SubTask(
             task_id,
             TaskType.RAG,
-            query,
+            q,
             question,
             force_bm25=force_bm25,
+            disable_bm25=disable_bm25,
             data_category=cat,
             data_domain=domain,
             time_start=t_start,
@@ -1539,7 +1574,10 @@ def run_rag_subtask(
 
     for attempt in range(1, max_attempts + 1):
         t0 = time.perf_counter()
-        use_bm25 = task.force_bm25 or _needs_bm25_boost(query) or attempt > 1
+        if task.disable_bm25:
+            use_bm25 = False
+        else:
+            use_bm25 = task.force_bm25 or _needs_bm25_boost(query) or attempt > 1
         top_k = base_top_k if attempt == 1 else top_k_boost
         retrieve_k = base_retrieve_k if attempt == 1 else retrieve_boost
 
@@ -1599,6 +1637,7 @@ def run_rag_subtask(
                 query=query,
                 source_question=task.source_question,
                 force_bm25=task.force_bm25,
+                disable_bm25=task.disable_bm25,
                 data_category=task.data_category,
                 data_domain=task.data_domain,
                 time_start=task.time_start,
