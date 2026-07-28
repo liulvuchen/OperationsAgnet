@@ -77,13 +77,20 @@ def get_langfuse_link_context(*, parent_observation_id: str | None = None) -> di
 
     langfuse = get_client()
     turn = _langfuse_turn_trace.get() or {}
-    trace_id = str(turn.get("trace_id") or langfuse.get_current_trace_id() or "")
+    worker = _langfuse_worker_trace_context.get() or {}
+    trace_id = str(
+        turn.get("trace_id")
+        or worker.get("trace_id")
+        or langfuse.get_current_trace_id()
+        or ""
+    )
     if not trace_id:
         return None
     parent = (
         parent_observation_id
         or langfuse.get_current_observation_id()
         or turn.get("root_observation_id")
+        or worker.get("parent_span_id")
     )
     ctx: dict[str, str] = {"trace_id": trace_id}
     if parent:
@@ -102,6 +109,24 @@ def _set_langfuse_worker_trace_context(ctx: dict[str, str] | None) -> Any:
 
 def _reset_langfuse_worker_trace_context(token: Any) -> None:
     _langfuse_worker_trace_context.reset(token)
+
+
+def bind_langfuse_link_to_callable(
+    fn: Callable[[], Any],
+    link_ctx: dict[str, str] | None,
+) -> Callable[[], Any]:
+    """包装可调用对象，使 ThreadPoolExecutor worker 继承同一 Langfuse link。"""
+    if not link_ctx or not is_langfuse_enabled():
+        return fn
+
+    def _wrapped() -> Any:
+        token = _set_langfuse_worker_trace_context(link_ctx)
+        try:
+            return fn()
+        finally:
+            _reset_langfuse_worker_trace_context(token)
+
+    return _wrapped
 
 
 def _start_langfuse_span(name: str, *, trace_context: dict[str, str] | None = None) -> Any:
@@ -127,12 +152,43 @@ def _start_langfuse_span(name: str, *, trace_context: dict[str, str] | None = No
     return _ctx()
 
 
-def run_with_langfuse_link(fn: Callable[[], Any], link_ctx: dict[str, str] | None) -> Any:
+def _update_current_langfuse_span(
+    *,
+    input_data: dict[str, Any] | None = None,
+    output_data: dict[str, Any] | None = None,
+) -> None:
+    """更新当前 Langfuse span 的 input/output（未启用时为空操作）。"""
+    if not is_langfuse_enabled():
+        return
+    try:
+        from langfuse import get_client
+
+        kwargs: dict[str, Any] = {}
+        if input_data is not None:
+            kwargs["input"] = input_data
+        if output_data is not None:
+            kwargs["output"] = output_data
+        if kwargs:
+            get_client().update_current_span(**kwargs)
+    except Exception:
+        pass
+
+
+def run_with_langfuse_link(
+    fn: Callable[[], Any],
+    link_ctx: dict[str, str] | None,
+    *,
+    span_name: str = "execute_worker",
+) -> Any:
     """在线程池等无 Langfuse 上下文的线程里，临时挂载 link 上下文执行 fn。"""
     if not link_ctx or not is_langfuse_enabled():
         return fn()
-    with _start_langfuse_span("execute_worker", trace_context=link_ctx):
-        return fn()
+    token = _set_langfuse_worker_trace_context(link_ctx)
+    try:
+        with _start_langfuse_span(span_name, trace_context=link_ctx):
+            return fn()
+    finally:
+        _reset_langfuse_worker_trace_context(token)
 
 
 def get_langfuse_config() -> dict[str, Any]:

@@ -1679,99 +1679,100 @@ def _patch_agent_loop_for_dingtalk_single_turn() -> tuple[Any, Any]:
 
         meta = dict(msg.metadata or {})
         meta["dingtalk_quote_question"] = original_question
-        inbound = agent_tools.prepare_guarded_inbound_message(
-            original_question, session_key=session_key
-        )
-        if inbound.block_reply:
+        from nanobot_config import agent_turn_context, is_langfuse_enabled
+
+        # 须在 prepare 前打开 agent_turn，意图 SubAgent 才能挂到同一 trace
+        with agent_turn_context(
+            original_question,
+            session_id=session_key if is_langfuse_enabled() else None,
+        ):
+            inbound = agent_tools.prepare_guarded_inbound_message(
+                original_question, session_key=session_key
+            )
+            if inbound.block_reply:
+                pipeline_trace(
+                    "dingtalk.dispatch.blocked",
+                    session_key=session_key,
+                    question=original_question,
+                )
+                await self.bus.publish_outbound(
+                    OutboundMessage(
+                        channel=msg.channel,
+                        chat_id=msg.chat_id,
+                        content=agent_tools.wrap_dingtalk_outbound_content(
+                            inbound.block_reply,
+                            chat_id=msg.chat_id,
+                            sender_name=str(meta.get("sender_name") or ""),
+                            question=original_question,
+                            metadata=meta,
+                        ),
+                        metadata={**meta, "_dingtalk_quote_applied": True},
+                    )
+                )
+                await _dingtalk_single_chat_gate.release(scope_key)
+                return
+
+            try:
+                from intent_rules import set_turn_funnel_hint
+
+                set_turn_funnel_hint(
+                    skip_as_rewrite=bool(getattr(inbound, "skip_as_rewrite", False)),
+                    as_intent=str(getattr(inbound, "as_intent", "") or ""),
+                    enriched_question=str(getattr(inbound, "enriched_question", "") or ""),
+                    query_type=str(getattr(inbound, "query_type", "") or ""),
+                    split_queries=list(getattr(inbound, "split_queries", None) or []),
+                )
+            except Exception:
+                pass
+
+            # W6：钉钉纯天气快路径
+            weather_q = getattr(inbound, "enriched_question", None) or original_question
+            weather_reply = await agent_tools.try_pure_weather_fast_path(weather_q)
+            if weather_reply is not None:
+                pipeline_trace(
+                    "dingtalk.dispatch.weather_fast_path",
+                    session_key=session_key,
+                    question=original_question,
+                )
+                await self.bus.publish_outbound(
+                    OutboundMessage(
+                        channel=msg.channel,
+                        chat_id=msg.chat_id,
+                        content=agent_tools.wrap_dingtalk_outbound_content(
+                            weather_reply,
+                            chat_id=msg.chat_id,
+                            sender_name=str(meta.get("sender_name") or ""),
+                            question=original_question,
+                            metadata=meta,
+                        ),
+                        metadata={**meta, "_dingtalk_quote_applied": True},
+                    )
+                )
+                await _dingtalk_single_chat_gate.release(scope_key)
+                return
+
+            if inbound.need_amap_mcp:
+                pipeline_trace("dingtalk.dispatch.connect_mcp", session_key=session_key)
+                await self._connect_mcp()
+
+            msg = dataclasses.replace(msg, content=inbound.pass_message, metadata=meta)
+            agent_tools.start_dingtalk_turn(session_key, original_question)
+            progress_scope_token = agent_tools.bind_dingtalk_progress_scope(session_key)
             pipeline_trace(
-                "dingtalk.dispatch.blocked",
+                "dingtalk.turn.start",
                 session_key=session_key,
+                need_amap_mcp=inbound.need_amap_mcp,
+                eta=agent_tools.estimate_dingtalk_query_seconds(original_question),
                 question=original_question,
             )
-            await self.bus.publish_outbound(
-                OutboundMessage(
-                    channel=msg.channel,
-                    chat_id=msg.chat_id,
-                    content=agent_tools.wrap_dingtalk_outbound_content(
-                        inbound.block_reply,
-                        chat_id=msg.chat_id,
-                        sender_name=str(meta.get("sender_name") or ""),
-                        question=original_question,
-                        metadata=meta,
-                    ),
-                    metadata={**meta, "_dingtalk_quote_applied": True},
+            try:
+                await agent_tools.dingtalk_progress_set_stage(
+                    session_key,
+                    msg.chat_id,
+                    "received",
+                    eta_seconds=agent_tools.estimate_dingtalk_query_seconds(original_question),
+                    sender_name=str(meta.get("sender_name") or ""),
                 )
-            )
-            await _dingtalk_single_chat_gate.release(scope_key)
-            return
-
-        try:
-            from intent_rules import set_turn_funnel_hint
-
-            set_turn_funnel_hint(
-                skip_as_rewrite=bool(getattr(inbound, "skip_as_rewrite", False)),
-                as_intent=str(getattr(inbound, "as_intent", "") or ""),
-                enriched_question=str(getattr(inbound, "enriched_question", "") or ""),
-                query_type=str(getattr(inbound, "query_type", "") or ""),
-                split_queries=list(getattr(inbound, "split_queries", None) or []),
-            )
-        except Exception:
-            pass
-
-        # W6：钉钉纯天气快路径
-        weather_q = getattr(inbound, "enriched_question", None) or original_question
-        weather_reply = await agent_tools.try_pure_weather_fast_path(weather_q)
-        if weather_reply is not None:
-            pipeline_trace(
-                "dingtalk.dispatch.weather_fast_path",
-                session_key=session_key,
-                question=original_question,
-            )
-            await self.bus.publish_outbound(
-                OutboundMessage(
-                    channel=msg.channel,
-                    chat_id=msg.chat_id,
-                    content=agent_tools.wrap_dingtalk_outbound_content(
-                        weather_reply,
-                        chat_id=msg.chat_id,
-                        sender_name=str(meta.get("sender_name") or ""),
-                        question=original_question,
-                        metadata=meta,
-                    ),
-                    metadata={**meta, "_dingtalk_quote_applied": True},
-                )
-            )
-            await _dingtalk_single_chat_gate.release(scope_key)
-            return
-
-        if inbound.need_amap_mcp:
-            pipeline_trace("dingtalk.dispatch.connect_mcp", session_key=session_key)
-            await self._connect_mcp()
-
-        msg = dataclasses.replace(msg, content=inbound.pass_message, metadata=meta)
-        agent_tools.start_dingtalk_turn(session_key, original_question)
-        progress_scope_token = agent_tools.bind_dingtalk_progress_scope(session_key)
-        pipeline_trace(
-            "dingtalk.turn.start",
-            session_key=session_key,
-            need_amap_mcp=inbound.need_amap_mcp,
-            eta=agent_tools.estimate_dingtalk_query_seconds(original_question),
-            question=original_question,
-        )
-        try:
-            await agent_tools.dingtalk_progress_set_stage(
-                session_key,
-                msg.chat_id,
-                "received",
-                eta_seconds=agent_tools.estimate_dingtalk_query_seconds(original_question),
-                sender_name=str(meta.get("sender_name") or ""),
-            )
-            from nanobot_config import agent_turn_context, is_langfuse_enabled
-
-            with agent_turn_context(
-                original_question,
-                session_id=session_key if is_langfuse_enabled() else None,
-            ):
                 pass_message = inbound.pass_message
                 need_amap = inbound.need_amap_mcp
                 current_msg = dataclasses.replace(msg, content=pass_message, metadata=meta)
@@ -1795,15 +1796,21 @@ def _patch_agent_loop_for_dingtalk_single_turn() -> tuple[Any, Any]:
                         current_msg,
                         content=agent_tools.build_amap_retry_message(),
                     )
-        finally:
-            pipeline_trace("dingtalk.turn.end", session_key=session_key, question=original_question)
-            try:
-                await agent_tools.dingtalk_progress_finalize(session_key)
-            except Exception:
-                logger.exception("dingtalk progress finalize failed session={}", session_key)
-            agent_tools.reset_dingtalk_progress_scope(progress_scope_token)
-            agent_tools.clear_dingtalk_turn(session_key)
-            await _dingtalk_single_chat_gate.release(scope_key)
+            finally:
+                pipeline_trace(
+                    "dingtalk.turn.end",
+                    session_key=session_key,
+                    question=original_question,
+                )
+                try:
+                    await agent_tools.dingtalk_progress_finalize(session_key)
+                except Exception:
+                    logger.exception(
+                        "dingtalk progress finalize failed session={}", session_key
+                    )
+                agent_tools.reset_dingtalk_progress_scope(progress_scope_token)
+                agent_tools.clear_dingtalk_turn(session_key)
+                await _dingtalk_single_chat_gate.release(scope_key)
 
     async def _run_with_dingtalk_busy_guard(self: Any) -> None:
         """在 nanobot AgentLoop.run 基础上，钉钉会话忙时跳过 pending 队列注入。"""

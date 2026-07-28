@@ -231,10 +231,10 @@ def validate_few_shot_config(
     n_results_sql: int,
     max_sql_few_shot: int,
     *,
-    min_value: int = 3,
+    min_value: int = 2,
     constraint_id: str = "sql_vanna.C9",
 ) -> list[str]:
-    """C9: few-shot 召回参数须可配置且不低于下限"""
+    """C9: few-shot 召回参数须可配置且不低于下限（A+B 默认 2）"""
     errors: list[str] = []
     if int(n_results_sql) < min_value:
         errors.append(

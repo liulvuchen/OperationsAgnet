@@ -49,8 +49,9 @@ SQL_EXAMPLES_YAML_PATH = PROJECT_ROOT / "config" / "sql_examples.yaml"
 # Vanna 召回参数默认值（可被 [vanna_sql] n_results_sql / max_sql_few_shot 覆盖）
 N_RESULTS_DDL = 2
 N_RESULTS_DOCUMENTATION = 5
-N_RESULTS_SQL = 4
-MAX_SQL_FEW_SHOT = 4
+N_RESULTS_SQL = 2
+MAX_SQL_FEW_SHOT = 2
+SCHEMA_PROMPT_TOP_COLUMNS = 10
 
 # LLM 配置（AGICTO 接口；模型以 config.toml → rag_qa.sql_llm_model 为准）
 LLM_MODEL = "qwen3.5-35b-a3b"
@@ -173,6 +174,18 @@ def get_max_sql_few_shot() -> int:
         value = int(raw)
     except (TypeError, ValueError):
         value = MAX_SQL_FEW_SHOT
+    return max(1, value)
+
+
+def get_schema_prompt_top_columns() -> int:
+    """在线 Schema 详述列数上限，读取 [vanna_sql].schema_prompt_top_columns"""
+    raw = get_vanna_sql_config().get(
+        "schema_prompt_top_columns", SCHEMA_PROMPT_TOP_COLUMNS
+    )
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = SCHEMA_PROMPT_TOP_COLUMNS
     return max(1, value)
 
 
@@ -644,23 +657,64 @@ def rerank_schema_docs(
     return ranked
 
 
+# 同表兜底关键列（列召回漏时补进详述，避免缺 order_date 等）
+SCHEMA_ESSENTIAL_COLUMNS: dict[str, tuple[str, ...]] = {
+    "order_product_item": (
+        "order_no",
+        "order_date",
+        "product_category",
+        "product_qty",
+        "product_actual_sales",
+        "product_name",
+        "store_id",
+        "store_city",
+    ),
+    "order_after_sales": (
+        "display_order_no",
+        "refund_reason",
+        "refund_success_amount",
+        "after_sales_type",
+    ),
+    "order_problem": (
+        "order_no",
+        "merchant_service_issue",
+        "refund_amount",
+        "is_platform_intervene",
+    ),
+    "data_import_log": ("table_name", "row_count", "file_path", "status"),
+}
+
+
+def question_needs_join_side_tables(question: str) -> bool:
+    """问句是否需要售后/问题单侧表"""
+    q = question or ""
+    return any(k in q for k in ("退款", "售后", "问题单", "问题订单"))
+
+
 def apply_schema_join_completion(tables: list[str], question: str) -> list[str]:
-    """JOIN 强制补全：售后/问题表出现时补上商品主表"""
+    """JOIN 补全 + 无联表信号时剔除售后/问题表（避免全表灌入）"""
     selected: list[str] = []
     for name in tables:
         if name and name not in selected:
             selected.append(name)
     q = question or ""
+    needs_side = question_needs_join_side_tables(q)
     needs_fact = any(
         t in ("order_after_sales", "order_problem") for t in selected
-    ) or any(k in q for k in ("退款", "售后", "问题单", "问题订单"))
+    ) or needs_side
     if needs_fact and "order_product_item" not in selected:
         selected.insert(0, "order_product_item")
-    # 问句含售后但 Top 未命中时补售后表
     if any(k in q for k in ("退款", "售后")) and "order_after_sales" not in selected:
         selected.append("order_after_sales")
     if any(k in q for k in ("问题单", "问题订单")) and "order_problem" not in selected:
         selected.append("order_problem")
+    # 无联表信号：即使向量误召回售后/问题表也剔除，只保留商品主表等
+    if not needs_side and "order_product_item" in selected:
+        selected = [
+            t
+            for t in selected
+            if t not in ("order_after_sales", "order_problem")
+        ]
     return selected
 
 
@@ -670,7 +724,7 @@ def aggregate_top_tables(
     top_n: int,
     question: str,
 ) -> list[str]:
-    """按表聚合精排分，取 TopN 表并做 JOIN 补全"""
+    """按表聚合精排分，取 TopN 表并做 JOIN 补全/剪枝"""
     table_scores: dict[str, float] = {}
     for doc, score in ranked_docs:
         table = str(doc.get("table_name") or "").strip()
@@ -684,37 +738,140 @@ def aggregate_top_tables(
     return apply_schema_join_completion(selected, question)
 
 
+def select_top_column_hits(
+    ranked_docs: list[tuple[dict[str, Any], float]],
+    *,
+    top_m: int,
+    tables: list[str],
+) -> list[tuple[str, str]]:
+    """从精排列卡中取 Top-M（table, column），仅限已选表"""
+    table_set = set(tables)
+    picked: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for doc, _score in ranked_docs:
+        if str(doc.get("doc_type") or "") != "column":
+            continue
+        table = str(doc.get("table_name") or "").strip()
+        column = str(doc.get("column_name") or "").strip()
+        if not table or not column or table not in table_set:
+            continue
+        key = (table, column)
+        if key in seen:
+            continue
+        seen.add(key)
+        picked.append(key)
+        if len(picked) >= max(1, int(top_m)):
+            break
+    # 补同表关键列
+    for table in tables:
+        for column in SCHEMA_ESSENTIAL_COLUMNS.get(table, ()):
+            key = (table, column)
+            if key in seen:
+                continue
+            seen.add(key)
+            picked.append(key)
+    return picked
+
+
+def catalog_columns_for_tables(
+    table_columns: dict[str, set[str]],
+    tables: list[str],
+) -> dict[str, list[str]]:
+    """按表输出排序后的允许列名列表"""
+    out: dict[str, list[str]] = {}
+    for table in tables:
+        cols = table_columns.get(table.lower(), set()) or table_columns.get(table, set())
+        out[table] = sorted(str(c) for c in cols if c)
+    return out
+
+
+def catalog_from_schema_docs(
+    all_docs: list[dict[str, Any]],
+    tables: list[str],
+) -> dict[str, set[str]]:
+    """无 MySQL 连接时，从 schema_docs 列卡拼列目录"""
+    table_set = set(tables)
+    result: dict[str, set[str]] = {t.lower(): set() for t in tables}
+    for doc in all_docs:
+        if str(doc.get("doc_type") or "") != "column":
+            continue
+        table = str(doc.get("table_name") or "").strip()
+        column = str(doc.get("column_name") or "").strip()
+        if table not in table_set or not column:
+            continue
+        result.setdefault(table.lower(), set()).add(column.lower())
+    return result
+
+
+def get_sql_schema_allowlist_constraint() -> str:
+    """允许列强约束文案（prompt.yaml，可回退默认句）"""
+    text = str(
+        load_prompts().get("sql_schema_allowlist_constraint") or ""
+    ).strip()
+    if text:
+        return text
+    return (
+        "===允许列强约束===\n"
+        "下列为本次允许使用的全部表与列；生成 SELECT 时 "
+        "FROM/JOIN/WHERE/SELECT/GROUP BY/ORDER BY 中的列名必须属于本清单。\n"
+        "禁止使用清单外的任何标识符（包括根据业务用语自行推断的列名）。\n"
+        "若清单无法表达用户问题，只输出一行：无法生成 SQL。"
+    )
+
+
+def _format_highlighted_column_line(table: str, column: str) -> str:
+    """详述列：列名 + 短业务义（无长示例）"""
+    meaning = SCHEMA_COLUMN_MEANINGS.get((table, column), "")
+    if meaning:
+        return f"- {column}: {meaning}"
+    return f"- {column}"
+
+
 def format_linked_schema_prompt(
     selected_tables: list[str],
-    all_docs: list[dict[str, Any]],
+    *,
+    allowlist: dict[str, list[str]],
+    highlighted: list[tuple[str, str]] | None = None,
 ) -> str:
-    """将选中表的完整列清单拼成 Prompt 块（真实列名，禁止通配）"""
-    lines: list[str] = [
-        "仅允许使用下列表与列名生成 SQL；禁止编造未列出的字段（如 product_category_level1）。",
-    ]
-    docs_by_table: dict[str, list[dict[str, Any]]] = {}
-    for doc in all_docs:
-        docs_by_table.setdefault(str(doc.get("table_name") or ""), []).append(doc)
+    """
+    紧凑 Schema + 真列白名单强约束。
+    详述 Top 命中列；同表其余列仅列名清单（无长示例/无乱码注释）。
+    """
+    lines: list[str] = [get_sql_schema_allowlist_constraint(), ""]
+    highlighted = highlighted or []
+    highlight_by_table: dict[str, list[str]] = {}
+    for table, column in highlighted:
+        if table in selected_tables:
+            highlight_by_table.setdefault(table, []).append(column)
 
     for table in selected_tables:
         meaning = SCHEMA_TABLE_MEANINGS.get(table, table)
+        allowed = list(allowlist.get(table) or [])
+        if not allowed:
+            # 兜底：至少列出详述列
+            allowed = list(highlight_by_table.get(table) or [])
+        allowed_lower = {c.lower(): c for c in allowed}
         lines.append(f"【{table}】{meaning}")
-        col_docs = [
-            d
-            for d in docs_by_table.get(table, [])
-            if str(d.get("doc_type") or "") == "column"
-        ]
-        col_docs.sort(key=lambda d: str(d.get("column_name") or ""))
-        for d in col_docs:
-            text = str(d.get("text") or "").strip()
-            if text:
-                lines.append(f"- {text}")
+        lines.append(f"允许列: {', '.join(allowed)}")
+        hi_cols = highlight_by_table.get(table) or []
+        shown: set[str] = set()
+        for col in hi_cols:
+            real = allowed_lower.get(col.lower(), col)
+            if real.lower() in shown:
+                continue
+            if real.lower() not in allowed_lower and allowed:
+                continue
+            lines.append(_format_highlighted_column_line(table, real))
+            shown.add(real.lower())
+        rest = [c for c in allowed if c.lower() not in shown]
+        if rest:
+            lines.append(f"其他列: {', '.join(rest)}")
     lines.append(f"===表关联===\n{SCHEMA_JOIN_RULES}")
     return "\n".join(lines)
 
 
 def build_linked_schema_for_question(vn: "MyVanna", question: str) -> str:
-    """在线 Schema Linking：粗排→精排→Top表→完整列清单"""
+    """在线 Schema Linking：粗排→精排→Top 列卡 + 真列白名单（非全表 dump）"""
     if SCHEMA_DOCS_TABLE not in vn._list_table_names():
         raise RuntimeError(
             "Schema Linking 索引未建立，请先执行: "
@@ -730,12 +887,104 @@ def build_linked_schema_for_question(vn: "MyVanna", question: str) -> str:
         question=question,
     )
     all_docs = load_all_schema_docs(vn)
-    linked = format_linked_schema_prompt(tables, all_docs)
+    highlighted = select_top_column_hits(
+        ranked,
+        top_m=get_schema_prompt_top_columns(),
+        tables=tables,
+    )
+
+    table_columns: dict[str, set[str]] | None = None
+    try:
+        conn = getattr(vn, "_mysql_conn", None)
+        if conn is not None:
+            table_columns = get_business_table_columns(conn)
+    except Exception:
+        table_columns = None
+    if not table_columns:
+        table_columns = catalog_from_schema_docs(all_docs, tables)
+
+    allowlist = catalog_columns_for_tables(table_columns, tables)
+    # 允许集与详述列对齐：catalog 有则用 catalog；无连接时用 docs
+    linked = format_linked_schema_prompt(
+        tables,
+        allowlist=allowlist,
+        highlighted=highlighted,
+    )
     print(
         f"Schema Linking: retrieve={len(retrieved)}, "
-        f"tables={tables}, prompt_chars={len(linked)}"
+        f"tables={tables}, top_cols={len(highlighted)}, "
+        f"prompt_chars={len(linked)}"
     )
     return linked
+
+
+def resolve_sample_intent(question: str) -> str:
+    """从 sql_examples.yaml 反查样例 intent（按规范化问句）"""
+    qn = normalize_sql_question(question)
+    for row in get_sample_sql_pair_records():
+        if normalize_sql_question(row.get("question", "")) == qn:
+            return str(row.get("intent") or "").strip()
+    return ""
+
+
+def select_sql_few_shot(
+    question: str,
+    candidates: list[dict[str, Any]],
+    *,
+    max_few: int | None = None,
+) -> list[dict[str, Any]]:
+    """
+    高相似/近似问句置顶，再按 intent 去重，截断至 max_few。
+    candidates 项需含 question/sql；可选 _distance（越小越相似）、intent。
+    """
+    limit = get_max_sql_few_shot() if max_few is None else max(1, int(max_few))
+    qn = normalize_sql_question(question)
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for idx, item in enumerate(candidates):
+        if not isinstance(item, dict):
+            continue
+        cq = normalize_sql_question(str(item.get("question") or ""))
+        if not cq or not str(item.get("sql") or "").strip():
+            continue
+        pin = 0.0
+        if cq == qn:
+            pin = 1_000.0
+        elif cq in qn or qn in cq:
+            pin = 100.0
+        dist_raw = item.get("_distance")
+        try:
+            dist = float(dist_raw) if dist_raw is not None else float(idx)
+        except (TypeError, ValueError):
+            dist = float(idx)
+        intent = str(item.get("intent") or "").strip() or resolve_sample_intent(cq)
+        enriched = dict(item)
+        enriched["intent"] = intent
+        scored.append((pin - dist, enriched))
+    scored.sort(key=lambda x: x[0], reverse=True)
+
+    selected: list[dict[str, Any]] = []
+    seen_q: set[str] = set()
+    seen_intent: set[str] = set()
+
+    def _take(*, respect_intent: bool) -> None:
+        for _score, item in scored:
+            if len(selected) >= limit:
+                return
+            cq = normalize_sql_question(str(item.get("question") or ""))
+            if cq in seen_q:
+                continue
+            intent = str(item.get("intent") or "").strip()
+            if respect_intent and intent and intent in seen_intent:
+                continue
+            selected.append(item)
+            seen_q.add(cq)
+            if intent:
+                seen_intent.add(intent)
+
+    _take(respect_intent=True)
+    if len(selected) < limit:
+        _take(respect_intent=False)
+    return selected
 
 
 def get_sql_response_guidelines() -> str:
@@ -1081,15 +1330,31 @@ class LanceDB_VectorStore(VannaBase):
         return record_id
 
     def get_similar_question_sql(self, question: str, **kwargs) -> list:
-        rows = self._search_table("sql", question, self.n_results_sql)
-        documents = self._extract_text_rows(rows)
-        parsed = []
-        for doc in documents:
+        # 多取若干候选供置顶/intent 去重，最终由 select_sql_few_shot 截断
+        pool = max(get_n_results_sql(), get_max_sql_few_shot() * 3, 6)
+        rows = self._search_table("sql", question, pool)
+        parsed: list[dict[str, Any]] = []
+        for row in rows:
+            text = row.get("text")
+            if not text:
+                continue
             try:
-                parsed.append(json.loads(doc))
+                obj = json.loads(text)
             except json.JSONDecodeError:
-                parsed.append(doc)
-        return parsed
+                continue
+            if not isinstance(obj, dict):
+                continue
+            item = {
+                "question": str(obj.get("question") or ""),
+                "sql": str(obj.get("sql") or ""),
+            }
+            if "_distance" in row:
+                item["_distance"] = row["_distance"]
+            intent = str(obj.get("intent") or "").strip()
+            if intent:
+                item["intent"] = intent
+            parsed.append(item)
+        return select_sql_few_shot(question, parsed)
 
     def get_related_ddl(self, question: str, **kwargs) -> list:
         return self._extract_text_rows(
@@ -1262,9 +1527,10 @@ class MyVanna(LanceDB_VectorStore, OpenAI_Chat):
             if example is None or "question" not in example or "sql" not in example:
                 continue
             q = example["question"]
-            if q in seen_questions:
+            nq = normalize_sql_question(str(q))
+            if nq in seen_questions:
                 continue
-            seen_questions.add(q)
+            seen_questions.add(nq)
             message_log.append(self.user_message(q))
             message_log.append(self.assistant_message(example["sql"]))
 

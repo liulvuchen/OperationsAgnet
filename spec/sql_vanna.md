@@ -10,7 +10,7 @@
 | 项目 | 说明 |
 | --- | --- |
 | 源文件 | [`data/sql/sql_vanna.py`](../data/sql/sql_vanna.py) |
-| 核心模式 | **方案 B few-shot + 方案 A Schema Linking（表卡/列卡向量召回 Top2 表）+ MySQL 执行** |
+| 核心模式 | **方案 B few-shot（默认 2）+ 方案 A 列级 Schema Linking（Top-M 列 + 真列白名单强约束）+ MySQL 执行** |
 | 配置 | [`config/config.toml`](../config/config.toml) → `[vanna_sql]`、`business_tables`；样例 [`config/sql_examples.yaml`](../config/sql_examples.yaml) |
 | 交互形式 | Web（Vanna Flask）/ CLI demo / Agent 工具 `query_operations_db` |
 
@@ -91,7 +91,8 @@
 - 规模：去重后 **≥ 30** 条；六类意图族均须至少 1 条（C8）。
 - 嵌入：`normalize_sql_question(question)`；`sql` 仅作 few-shot 正文，不作为主向量。
 - 去重：`hash(规范问句 + 规范 SQL)`；训练写入 LanceDB `sql` 表。
-- 召回：`n_results_sql` / `max_sql_few_shot` 读自 `[vanna_sql]`（默认 4/4，C9）。
+- 召回：`n_results_sql` / `max_sql_few_shot` 读自 `[vanna_sql]`（默认 **2/2**，C9 下限 ≥2）。
+- 注入：高相似问句置顶；按 `intent` 去重后截断至 `max_sql_few_shot`。
 
 训练时写入 LanceDB `sql` 表；问答时按**问句向量**相似度召回，注入至多 `max_sql_few_shot` 条 few-shot。
 
@@ -106,10 +107,11 @@
 | 组成部分 | 来源 | 说明 |
 |----------|------|------|
 | 系统规则 | `build_sql_system_prompt()` | `-- language: SQL` + `sql_system_prompt` + `date_time_rules` |
-| **Schema Linking**（默认开） | `build_linked_schema_for_question()` | 表卡+列卡向量粗排 → Rerank → Top2 表（含 JOIN 补全）→ 拼真实列名+注释+示例值 |
+| **Schema Linking**（默认开） | `build_linked_schema_for_question()` | 列卡粗排→精排→Top-M 详述 + 同表其余列名清单 + **允许列强约束**（禁止清单外列名） |
 | 紧凑 schema（仅 Linking 关闭） | `get_sql_prompt_schema()` | `prompt.yaml → sql_prompt_schema` |
+| 允许列约束文案 | `prompt.yaml → sql_schema_allowlist_constraint` | 动态白名单头部强约束 |
 | 回复规范 | `get_sql_response_guidelines()` | LIMIT、反幻觉 |
-| Few-shot | LanceDB `sql` 表 | `max_sql_few_shot` 条 question-sql |
+| Few-shot | LanceDB `sql` 表 | 默认至多 **2** 条；置顶 + intent 去重 |
 | 用户问题 | 当前输入 | 最后一条 user 消息 |
 
 #### Schema Linking（方案 A）
@@ -124,10 +126,11 @@
 
 1. 问句 embedding → `schema_docs` TopK（`schema_retrieve_k`，默认 10）。
 2. bge-reranker 精排（`schema_rerank_model`）。
-3. 按表聚合得分，取 `schema_rerank_top_tables`（默认 2）；**JOIN 补全**：售后/问题表出现或问句含退款/问题单时强制补 `order_product_item` 等。
-4. 将选中表的**全部列卡**（真实列名，禁止 `*`）拼进 Prompt；固定注入关联规则。
+3. 按表聚合得分，取 `schema_rerank_top_tables`（默认 2）；**JOIN 补全**：售后/问题表出现或问句含退款/问题单时强制补 `order_product_item` 等；**无联表信号时剔除** `order_after_sales` / `order_problem`。
+4. 取精排 **Top-M 列卡**（`schema_prompt_top_columns`，默认 10）+ 同表关键列兜底；与 MySQL 列目录（或 docs 回退）合并为 **Allowlist**。
+5. Prompt 注入：`sql_schema_allowlist_constraint` + 每表「允许列」完整清单 + Top 列短业务义 +「其他列」仅名；**不**注入长示例/全列卡原文。列名必须 ∈ 清单，禁止编造（如不存在的 `product_category_level1`）。
 
-配置键（`[vanna_sql]`）：`schema_link_enabled`、`schema_retrieve_k`、`schema_rerank_top_tables`、`schema_sample_values`、`schema_rerank_model`。
+配置键（`[vanna_sql]`）：`schema_link_enabled`、`schema_retrieve_k`、`schema_rerank_top_tables`、`schema_prompt_top_columns`、`schema_sample_values`、`schema_rerank_model`、`n_results_sql`、`max_sql_few_shot`。
 
 `MyVanna.generate_sql()` 仅召回 SQL few-shot（`ddl_list=[]`、`doc_list=[]`）；schema 由 Linking 提供。
 
@@ -231,8 +234,8 @@ data/sql/
 
 | 常量 | 值 | 用途 |
 |------|-----|------|
-| `N_RESULTS_SQL` | 默认 4，可被 `[vanna_sql].n_results_sql` 覆盖 | `get_similar_question_sql` 向量检索 top-K |
-| `MAX_SQL_FEW_SHOT` | 默认 4，可被 `[vanna_sql].max_sql_few_shot` 覆盖 | Prompt 实际注入 few-shot 上限（按 question 去重） |
+| `N_RESULTS_SQL` | 默认 2，可被 `[vanna_sql].n_results_sql` 覆盖 | `get_similar_question_sql` 向量检索候选池基数 |
+| `MAX_SQL_FEW_SHOT` | 默认 2，可被 `[vanna_sql].max_sql_few_shot` 覆盖 | Prompt 实际注入 few-shot 上限（置顶 + intent 去重） |
 | `N_RESULTS_DDL` | 2 | 配置保留；**问答阶段不再调用** |
 | `N_RESULTS_DOCUMENTATION` | 5 | 配置保留；**问答阶段不再调用** |
 
@@ -470,8 +473,8 @@ allow_llm_see_data = false
 | `LLM_MODEL` | qwen3.7-plus |
 | `LLM_TEMPERATURE` | 0.2 |
 | `EMBEDDING_DIM` | 1024 |
-| `N_RESULTS_SQL` | 默认 4（`[vanna_sql].n_results_sql`） |
-| `MAX_SQL_FEW_SHOT` | 默认 4（`[vanna_sql].max_sql_few_shot`） |
+| `N_RESULTS_SQL` | 默认 2（`[vanna_sql].n_results_sql`） |
+| `MAX_SQL_FEW_SHOT` | 默认 2（`[vanna_sql].max_sql_few_shot`） |
 | Web 默认端口 | 8084 |
 
 ---
@@ -728,7 +731,7 @@ OperationsAgnet/
 - 训练后 LanceDB `sql` 行数与配置去重条数一致（`is_training_stale` 检测）
 
 ### C9: Few-shot 召回配置化
-- `n_results_sql` / `max_sql_few_shot` 读自 `[vanna_sql]`，均 ≥ 3（默认 4）
+- `n_results_sql` / `max_sql_few_shot` 读自 `[vanna_sql]`，均 ≥ 2（默认 2）
 - `generate_sql` 仅召回 `sql` 表；向量嵌入规范化问句，不以整段 JSON 为主向量
 
 ---
@@ -786,7 +789,8 @@ Constrain Lint：禁止 LangChain SQL Agent 双路径（C4）；`run_sql` 执行
 | 2026-07-08 | §Harness 门禁：`run_sql` 前 `assert_readonly_sql`；C1～C6 注册 registry |
 | 2026-07-21 | **方案 B**：`sql_examples.yaml` ≥30 样例；问句嵌入；`n_results_sql`/`max_sql_few_shot` 配置化；约束扩展 C1～C9；TDD 红-绿-重构 |
 | 2026-07-27 | **方案 A Schema Linking**：表卡+列卡 → TopK → Rerank → Top2 表（JOIN 补全）拼进 Prompt；`train-schema` CLI |
+| 2026-07-28 | **A+B Prompt 压缩**：列级 Top-M + 真列 Allowlist 强约束；无联表信号剪枝售后/问题表；few-shot 默认 2 + 置顶/intent 去重；C9 下限 ≥2 |
 
 ---
 
-*文档版本：与 `data/sql/sql_vanna.py` 当前实现（方案 B + Schema Linking A）同步。*
+*文档版本：与 `data/sql/sql_vanna.py` 当前实现（方案 B few-shot=2 + 列级 Schema Linking A）同步。*

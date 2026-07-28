@@ -1850,6 +1850,7 @@ def classify_query_type(
 ) -> tuple[str, float, str]:
     """第1段：查询类型分类（qwen-turbo）。返回 (query_type, confidence, reason)。"""
     from agentic_search import call_llm
+    from nanobot_config import _start_langfuse_span, _update_current_langfuse_span
 
     prompts = _load_query_rewrite_prompts()
     system = str(prompts.get("classify_system") or "").strip()
@@ -1860,17 +1861,31 @@ def classify_query_type(
         conversation_history=conversation_history or "（无）",
         query=question.strip(),
     )
-    try:
-        raw = call_llm(system, user, profile="query_rewrite_classify")
-        obj = _parse_query_classify_json(raw)
-        qtype = _normalize_query_type(str(obj.get("query_type") or ""))
-        conf = float(obj.get("confidence") or 0.0)
-        conf = max(0.0, min(1.0, conf))
-        reason = str(obj.get("reason") or "").strip()
-        return qtype, conf, reason
-    except Exception as exc:
-        logger.warning("query_rewrite classify 失败: %s", exc)
-        return "none", 0.0, "classify_error"
+    with _start_langfuse_span("intent_classify"):
+        _update_current_langfuse_span(
+            input_data={"question": question.strip()},
+        )
+        try:
+            raw = call_llm(system, user, profile="query_rewrite_classify")
+            obj = _parse_query_classify_json(raw)
+            qtype = _normalize_query_type(str(obj.get("query_type") or ""))
+            conf = float(obj.get("confidence") or 0.0)
+            conf = max(0.0, min(1.0, conf))
+            reason = str(obj.get("reason") or "").strip()
+            _update_current_langfuse_span(
+                output_data={
+                    "query_type": qtype,
+                    "confidence": conf,
+                    "reason": reason,
+                },
+            )
+            return qtype, conf, reason
+        except Exception as exc:
+            logger.warning("query_rewrite classify 失败: %s", exc)
+            _update_current_langfuse_span(
+                output_data={"query_type": "none", "error": "classify_error"},
+            )
+            return "none", 0.0, "classify_error"
 
 
 def rewrite_by_query_type(
@@ -1881,6 +1896,7 @@ def rewrite_by_query_type(
 ) -> tuple[str, list[str], float]:
     """第2段：按类型分型改写。返回 (rewritten_query, split_queries, rewrite_confidence)。"""
     from agentic_search import call_llm
+    from nanobot_config import _start_langfuse_span, _update_current_langfuse_span
 
     qtype = _normalize_query_type(query_type)
     if qtype == "none":
@@ -1897,32 +1913,49 @@ def rewrite_by_query_type(
         conversation_history=conversation_history or "（无）",
         current_query=question.strip(),
     )
-    try:
-        raw = call_llm(system, user, profile="query_rewrite").strip()
-    except Exception as exc:
-        logger.warning("query_rewrite rewrite 失败 type=%s: %s", qtype, exc)
-        return question.strip(), [], 0.0
+    with _start_langfuse_span("intent_rewrite"):
+        _update_current_langfuse_span(
+            input_data={"question": question.strip(), "query_type": qtype},
+        )
+        try:
+            raw = call_llm(system, user, profile="query_rewrite").strip()
+        except Exception as exc:
+            logger.warning("query_rewrite rewrite 失败 type=%s: %s", qtype, exc)
+            _update_current_langfuse_span(
+                output_data={"error": "rewrite_error", "query_type": qtype},
+            )
+            return question.strip(), [], 0.0
 
-    if qtype == "multi_intent":
-        obj = _parse_query_classify_json(raw)
-        rewritten = str(obj.get("rewritten_query") or "").strip() or question.strip()
-        splits_raw = obj.get("split_queries") or []
-        splits: list[str] = []
-        if isinstance(splits_raw, list):
-            splits = [str(x).strip() for x in splits_raw if str(x).strip()]
-        conf = float(obj.get("confidence") or 0.9)
-        conf = max(0.0, min(1.0, conf))
-        return rewritten, splits, conf
+        if qtype == "multi_intent":
+            obj = _parse_query_classify_json(raw)
+            rewritten = str(obj.get("rewritten_query") or "").strip() or question.strip()
+            splits_raw = obj.get("split_queries") or []
+            splits: list[str] = []
+            if isinstance(splits_raw, list):
+                splits = [str(x).strip() for x in splits_raw if str(x).strip()]
+            conf = float(obj.get("confidence") or 0.9)
+            conf = max(0.0, min(1.0, conf))
+            _update_current_langfuse_span(
+                output_data={
+                    "rewritten_query": rewritten,
+                    "split_queries": splits,
+                    "confidence": conf,
+                },
+            )
+            return rewritten, splits, conf
 
-    # 纯文本问句：去掉可能的引号/代码块
-    text = raw
-    fence = re.search(r"```(?:\w+)?\s*([\s\S]*?)```", text)
-    if fence:
-        text = fence.group(1).strip()
-    text = text.strip().strip('"').strip("'").strip()
-    if not text:
-        text = question.strip()
-    return text, [], 0.9
+        # 纯文本问句：去掉可能的引号/代码块
+        text = raw
+        fence = re.search(r"```(?:\w+)?\s*([\s\S]*?)```", text)
+        if fence:
+            text = fence.group(1).strip()
+        text = text.strip().strip('"').strip("'").strip()
+        if not text:
+            text = question.strip()
+        _update_current_langfuse_span(
+            output_data={"rewritten_query": text, "confidence": 0.9},
+        )
+        return text, [], 0.9
 
 
 def query_type_resolve(
@@ -1930,8 +1963,35 @@ def query_type_resolve(
     session_key: str,
 ) -> QueryRewriteResult:
     """意图 SubAgent 工作器：分类 +（高置信）分型改写。"""
+    from nanobot_config import _start_langfuse_span, _update_current_langfuse_span
+
     cfg = get_query_rewrite_config()
     q = str(question or "").strip()
+
+    with _start_langfuse_span("intent_agent"):
+        _update_current_langfuse_span(
+            input_data={"question": q, "session_key": session_key},
+        )
+        result = _query_type_resolve_body(q, session_key, cfg)
+        _update_current_langfuse_span(
+            output_data={
+                "query_type": result.query_type,
+                "confidence": result.confidence,
+                "used_rewrite": result.used_rewrite,
+                "rewritten_query": result.rewritten_query,
+                "split_queries": list(result.split_queries or []),
+                "notes": list(result.notes or []),
+            },
+        )
+        return result
+
+
+def _query_type_resolve_body(
+    q: str,
+    session_key: str,
+    cfg: dict[str, Any],
+) -> QueryRewriteResult:
+    """intent_agent span 内的实际分类+改写逻辑。"""
     notes: list[str] = []
     if not cfg.get("enabled", True):
         return QueryRewriteResult(

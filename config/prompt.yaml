@@ -115,6 +115,12 @@ sql_prompt_schema: |
   【order_problem】order_no, merchant_service_issue, refund_amount
   【data_import_log】file_path, table_name, row_count
 
+sql_schema_allowlist_constraint: |
+  ===允许列强约束===
+  下列为本次允许使用的全部表与列；生成 SELECT 时 FROM/JOIN/WHERE/SELECT/GROUP BY/ORDER BY 中的列名必须属于本清单。
+  禁止使用清单外的任何标识符（包括根据业务用语自行推断的列名）。
+  若清单无法表达用户问题，只输出一行：无法生成 SQL。
+
 sql_response_guidelines: |
   ===回复规范
   1. 仅输出一条可执行 MySQL SELECT，或单独一行「无法生成 SQL」；禁止思考链/解释/intermediate_sql/猜测表字段

@@ -290,6 +290,7 @@ def prepare_guarded_inbound_message(
         get_query_rewrite_config,
         query_type_resolve,
     )
+    from nanobot_config import bind_langfuse_link_to_callable, capture_langfuse_trace_context
     from prompt_guard import GuardAction, guard_inbound_message
     from trust_boundary import build_turn_user_message, wrap_user_query
 
@@ -303,9 +304,21 @@ def prepare_guarded_inbound_message(
     inbound = None
     qr_result = None
     if qr_enabled:
+        # 捕获主线程 agent_turn link，使意图 SubAgent 挂到同一 trace
+        lf_link = capture_langfuse_trace_context()
         with ThreadPoolExecutor(max_workers=2) as pool:
-            fut_guard = pool.submit(guard_inbound_message, message, session_key=sk)
-            fut_qr = pool.submit(query_type_resolve, message, sk)
+            fut_guard = pool.submit(
+                bind_langfuse_link_to_callable(
+                    lambda: guard_inbound_message(message, session_key=sk),
+                    lf_link,
+                )
+            )
+            fut_qr = pool.submit(
+                bind_langfuse_link_to_callable(
+                    lambda: query_type_resolve(message, sk),
+                    lf_link,
+                )
+            )
             try:
                 inbound = fut_guard.result(timeout=timeout_sec)
             except Exception as exc:

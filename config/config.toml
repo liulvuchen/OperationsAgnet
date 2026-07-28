@@ -134,13 +134,14 @@ allow_llm_see_data = false
 sql_max_tokens = 512
 # SQL 路径关闭 Qwen 思考链（经 extra_body.enable_thinking 下发；默认 false）
 sql_enable_thinking = false
-# 方案 B：LanceDB sql 表召回条数 / Prompt few-shot 上限
-n_results_sql = 4
-max_sql_few_shot = 4
-# 方案 A：Schema Linking（表卡+列卡 → TopK → Rerank → Top2 表拼进 Prompt）
+# 方案 B：LanceDB sql 表召回条数 / Prompt few-shot 上限（A+B：压到 2 以缩短 prompt）
+n_results_sql = 2
+max_sql_few_shot = 2
+# 方案 A：Schema Linking（列卡 TopM + 真列白名单强约束；非全表 dump）
 schema_link_enabled = true
 schema_retrieve_k = 10
 schema_rerank_top_tables = 2
+schema_prompt_top_columns = 10
 schema_sample_values = 3
 schema_rerank_model = "D:/dev/models/BAAI/bge-reranker-base"
 # AGICTO 接口；凭证从环境变量读取，与 at/DEV_AGI进行LLM请求.py 一致
