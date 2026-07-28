@@ -83,7 +83,8 @@ db_name = "operationsdb"，
 41.项目内vanna有做Schema Linking吗？
 42.每次注入完整 sql_prompt_schema（全业务表白名单字段摘要），sql_prompt_schema是什么？能打印出来，我看下吗；
 43.静态紧凑 Schema没啥用，你帮我设计一个Schema Linking方案，离线建索引，对每张标生成自然语言描述（表名+字段名+字段注释+字段示例值+业务含义），用embedding模型向量到@data/sql 内，当用户问题embeddinghou ，与sql向量库进行Top K粗排，然后再用Rerank精排到TOP2，把召回的schema拼接到prompt内，让LLM生成的sql准确率提示，避免LLM多次调用生成sql，也能降低成本。给我方案，并且给出置信度，先不要编写代码
-
+44.@c:\Users\28670\.cursor\projects\d-dev-CursorDemo-OperationsAgnet\terminals\5.txt:838-980 这是当前的sql prompt。为什么这么大？我不是使用了@config/sql_examples.yaml 吗？为什么第一次调用LLM生成的SQL还是错误的。第二次使用Schema Linking为什么prompt有8058长度？你能否做下优化；
+45.给我至少设计3套解决方案，并且有置信度。1.解决SQL重新LLM生成，因为有了few-shot以及SQL RAG库，LLM生成SQL语句更精准。2.prompt太长，要根据SQLRAG找到对应的表，而不是全表都塞进来，prompt要遵从精简、不要过度引导，尽量泛化。
 
 # Embedding：bge-m3、faiss-gpu、LanceDB向量库、切片策略：层级切片、BM25、rerank
 37.我想基于这套知识库做一个AI问答功能，你设计一下应该怎么做，只输出方案md文件，md文件保存到@spec 文件夹内，不写代码，使用本地bge-m3嵌入模型生成向量，（本地路径：D:/dev/models/BAAI/bge-m3），然后将向量储存到Faiss引索结构；
@@ -295,6 +296,23 @@ agent_turn
 9.按照方案二实施，你重新生成下todos的任务，不编写代码；
 10.最后方案实施完成后，把意图识别框架.md写到@spec 文件夹内，参考@spec/cot_protocol.md ，并且把这个任务也写到todos内。
 11.你查看下项目，三层漏斗意图识别框架-LLM层（工具兜底层）它怎么分解用户的query，怎么去执行任务，怎么去调用工具tool（fc\mcp）；
+
+# 多Agent
+1.我针对不同query类型进行改写，上下文依赖性型、对比型、模糊指代型、多意图型、反问型、条件型。这里有一个总的意图识别模块，可以识别初不同的意图，走不同的流程。总的意图模块，你可以参考@at/query意图改写总模块 ，query各意图类型模块，你可以参考@at/query模糊指代型模板 。query意图识别后，可以让LLM更准确的进行query改写，是否需要与三层漏斗意图识别框架结合，你来定，后续我要把query改写+意图识别变为一个子agent，nanobot是可以有subagent设置。这样context可以很好的释放，在输入层安全校验的同时进行运行子agent（意图识别subagent）任务，安全校验+意图识别subagent都执行完后，再执行后面的节点。给我至少3个方案，并且给出置信度，当前方案包含多agent框架（nanobot的subagent）以及联动的prompt优化、意图识别agent;
+2.方案二：输入层并行「意图 SubAgent 工作器」+ 保留漏斗（推荐）内，3层意图识别框架L2保留，但是如果意图 SubAgent query改写类型是上下文依赖型，则跳过L2，进行L3。如果是其他 query意图类型，则按照之前逻辑，要进入L2的，就按照L2的逻辑来处理。
+3.使用方案二的话，意图 SubAgent 输出的prompt是什么样的？
+4.把方案二内每个类型意图的prompt都输出下，我看下是否ok
+5.意图类型prompt，请参考：你是一个智能的查询优化助手。请分析用户的当前问题以及前序对话历史，判断当前问题是否依赖于上下文。
+如果依赖，请将当前问题改写成一个独立的、包含所有必要上下文信息的完整问题。
+如果不依赖，直接返回原问题。
+6.不是让你口径统一改成「智能的查询优化助手 + 依赖则改写 / 否则回原问」而是看我给的参考内容，你根据类型去模仿，去编写；
+7.角色不要都是智能的查询优化助手，要根据自己的类型，生成对应的system prompt
+8.我检查了system prompt，很好。如果是上下文依赖型，会调用classify_user_template模板，并且把rewrite_context_dep的system prompt放进去吗
+9.意图识别到query改写是先找到classify_system，然后找对话历史，在结合当前问题，改写query问题。是这样的流程吗
+10.classify_system是使用什么模型？按类型改写又是使用什么模型？
+11.方案内的推荐落地按照方案二来，todos的任务也按照方案二的来执行，并且再添加一个任务，把项目内所有用到qwen-flash模型的地方，都改为qwen3.5-35b-a3b模型；
+12.把意图agent也打上Langfuse span，并且与其他节点使用同一个traceID，这样的可以一个trace树上看到subagent花费多长时间了，方便做优化。
+
 
 
 
