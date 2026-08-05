@@ -93,6 +93,22 @@ class TestNanobotConfigBridge:
         assert "@amap/amap-maps-mcp-server" in amap["args"]
         assert amap["env"]["AMAP_MAPS_API_KEY"]
 
+    def test_ensure_workspace_memory_files_seeds_memory_md(self, tmp_path):
+        from nanobot_config import ensure_workspace_memory_files
+
+        ensure_workspace_memory_files(tmp_path)
+        memory = tmp_path / "memory" / "MEMORY.md"
+        history = tmp_path / "memory" / "history.jsonl"
+        assert memory.is_file()
+        text = memory.read_text(encoding="utf-8")
+        assert "鲸条甄选超市" in text
+        assert "agentic_search" in text
+        assert history.is_file()
+        # 已有内容不覆盖
+        memory.write_text("# custom memory\n", encoding="utf-8")
+        ensure_workspace_memory_files(tmp_path)
+        assert memory.read_text(encoding="utf-8") == "# custom memory\n"
+
     def test_build_system_prompt_contains_routing(self):
         from nanobot_config import build_system_prompt
 

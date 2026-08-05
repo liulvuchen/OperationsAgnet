@@ -30,7 +30,7 @@ Desktop.ini
 .env
 .env.*
 
-# nanobot 运行时生成
+# nanobot 运行时生成（MEMORY.md / history.jsonl 由 prepare_nanobot_runtime 种子化）
 agent/nanobot_config.json
 agent/nanobot_workspace/sessions/
 agent/nanobot_workspace/memory/

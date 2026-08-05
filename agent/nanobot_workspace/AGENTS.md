@@ -4,6 +4,8 @@
 
 Use this file for project-specific preferences, recurring workflow conventions, and instructions you want the agent to remember for this workspace. Keep durable facts about the user in `USER.md`, personality/style guidance in `SOUL.md`, and long-term memory in `memory/MEMORY.md`.
 
+**Memory enabled:** `prepare_nanobot_runtime()` / `write_workspace_files()` ensures `memory/MEMORY.md` and `memory/history.jsonl` exist (project seed if missing). Dream (`dream_enabled=true`, every ~2h) consolidates facts into MEMORY.md / USER.md. Do not invent ops metrics from memory — call `agentic_search` each turn.
+
 ## Scheduled Reminders
 
 - Before scheduling reminders, check available skills and follow skill guidance first.

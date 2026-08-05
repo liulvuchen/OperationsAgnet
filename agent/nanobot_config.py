@@ -527,6 +527,58 @@ def build_mcp_servers_config(nb_cfg: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+# 长期记忆种子（须与 nanobot 自带 MEMORY.md 模板不同，否则不会注入 system prompt）
+_DEFAULT_MEMORY_MD = """# Long-term Memory
+
+本文件由 Dream（约每 2 小时）维护项目级长期事实；运行时注入 system prompt。
+运营指标数字必须以本轮工具结果为准，禁止仅凭本文件或会话记忆编造。
+
+## Project Context
+
+- 产品：美团外卖运营 AI 助手（nanobot Gateway / CLI / Web）
+- 默认门店：鲸条甄选超市（大居店），店铺 ID `29800447`，城市上海
+- 主检索工具：`agentic_search`（报表 RAG + 订单库 SQL）；纯地图走高德 MCP；纯天气走 weather skill
+- 规格路标：`spec/agent.md`、`spec/agentic_search.md`、`spec/意图识别框架.md`
+
+## Preferences
+
+- 回复风格：温暖事务风；有【程序化汇总表】时原样粘贴 HTML 表后再写结论
+- 语言：中文
+
+## Important Notes
+
+- `dream_enabled=true`：Dream 负责更新本文件与 USER.md；勿把提醒只写进 MEMORY.md（提醒用 cron / HEARTBEAT.md）
+- `memory/history.jsonl`：追加式事件日志，默认不整文件进上下文，需要时用 grep 检索
+"""
+
+
+def _is_blank_or_nanobot_memory_template(text: str) -> bool:
+    """空文件或仍是 nanobot 官方空模板时视为未启用，需写入项目种子。"""
+    body = (text or "").strip()
+    if not body:
+        return True
+    # nanobot/templates/memory/MEMORY.md 特征句（与 ContextBuilder 模板比对互补）
+    return (
+        "This file stores important information that should persist across sessions." in body
+        and "(Important facts about the user)" in body
+    )
+
+
+def ensure_workspace_memory_files(workspace: Path) -> None:
+    """启用 nanobot 双层记忆：确保 memory/MEMORY.md 与 history.jsonl 存在（不覆盖已有内容）。"""
+    memory_dir = workspace / "memory"
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    memory_file = memory_dir / "MEMORY.md"
+    history_file = memory_dir / "history.jsonl"
+    existing = ""
+    if memory_file.exists():
+        existing = memory_file.read_text(encoding="utf-8")
+    if _is_blank_or_nanobot_memory_template(existing):
+        memory_file.write_text(_DEFAULT_MEMORY_MD.lstrip("\n"), encoding="utf-8")
+    if not history_file.exists():
+        history_file.write_text("", encoding="utf-8")
+
+
 def write_workspace_files(workspace: Path) -> None:
     """写入 nanobot workspace 引导文件（SOUL 运行时 tool_loop + 全量/idle 归档）"""
     workspace.mkdir(parents=True, exist_ok=True)
@@ -537,6 +589,8 @@ def write_workspace_files(workspace: Path) -> None:
     (workspace / "SOUL.md").write_text(tool_loop, encoding="utf-8")
     (workspace / "SOUL_full.md").write_text(full, encoding="utf-8")
     (workspace / "SOUL_compact.md").write_text(idle, encoding="utf-8")
+    # 启用长期记忆：缺失时创建 MEMORY.md / history.jsonl（已有内容不覆盖，交 Dream 维护）
+    ensure_workspace_memory_files(workspace)
 
 
 def build_nanobot_config_dict() -> dict[str, Any]:

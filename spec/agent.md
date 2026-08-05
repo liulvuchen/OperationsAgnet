@@ -472,7 +472,22 @@ stateDiagram-v2
 4. `response_guidelines` 或 `response_guidelines_compact`
 5. `cot_protocol`（full）或 `cot_protocol_compact`（tool_loop，3 步摘要）
 
-`prepare_nanobot_runtime()` → `write_workspace_files()` 刷新上述三文件。
+`prepare_nanobot_runtime()` → `write_workspace_files()` 刷新上述三文件，并调用 `ensure_workspace_memory_files()` 启用长期记忆。
+
+### 7.2.1 长期记忆（memory/MEMORY.md）
+
+Nanobot 双层记忆（`dream_enabled=true`）：
+
+| 层 | 路径 | 作用 |
+| --- | --- | --- |
+| 长期事实 | `agent/nanobot_workspace/memory/MEMORY.md` | Dream 维护；非空且非官方空模板时注入 system prompt `# Memory` |
+| 事件日志 | `agent/nanobot_workspace/memory/history.jsonl` | 追加 JSONL；默认不整文件进上下文，可用 grep 检索 |
+
+约定：
+
+- `write_workspace_files()` 在文件缺失或空时写入**项目种子**（门店、工具路由、禁编造指标）；**不覆盖**已有 Dream 内容
+- 目录 `memory/` 在 `.gitignore` 中（运行时产物）；启动 Gateway/CLI/Web 时由 `prepare_nanobot_runtime` 自动创建
+- 运营数字仍须本轮 `agentic_search` 等工具取证，MEMORY 只记项目级事实与偏好
 
 ### 7.3 请求时 Prompt 压缩（主 Agent）
 
@@ -675,6 +690,8 @@ python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 | [`agent/agentic_search.py`](../agent/agentic_search.py) | LangGraph 编排 |
 | [`agent/nanobot_workspace/SOUL.md`](../agent/nanobot_workspace/SOUL.md) | 运行时系统提示（`tool_loop` 生成） |
 | [`agent/nanobot_workspace/SOUL_full.md`](../agent/nanobot_workspace/SOUL_full.md) | 全量 SOUL 归档 |
+| `agent/nanobot_workspace/memory/MEMORY.md` | 长期记忆（gitignore；启动时 ensure） |
+| `agent/nanobot_workspace/memory/history.jsonl` | 记忆事件日志（gitignore） |
 | [`agent/prompt_runtime.py`](../agent/prompt_runtime.py) | 请求时 Prompt 压缩网关 |
 | [`agent/nanobot_config.json`](../agent/nanobot_config.json) | 运行时 nanobot 配置（生成，gitignore） |
 | [`config.toml`](../config.toml) | 主配置 |
@@ -707,6 +724,7 @@ python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 | 2026-07-27 | C3：【程序化汇总表】须原样粘贴；成文开场+粘贴表+结论，禁止自填数字 |
 | 2026-07-27 | 钉钉 Markdown title：用正文首行替代框架默认 Nanobot Reply（会话列表预览） |
 | 2026-07-28 | 入站 QueryType SubAgent：L0∥分类+分型改写；漏斗 context_dep 跳过 L2；模型 qwen-flash→qwen3.5-35b-a3b |
+| 2026-08-05 | **启用 memory/MEMORY.md**：`ensure_workspace_memory_files` 种子化长期记忆；配合 Dream 注入 system prompt |
 
 ---
 
