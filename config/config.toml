@@ -180,6 +180,35 @@ max_session_messages = 40
 max_tool_result_chars = 8000
 context_window_tokens = 32000
 
+# 四层上下文压缩 C0–C3（agent/context_compress.py；与意图漏斗 L0–L3 无关）
+[context_compress]
+enabled = true
+context_window_tokens = 32000
+threshold_l1 = 0.40
+threshold_l2 = 0.60
+threshold_l3 = 0.80
+hysteresis_ratio = 0.08
+floor_ratio_l1 = 0.45
+floor_ratio_l2 = 0.85
+floor_ratio_l3 = 0.95
+deviation_max = 0.15
+acm_cooldown_sec = 120
+acm_same_tier_require_topic_change = true
+min_fill_for_acm = 0.28
+acm_low_fill_policy = "reject"
+hang_max_sec = 90
+emergency_truncate_on_hang = true
+commit_only_on_breakpoint = true
+dream_respects_context_epoch = true
+boundary_model = "qwen-turbo"
+summarize_model = "qwen3.5-35b-a3b"
+recall_topk = 3
+recall_max_tokens = 800
+recall_min_score = 0.35
+recall_block_after_unload_sec = 60
+session_memory_dir = "agent/nanobot_workspace/memory/session_memory"
+hot_recent_turns = 2
+
 # nanobot gateway 通道（生成 agent/nanobot_config.json -> channels）
 [nanobot_agent.channels]
 # 不在用户可见回复中展示工具调用行（如 agentic_search("...")、$ curl ...）；详情见右侧「执行过程」
@@ -258,6 +287,9 @@ default = 1200
 "query_rewrite.rewrite_conditional" = 500
 "operations_agent.weather_polish_system" = 700
 "operations_agent.weather_polish_user_template" = 200
+"operations_agent.context_compress_rules" = 400
+"context_compress.boundary_system" = 300
+"context_compress.summarize_system" = 400
 
 # 关键 prompt 下限：防过度裁剪导致模型看不懂意图
 [prompt_runtime.min_prompt_block_chars]

@@ -306,6 +306,35 @@ operations_agent:
     search_native_rag: 检索美团运营知识库（Faiss）。适用于商品/流量/交易/服务报表、门店 {store_id} 指标。输入自然语言问题。
     query_operations_db: 【调试专用】直连 operationsdb MySQL；正常运营问答请用 agentic_search。
     amap_mcp: 高德 MCP（mcp_amap-maps_*）：POI/路线/周边/maps_weather；纯地图优先 MCP，纯天气用 weather skill。
+    compress_context: 主动上下文压缩（ACM）。窗口偏长且处于安全间隙时可调用；立即返回已排队，不阻塞本轮业务工具。低 fill/冷却期/同档未换话题会被拒绝。勿每轮空调。
+    recall_unloaded_memory: 按需召回已卸载的会话记忆。仅当当前问题明确依赖更早对话片段时调用；限条限 token；禁止卸后立刻全量召回。运营指标仍须用 agentic_search，不得用召回数字顶替本轮查数。
+
+  context_compress_rules: |
+    ===上下文压缩（ACM）
+    - 窗口明显偏长且本轮业务工具已完成时，可调用 compress_context 排队压缩；立即 ack，勿等待压缩完成。
+    - 需要更早对话细节且非本轮工具结果时，可调用 recall_unloaded_memory；勿卸完立刻全量召回。
+    - 运营数字禁止用压缩摘要或召回顶替；须本轮 agentic_search。
+
+context_compress:
+  boundary_system: |
+    你是会话安全断点判定器。判断当前是否适合压缩上下文（子任务已结束、话题可切换、无未完成推理链）。
+    只输出 JSON：{"safe":true/false,"reason":"一句话"}
+  boundary_user_template: |
+    当前档位：{tier}
+    最近消息摘要：
+    {recent_summary}
+    是否安全断点？仅输出 JSON。
+  summarize_system: |
+    你是会话摘要压缩器。将可压缩区冷上下文改写成精简摘要，保留任务目标与指代锚点，删除寒暄与重复工具原文。
+    禁止编造数字；数字已由 facts_pin 钉扎，摘要中勿杜撰新指标。
+    只输出摘要正文。
+  summarize_user_template: |
+    目标压缩率约：{target_ratio}
+    facts_pin：
+    {facts_pin}
+    待压缩文本：
+    {cold_text}
+
 
   chat_welcome: |
     美团运营 AI 助手（Agentic Search）

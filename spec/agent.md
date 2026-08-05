@@ -701,6 +701,7 @@ python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 | [`spec/cot_protocol.md`](cot_protocol.md) | COT Step 1～8 / C1～C6 |
 | [`spec/agent_test.md`](agent_test.md) | Agent 集成 120 条用例表 |
 | [`spec/harness_system.md`](harness_system.md) | Harness 全局门禁规格 |
+| [`spec/context_compress.md`](context_compress.md) | 会话上下文压缩 C0–C3（与意图漏斗无关） |
 
 ---
 
@@ -725,6 +726,7 @@ python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 | 2026-07-27 | 钉钉 Markdown title：用正文首行替代框架默认 Nanobot Reply（会话列表预览） |
 | 2026-07-28 | 入站 QueryType SubAgent：L0∥分类+分型改写；漏斗 context_dep 跳过 L2；模型 qwen-flash→qwen3.5-35b-a3b |
 | 2026-08-05 | **启用 memory/MEMORY.md**：`ensure_workspace_memory_files` 种子化长期记忆；配合 Dream 注入 system prompt |
+| 2026-08-05 | 会话上下文压缩 C0–C3：`compress_context` / `recall_unloaded_memory`；见 [`spec/context_compress.md`](context_compress.md) |
 
 ---
 

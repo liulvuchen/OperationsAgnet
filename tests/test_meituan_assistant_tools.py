@@ -25,12 +25,20 @@ class TestOperationsToolSchemas:
             "agentic_search",
             "search_native_rag",
             "query_operations_db",
+            "compress_context",
+            "recall_unloaded_memory",
         ]
 
     def test_schema_has_question_param(self):
         for tool in tools_mod.build_operations_tools():
             schema = tool.to_schema()
             params = schema["function"]["parameters"]
+            if tool.name in ("compress_context",):
+                assert "suggested_ratio" in params["properties"]
+                continue
+            if tool.name in ("recall_unloaded_memory",):
+                assert "query" in params["properties"] or "question" in params["properties"]
+                continue
             assert "question" in params["properties"]
             assert "query" in params["properties"]
 

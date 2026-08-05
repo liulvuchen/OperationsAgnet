@@ -444,6 +444,12 @@ def build_system_prompt(variant: str = "full", *, workspace: Path | None = None)
     if cot:
         parts.append(_format_block(cot, fmt_kwargs))
 
+    # 上下文压缩 ACM / 召回说明（tool_loop / full）
+    if variant != "idle":
+        cc_rules = ops.get("context_compress_rules", "")
+        if cc_rules:
+            parts.append(_format_block(cc_rules, fmt_kwargs))
+
     # Canary 标识（出站泄露检测）
     if workspace is not None:
         if str(AGENT_DIR) not in sys.path:
@@ -548,6 +554,7 @@ _DEFAULT_MEMORY_MD = """# Long-term Memory
 ## Important Notes
 
 - `dream_enabled=true`：Dream 负责更新本文件与 USER.md；勿把提醒只写进 MEMORY.md（提醒用 cron / HEARTBEAT.md）
+- 会话上下文压缩（C0–C3）写出的 `dream_candidate` 事件可供合并；勿对直播 committed 窗口二次摘要（见 context_epoch）
 - `memory/history.jsonl`：追加式事件日志，默认不整文件进上下文，需要时用 grep 检索
 """
 

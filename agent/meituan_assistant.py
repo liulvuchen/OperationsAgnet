@@ -818,12 +818,69 @@ def _build_gateway_agent_hooks() -> list[Any]:
         _build_external_fetch_fence_hook(),
         _build_tool_fencing_hook(),
         _build_dingtalk_progress_hook(),
+        _build_context_compress_hook(),
     ]
     if is_langfuse_enabled():
         hooks.append(_build_langfuse_iteration_hook())
     if is_log_qa_enabled():
         hooks.insert(0, _build_pipeline_trace_hook())
     return hooks
+
+
+def _build_context_compress_hook() -> Any:
+    """回合间隙：更新 fill、挂起 Emergency、pending commit；注入 session_key。"""
+    from nanobot.agent.hook import AgentHook, AgentHookContext, AgentRunHookContext
+
+    class ContextCompressHook(AgentHook):
+        def __init__(self) -> None:
+            self._session_token: Any = None
+
+        async def before_run(self, context: AgentRunHookContext) -> None:
+            sk = str(getattr(context, "session_key", "") or "")
+            self._session_token = agent_tools.set_current_session_key(sk)
+            try:
+                import context_compress as cc
+
+                msgs = []
+                for m in list(getattr(context, "messages", None) or []):
+                    if isinstance(m, dict):
+                        msgs.append(m)
+                    else:
+                        msgs.append(
+                            {
+                                "role": str(getattr(m, "role", "user")),
+                                "content": str(getattr(m, "content", "")),
+                            }
+                        )
+                if msgs:
+                    cc.update_fill_from_messages(sk or "default", msgs)
+            except Exception:
+                pass
+
+        async def after_iteration(self, context: AgentHookContext) -> None:
+            sk = str(context.session_key or "") or "default"
+            try:
+                import context_compress as cc
+
+                # 工具 batch 结束后视为安全断点候选
+                if not context.tool_calls:
+                    cc.on_turn_breakpoint(sk)
+            except Exception:
+                pass
+
+        async def after_run(self, context: AgentRunHookContext) -> None:
+            sk = str(getattr(context, "session_key", "") or "") or "default"
+            try:
+                import context_compress as cc
+
+                cc.on_turn_breakpoint(sk)
+            except Exception:
+                pass
+            if self._session_token is not None:
+                agent_tools.reset_current_session_key(self._session_token)
+                self._session_token = None
+
+    return ContextCompressHook()
 
 
 def _build_pipeline_trace_hook() -> Any:

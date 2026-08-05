@@ -32,6 +32,7 @@ if sys.platform == "win32":
 import asyncio
 import contextvars
 import importlib.util
+import json
 import re
 import time
 from dataclasses import dataclass, field
@@ -1480,22 +1481,173 @@ class QueryOperationsDbTool(Tool):
         return await asyncio.to_thread(_run)
 
 
+_COMPRESS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "suggested_ratio": {
+            "type": "number",
+            "description": "建议压缩率 0~1；与兜底偏差过大时按兜底执行",
+        },
+        "target_tier": {
+            "type": "string",
+            "description": "目标档 C1/C2/C3，可选",
+        },
+        "session_key": {
+            "type": "string",
+            "description": "会话键；默认由运行时注入",
+        },
+    },
+    "required": [],
+}
+
+_RECALL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "query": {
+            "type": "string",
+            "description": "需要回溯的当前问题或线索",
+        },
+        "question": {
+            "type": "string",
+            "description": "与 query 同义",
+        },
+        "session_key": {
+            "type": "string",
+            "description": "会话键；默认由运行时注入",
+        },
+    },
+    "required": [],
+}
+
+_session_key_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "ops_session_key", default=""
+)
+
+
+def set_current_session_key(session_key: str) -> contextvars.Token:
+    """设置当前会话键（主路径注入）。"""
+    return _session_key_var.set(session_key or "")
+
+
+def reset_current_session_key(token: contextvars.Token) -> None:
+    """重置会话键。"""
+    _session_key_var.reset(token)
+
+
+def _current_session_key() -> str:
+    return _session_key_var.get() or ""
+
+
+@tool_parameters(_COMPRESS_SCHEMA)
+class CompressContextTool(Tool):
+    """ACM 主动上下文压缩：立即 ack 排队，不阻塞业务工具。"""
+
+    @property
+    def name(self) -> str:
+        return "compress_context"
+
+    @property
+    def description(self) -> str:
+        return get_tool_description(
+            "compress_context",
+            "主动上下文压缩（ACM）。立即返回已排队，不阻塞本轮业务工具。",
+        )
+
+    @property
+    def read_only(self) -> bool:
+        return False
+
+    async def execute(self, **kwargs: Any) -> str:
+        import context_compress as cc
+
+        session_key = str(kwargs.get("session_key") or _current_session_key() or "default")
+        ratio = kwargs.get("suggested_ratio")
+        tier = kwargs.get("target_tier")
+        topic_sig = ""
+        try:
+            state = _ir.get_dialogue_state(session_key)
+            topic_sig = cc.build_topic_signature(
+                getattr(state, "active_task", "") or getattr(state, "last_question", "") or "",
+                getattr(state, "slots", None) or {},
+            )
+            intent_type = str(getattr(state, "active_intent", "") or "")
+        except Exception:
+            intent_type = ""
+        result = cc.request_acm_compress(
+            session_key,
+            suggested_ratio=float(ratio) if ratio is not None else None,
+            topic_sig=topic_sig,
+            intent_type=intent_type,
+            target_tier=str(tier) if tier else None,
+        )
+        pipeline_trace(
+            "tool.compress_context",
+            status=result.get("status"),
+            queued=result.get("queued"),
+            reason=result.get("reason"),
+        )
+        return json.dumps(result, ensure_ascii=False)
+
+
+@tool_parameters(_RECALL_SCHEMA)
+class RecallUnloadedMemoryTool(Tool):
+    """按需召回已卸载会话记忆（两段协议）。"""
+
+    @property
+    def name(self) -> str:
+        return "recall_unloaded_memory"
+
+    @property
+    def description(self) -> str:
+        return get_tool_description(
+            "recall_unloaded_memory",
+            "按需召回已卸载的会话记忆；限条限 token；禁止卸后立刻全量召回。",
+        )
+
+    @property
+    def read_only(self) -> bool:
+        return True
+
+    async def execute(self, **kwargs: Any) -> str:
+        import context_compress as cc
+
+        session_key = str(kwargs.get("session_key") or _current_session_key() or "default")
+        query = str(kwargs.get("query") or kwargs.get("question") or "").strip()
+        result = cc.recall_unloaded_memory(session_key, query)
+        pipeline_trace(
+            "tool.recall_unloaded_memory",
+            status=result.get("status"),
+            stage=result.get("stage"),
+            n=len(result.get("chunks") or []),
+        )
+        return json.dumps(result, ensure_ascii=False)
+
+
 def build_operations_tools() -> list[Tool]:
-    """构建三业务工具实例"""
+    """构建业务工具实例（含上下文压缩）"""
     return [
         AgenticSearchTool(),
         SearchNativeRagTool(),
         QueryOperationsDbTool(),
+        CompressContextTool(),
+        RecallUnloadedMemoryTool(),
     ]
 
 
 def register_operations_tools(registry: Any, *, agent_mode: bool = True) -> list[str]:
     """向 nanobot ToolRegistry 注册业务工具
 
-    agent_mode=True（默认）时仅注册 agentic_search，避免 LLM 绕过跨源编排直连底层工具。
-    agent_mode=False 时注册全部三工具，供调试与单元测试直连后端。
+    agent_mode=True（默认）时注册 agentic_search + 上下文压缩工具。
+    agent_mode=False 时注册全部工具，供调试与单元测试直连后端。
     """
-    tools = [AgenticSearchTool()] if agent_mode else build_operations_tools()
+    if agent_mode:
+        tools: list[Tool] = [
+            AgenticSearchTool(),
+            CompressContextTool(),
+            RecallUnloadedMemoryTool(),
+        ]
+    else:
+        tools = build_operations_tools()
     names: list[str] = []
     for tool in tools:
         registry.register(tool)
