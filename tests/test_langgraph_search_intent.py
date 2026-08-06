@@ -74,8 +74,10 @@ class TestCategoryAggregateSubtasks:
         assert rag.data_domain == "商品分类销售"
         assert rag.disable_bm25 is True
         assert rag.force_bm25 is False
-        assert "商品分类销售" in rag.query
-        assert "商品数据 商品销售" not in rag.query
+        # 路径噪声已压缩；领域由 metadata 承担
+        assert "文具办公" in rag.query
+        assert "商品数据" not in rag.query
+        assert "商品分类销售" not in rag.query
         assert "category_aggregate_disable_bm25" in notes
 
 

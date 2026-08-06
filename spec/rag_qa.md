@@ -1158,10 +1158,12 @@ rag_qa:
 | 方法                                             | 职责                         |
 | ---------------------------------------------- | -------------------------- |
 | `get_embedding_model()`                        | 懒加载 SentenceTransformer 单例 |
-| `generate_embedding(text)`                     | 单条文本 → float32[1024]       |
-| `generate_embeddings_batch(texts, batch_size)` | 批量编码                       |
+| `generate_embedding(text)`                     | 单条文本 → float32[1024]（持 `local_model_lock`） |
+| `generate_embeddings_batch(texts, batch_size)` | 批量编码（持锁）                   |
 | `get_rerank_model()`                           | 懒加载 CrossEncoder 单例        |
-| `rerank(query, chunks, top_k)`                 | bge-reranker 对候选重排         |
+| `rerank(query, chunks, top_k)`                 | bge-reranker 对候选重排（持锁）     |
+| `local_model_lock()`                           | 本地 ST/CE 推理互斥（mixed 并行时串行化） |
+| `warmup_models(include_rerank, include_index)` | 预热模型 + Faiss/BM25 + 空推理   |
 
 
 ### 10.4 向量存储域
@@ -1405,6 +1407,7 @@ python data/rag/rag_qa.py eval --verbose       # 检索指标报告（§16.7）
 | 2026-07-24 | **data_domain 领域硬过滤**：路径推断 8 类领域；检索 `category∩domain∩time`；意图层 `infer_data_domain` + SubTask 传递；`backfill-domain` CLI |
 | 2026-07-27 | **类目汇总方案一**：意图强制 `商品分类销售`；SubTask `disable_bm25` 防 CSV 翻盘 |
 | 2026-07-27 | **Rerank 绝对门槛**：`score_threshold=0.35`（对齐 `rerank_threshold`）；低于门槛不入证据、不凑满 top_k；父块仅基于过滤后 hit |
+| 2026-08-06 | **首问加速**：`warmup_models` 预热 ST/CE + `load_persistence` + 空推理；`local_model_lock` 串行 encode/rerank；供 SQL/意图漏斗共享单例 |
 
 
 ---

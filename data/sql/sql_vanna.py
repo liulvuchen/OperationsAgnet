@@ -3,6 +3,7 @@
 
 import atexit
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -20,7 +21,6 @@ import pandas as pd
 import pymysql
 import yaml
 from openai import OpenAI
-from sentence_transformers import SentenceTransformer
 from vanna.legacy.base import VannaBase
 from vanna.legacy.exceptions import ValidationError
 from vanna.legacy.flask import VannaFlaskApp
@@ -398,6 +398,21 @@ SCHEMA_JOIN_RULES = (
 _schema_reranker = None
 
 
+def _get_rag_qa_module() -> Any:
+    """加载 rag_qa 模块（与 tools.get_rag_qa_module 同名单例，避免重复权重）"""
+    cached = sys.modules.get("rag_qa")
+    if cached is not None:
+        return cached
+    rag_path = PROJECT_ROOT / "data" / "rag" / "rag_qa.py"
+    spec = importlib.util.spec_from_file_location("rag_qa", rag_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"无法加载 rag_qa: {rag_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["rag_qa"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def is_schema_link_enabled() -> bool:
     """是否启用 Schema Linking，读取 [vanna_sql].schema_link_enabled"""
     return _parse_bool(get_vanna_sql_config().get("schema_link_enabled", True))
@@ -435,9 +450,17 @@ def _safe_sql_ident(name: str) -> str:
 
 
 def get_schema_reranker():
-    """懒加载 Schema Linking 用 CrossEncoder"""
+    """懒加载 Schema Linking 用 CrossEncoder；路径与 RAG 相同时复用单例"""
     global _schema_reranker
-    if _schema_reranker is None:
+    if _schema_reranker is not None:
+        return _schema_reranker
+    rag = _get_rag_qa_module()
+    schema_path = Path(get_schema_rerank_model()).resolve()
+    rag_cfg = rag.get_rag_qa_config()
+    rag_path = Path(str(rag_cfg.get("rerank_model") or "")).resolve()
+    if schema_path == rag_path and str(rag_cfg.get("rerank_model") or "").strip():
+        _schema_reranker = rag.get_rerank_model()
+    else:
         from sentence_transformers import CrossEncoder
 
         _schema_reranker = CrossEncoder(get_schema_rerank_model())
@@ -646,12 +669,14 @@ def rerank_schema_docs(
     question: str,
     docs: list[dict[str, Any]],
 ) -> list[tuple[dict[str, Any], float]]:
-    """CrossEncoder 精排 Schema 文档"""
+    """CrossEncoder 精排 Schema 文档（与 RAG 共用本地模型锁）"""
     if not docs:
         return []
+    rag = _get_rag_qa_module()
     model = get_schema_reranker()
     pairs = [(question, str(d.get("text") or "")) for d in docs]
-    scores = model.predict(pairs)
+    with rag.local_model_lock():
+        scores = model.predict(pairs)
     ranked = list(zip(docs, [float(s) for s in scores]))
     ranked.sort(key=lambda x: x[1], reverse=True)
     return ranked
@@ -1219,8 +1244,10 @@ class LanceDB_VectorStore(VannaBase):
             "n_results_documentation", N_RESULTS_DOCUMENTATION
         )
 
-        model_name = config.get("embedding_model", get_embedding_model())
-        self.embedding_model = SentenceTransformer(model_name)
+        # 复用 rag_qa 进程内 bge-m3 单例，避免与 RAG 重复加载
+        self.embedding_model = config.get("embedding_model_instance")
+        if self.embedding_model is None:
+            self.embedding_model = _get_rag_qa_module().get_embedding_model()
         self.db = lancedb.connect(self.path)
 
     @staticmethod
@@ -1244,9 +1271,9 @@ class LanceDB_VectorStore(VannaBase):
         return list(tables)
 
     def generate_embedding(self, data: str, **kwargs) -> list[float]:
-        # bge-m3 推荐对向量做 L2 归一化，便于余弦相似度检索
-        embedding = self.embedding_model.encode(data, normalize_embeddings=True)
-        return embedding.tolist()
+        # 走 rag_qa.generate_embedding：归一化 + 本地模型锁
+        vec = _get_rag_qa_module().generate_embedding(str(data or ""))
+        return np.asarray(vec, dtype=np.float32).tolist()
 
     def _search_table(self, table_name: str, question: str, limit: int) -> list[dict[str, Any]]:
         if table_name not in self._list_table_names():

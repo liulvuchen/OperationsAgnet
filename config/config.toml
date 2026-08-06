@@ -120,6 +120,8 @@ rewrite_enable_thinking = false
 # 方案一：类目汇总意图强制商品分类销售域，并关闭 BM25（防 SKU CSV 翻盘）
 category_aggregate_force_domain = true
 category_aggregate_disable_bm25 = true
+# 时间/领域已进 SubTask 元数据时，压缩 RAG 检索问句（去路径/时间噪声）
+compact_rag_query = true
 
 # vanna_sql 模块（data/sql/sql_vanna.py）
 [vanna_sql]

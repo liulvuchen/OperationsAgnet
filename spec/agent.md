@@ -231,7 +231,7 @@ MCP 工具名前缀：`mcp_amap-maps_`。配置见 [`config.toml`](../config.tom
 
 1. `validate_llm_credentials()` — 校验 `DEV_AGI_API_KEY` / `DEV_AGI_URL`
 2. `prepare_nanobot_runtime()` — 生成 `nanobot_config.json`、刷新 `SOUL.md`
-3. `warmup_backends()` — 预热 RAG（Gateway/Web/CLI 在 `main()` 中）
+3. `warmup_backends()` — 预热 RAG Embedding/Rerank + Faiss/BM25 索引空推理，以及 SQL 建连与 Schema Reranker（与 RAG 共享权重时仅触发懒加载）
 4. `create_nanobot()` / `AgentLoop.from_config` — 注册 [`tools.py`](../agent/tools.py) 运营三件套
 5. Gateway 额外：钉钉 patch、MCP `_connect_mcp()`
 
@@ -727,6 +727,7 @@ python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 | 2026-07-28 | 入站 QueryType SubAgent：L0∥分类+分型改写；漏斗 context_dep 跳过 L2；模型 qwen-flash→qwen3.5-35b-a3b |
 | 2026-08-05 | **启用 memory/MEMORY.md**：`ensure_workspace_memory_files` 种子化长期记忆；配合 Dream 注入 system prompt |
 | 2026-08-05 | 会话上下文压缩 C0–C3：`compress_context` / `recall_unloaded_memory`；见 [`spec/context_compress.md`](context_compress.md) |
+| 2026-08-06 | **首问加速**：`warmup_backends` 含索引与 SQL schema rerank；RAG/SQL/漏斗共享 bge 单例 + 本地模型锁 |
 
 ---
 

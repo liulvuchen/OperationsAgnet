@@ -255,8 +255,12 @@ JSON 非法时 **FallbackRewrite**：`rewritten_query = raw_question`，trace �
 
 | 配置 | 行为 |
 | --- | --- |
-| `parallel_mixed=true` 且子任务 >1 | `ThreadPoolExecutor` 并行 |
+| `parallel_mixed=true` 且子任务 >1 | `ThreadPoolExecutor` 并行（RAG∥SQL） |
 | 否则 | 顺序执行 |
+
+**本地模型串行（方案 2）**：并行只保留远端 LLM / MySQL；`rag_qa.local_model_lock` 串行化 Embedding / Rerank（含 SQL Schema Linking 的 CrossEncoder），避免 mixed 双线程抢同一 GPU/权重导致两边同时膨胀。
+
+**短 RAG query（方案 4）**：`[agentic_search].compact_rag_query=true`（默认）时，`compact_rag_search_query` 在建 SubTask / expand 后去掉已由 `time_*` / `data_category` / `data_domain` 承担的时间与路径噪声；`rewrite_decide` prompt 要求 `rag_query` 仅对象+指标，时间只写 `time_range`。
 
 `fuse_evidence()` / `merge_evidence()` 按子任务合并，标注 `[知识库]` / `[订单库]`。
 
@@ -330,6 +334,7 @@ retrieve_k = 20
 top_k_boost = 8
 retrieve_k_boost = 30
 parallel_mixed = true
+compact_rag_query = true
 use_llm_classify = true
 structured_rewrite = true
 langgraph_enabled = true
@@ -586,3 +591,4 @@ Gateway 与 CLI/Web 共用同一套 `agentic_search` 编排；主 Agent 系统�
 | 2026-07-27 | **程序化汇总表**：finalize 从参考片段抽类目→指标 HTML 表注入证据；主 Agent 原样粘贴成文 |
 | 2026-07-28 | 入站已可经 QueryType SubAgent 消歧；AS rewrite_decide 仍负责双轨；全库 qwen-flash→qwen3.5-35b-a3b |
 | 2026-07-28 | **方案 A**：`rewrite_max_tokens=512` + `rewrite_enable_thinking=false`；`call_llm(agentic_rewrite)` 下发，防思考链爆长 |
+| 2026-08-06 | **首问加速 1+2+3+4**：本地模型锁 + 共享 ST/CE；`compact_rag_query`；时间/路径不再堆进 rag_query |

@@ -1108,17 +1108,11 @@ def normalize_structured_rewrite(
             if domain:
                 notes.append(f"rag_query_autofill:data_domain:{domain}")
         else:
-            # 优先补领域路径提示，否则补类别路径提示
-            domain_hint = _ir.data_domain_rag_hints().get(domain or "", "")
-            cat_hint = _ir.data_category_rag_hints().get(cat, cat)
-            hint = domain_hint or cat_hint
-            path_tokens = ("交易数据", "商品数据", "流量数据", "服务数据", "商品列表")
-            if hint and hint not in rw.rag_query and not any(t in rw.rag_query for t in path_tokens):
-                rw.rag_query = f"{rw.rag_query.strip()} {hint}"
-                if domain_hint:
-                    notes.append(f"rag_query_augment:data_domain:{domain}")
-                else:
-                    notes.append(f"rag_query_augment:data_category:{cat}")
+            # 领域/类别由 SubTask 元数据硬过滤；不再把路径词堆进 rag_query
+            if domain:
+                notes.append(f"rag_query_skip_path_inject:data_domain:{domain}")
+            elif cat:
+                notes.append(f"rag_query_skip_path_inject:data_category:{cat}")
             # 类目汇总：纠正 LLM/改写误带的商品销售路径
             if domain == "商品分类销售" or _ir.is_category_sales_aggregate(src_q):
                 before = rw.rag_query
@@ -1139,7 +1133,7 @@ def normalize_structured_rewrite(
             notes.append(f"sql_query_autofill:data_category:{cat}")
         rw.intent_hint = "mixed"
 
-    # 时间契约：补全 time_range；仅日/仅月等缺省时才注入 rag_query 时间改写
+    # 时间契约：补全 time_range；检索靠元数据硬过滤，不再把时间 token 堆进 rag_query
     src_for_time = _category_source_question(question)
     parsed_tr = _ir.parse_question_time_range(src_for_time)
     if parsed_tr:
@@ -1154,21 +1148,12 @@ def normalize_structured_rewrite(
                 rw.time_range.start = parsed_tr["start"]
             if not str(rw.time_range.end or "").strip():
                 rw.time_range.end = parsed_tr["end"]
-    # 已有具体年月日：只保留 time_range 供检索，不再做时间改写注入
     if (
         needs_rag
-        and parsed_tr
-        and parsed_tr.get("needs_rewrite")
         and rw.time_range
         and (rw.time_range.start or rw.time_range.end)
     ):
-        start = str(rw.time_range.start or rw.time_range.end).strip()
-        end = str(rw.time_range.end or rw.time_range.start).strip()
-        suffix = _ir.format_time_query_suffix(start, end)
-        compact = suffix.split()[-1] if suffix else ""
-        if suffix and compact and compact not in (rw.rag_query or ""):
-            rw.rag_query = f"{(rw.rag_query or '').strip()} {suffix}".strip()
-            notes.append("rag_query_augment:time_range")
+        notes.append("rag_query_skip_time_inject:prefer_time_range")
 
     rw.partial = False
     if needs_rag and not rw.rag_query.strip():
@@ -1302,6 +1287,15 @@ def build_subtasks_from_structured(
             q = q.replace("商品数据 商品销售", "商品数据 商品分类销售")
             if "商品分类销售" not in q and "商品销售" in q:
                 q = q.replace("商品销售", "商品分类销售")
+        # 时间/领域已进元数据：压缩检索问句，降低 embedding/rerank 成本
+        if cfg.get("compact_rag_query", True):
+            q = compact_rag_search_query(
+                q,
+                data_category=cat,
+                data_domain=domain,
+                time_start=t_start,
+                time_end=t_end,
+            )
         return SubTask(
             task_id,
             TaskType.RAG,
@@ -1560,7 +1554,17 @@ def expand_rag_query(task: SubTask, attempt: int, reason: str, keywords: str = "
     try:
         rewritten = call_llm(system, user, profile="agentic_rewrite").strip()
         if rewritten and len(rewritten) >= 4:
-            return rewritten.strip('"').strip("'")
+            out = rewritten.strip('"').strip("'")
+            cfg = get_agentic_search_config()
+            if cfg.get("compact_rag_query", True):
+                return compact_rag_search_query(
+                    out,
+                    data_category=task.data_category or "",
+                    data_domain=task.data_domain or "",
+                    time_start=task.time_start or "",
+                    time_end=task.time_end or "",
+                )
+            return out
     except Exception:
         pass
     return task.query
@@ -1987,6 +1991,58 @@ def _short_query(query: str, max_len: int = 60) -> str:
     if len(q) <= max_len:
         return q
     return q[:max_len] + "..."
+
+
+# 已有 data_category/domain/time 元数据过滤时，从检索 query 剥离的路径噪声
+_RAG_PATH_NOISE_TOKENS = (
+    "商品数据",
+    "商品分类销售",
+    "商品销售",
+    "交易数据",
+    "门店成交明细",
+    "流量数据",
+    "门店流量明细",
+    "流量渠道明细",
+    "服务数据",
+    "商品列表",
+    "日数据",
+    "日均数据",
+)
+_RAG_TIME_NOISE_RE = re.compile(
+    r"(?:20\d{2}\s*年\s*)?\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?"
+    r"(?:\s*[-~至到]\s*(?:20\d{2}\s*年\s*)?\d{1,2}\s*月?(?:\s*\d{1,2}\s*日)?)?"
+    r"|20\d{2}-\d{2}-\d{2}"
+    r"|20\d{6}(?:\s*[-_]\s*20\d{6})?"
+    r"|20\d{4}(?!\d)"
+)
+
+
+def compact_rag_search_query(
+    query: str,
+    *,
+    data_category: str = "",
+    data_domain: str = "",
+    time_start: str = "",
+    time_end: str = "",
+) -> str:
+    """
+    缩短 RAG 检索问句：时间/路径已由 SubTask 元数据硬过滤时，从 query 去掉重复 token。
+    过短则回退原文，避免语义被掏空。
+    """
+    original = str(query or "").strip()
+    if not original:
+        return original
+    q = original
+    if time_start or time_end:
+        q = _RAG_TIME_NOISE_RE.sub(" ", q)
+    if data_category or data_domain:
+        for tok in _RAG_PATH_NOISE_TOKENS:
+            if tok in q:
+                q = q.replace(tok, " ")
+    q = re.sub(r"\s+", " ", q).strip()
+    if len(q) < 4:
+        return original
+    return q
 
 
 def _format_structured_rewrite_block(trace: SearchTrace) -> list[str]:

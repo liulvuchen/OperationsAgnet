@@ -1657,15 +1657,19 @@ def register_operations_tools(registry: Any, *, agent_mode: bool = True) -> list
 
 
 def warmup_backends(include_rerank: bool = True, warmup_sql: bool = True) -> None:
-    """启动时预热 RAG；SQL 可选预热（连接失败时不阻塞助手启动）"""
+    """启动时预热 RAG（模型+索引）与 SQL（连接+共享 rerank），避免首问冷启动"""
     rag_qa = get_rag_qa_module()
-    rag_qa.warmup_models(include_rerank=include_rerank)
+    rag_qa.warmup_models(include_rerank=include_rerank, include_index=True)
     if not warmup_sql:
         print("已跳过订单库/SQL 预热（首次 SQL 查询时再加载）", flush=True)
         return
     try:
-        # 预热：建连 + ensure_trained + 加载 embedding，避免首查冷启动
+        # 预热：建连 + ensure_trained + 复用 rag embedding 单例
         get_vanna_instance()
+        sql_vanna = get_sql_vanna_module()
+        # Schema Linking CrossEncoder（路径相同时即 RAG rerank 单例）
+        if include_rerank and hasattr(sql_vanna, "get_schema_reranker"):
+            sql_vanna.get_schema_reranker()
         print("订单库/SQL 后端预热完成", flush=True)
     except Exception as exc:
         sql_vanna = get_sql_vanna_module()

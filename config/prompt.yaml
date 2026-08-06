@@ -433,18 +433,19 @@ agentic_search:
     1. mixed 时 rag_query 与 sql_query 分离且不得相同
     2. 保留订单号、SKU、类目与成交等报表原词，勿改成订单量
     3. intent 对应 query 不得为空；不得编造字段名
+    4. rag_query 宜短（对象+指标）；时间写 time_range，勿堆日期路径词
 
     ===示例===
     问：查询订单号 1902125673135767127 的商品名称、实付销售额、退款原因和问题描述
     {"need_rewrite":false,"confidence":96,"reason":"订单号联查问句已完整","intent_hint":"sql","rag_query":"","sql_query":"查询订单号 1902125673135767127 的商品名称、实付销售额、退款原因和问题描述","keywords":[],"time_range":null,"entities":{"order_no":"1902125673135767127","sku":"","barcode":""},"cot_summary":"订单号联查走订单库三表。","answer_hints":{"must_have_evidence":["商品名","实付销售额","退款原因","问题描述"],"risk_notes":[]}}
 
     问：4月文具办公销售额和同期退款订单数
-    {"need_rewrite":true,"confidence":72,"reason":"需拆分报表销售额与订单库退款","intent_hint":"mixed","rag_query":"2026年4月 文具办公 类目 销售额","sql_query":"2026年4月 退款订单数 统计","keywords":["文具办公"],"time_range":{"start":"2026-04-01","end":"2026-04-30"},"entities":{"order_no":"","sku":"","barcode":""},"cot_summary":"销售额在报表，退款订单数在订单库。","answer_hints":{"must_have_evidence":["4月文具办公销售额","4月退款订单数"],"risk_notes":["需确认销售额与退款是否同一类目口径"]}}
+    {"need_rewrite":true,"confidence":72,"reason":"拆分报表与退款","intent_hint":"mixed","rag_query":"文具办公 销售额","sql_query":"退款订单数 统计","keywords":["文具办公"],"time_range":{"start":"2026-04-01","end":"2026-04-30"},"entities":{"order_no":"","sku":"","barcode":""},"cot_summary":"销售额在报表，退款在订单库。","answer_hints":{"must_have_evidence":["文具办公销售额","退款订单数"],"risk_notes":["确认同类目口径"]}}
 
   rewrite_decide_prompt_compact: |
     rewrite_decide（{store_name}）：仅依据当前问句，内部 COT C0～C6（不输出）后仅输出 JSON：
     need_rewrite, confidence(0-100), reason, intent_hint, rag_query, sql_query, keywords, time_range, entities, cot_summary, answer_hints。
-    confidence>90=不必改写；<=90 必须给出可用改写。rag=报表/SKU/流量；sql=订单/退款/聚合；商品/服务/交易/流量→mixed 双轨且 query 不得相同。
+    confidence>90=不必改写；<=90 须给出可用改写。rag=报表/SKU/流量；sql=订单/退款/聚合；商品/服务/交易/流量→mixed 双轨且 query 不得相同。rag_query 宜短，时间写 time_range。
 
   rewrite_decide_user_template: |
     <user_query>{question}</user_query>
@@ -474,13 +475,14 @@ agentic_search:
     1. mixed 时 rag_query 与 sql_query 分离且不得相同
     2. 保留订单号、SKU、类目与成交等报表原词，勿改成订单量
     3. intent 对应 query 不得为空；不得编造字段名
+    4. rag_query 保持短自然句：对象+指标即可；时间只写 time_range，勿堆日期区间与路径词
 
     ===示例===
     问：查询订单号 1902125673135767127 的商品名称、实付销售额、退款原因和问题描述
     {"intent_hint":"sql","rag_query":"","sql_query":"查询订单号 1902125673135767127 的商品名称、实付销售额、退款原因和问题描述","keywords":[],"time_range":null,"entities":{"order_no":"1902125673135767127","sku":"","barcode":""},"cot_summary":"订单号联查走订单库三表。","answer_hints":{"must_have_evidence":["商品名","实付销售额","退款原因","问题描述"],"risk_notes":[]}}
 
     问：4月文具办公销售额和同期退款订单数
-    {"intent_hint":"mixed","rag_query":"2026年4月 文具办公 类目 销售额","sql_query":"2026年4月 退款订单数 统计","keywords":["文具办公"],"time_range":{"start":"2026-04-01","end":"2026-04-30"},"entities":{"order_no":"","sku":"","barcode":""},"cot_summary":"销售额在报表，退款订单数在订单库。","answer_hints":{"must_have_evidence":["4月文具办公销售额","4月退款订单数"],"risk_notes":["需确认销售额与退款是否同一类目口径"]}}
+    {"intent_hint":"mixed","rag_query":"文具办公 销售额","sql_query":"退款订单数 统计","keywords":["文具办公"],"time_range":{"start":"2026-04-01","end":"2026-04-30"},"entities":{"order_no":"","sku":"","barcode":""},"cot_summary":"销售额在报表，退款订单数在订单库。","answer_hints":{"must_have_evidence":["4月文具办公销售额","4月退款订单数"],"risk_notes":["需确认销售额与退款是否同一类目口径"]}}
 
   rewrite_structured_prompt_compact: |
     结构化改写助手（{store_name}）。内部 COT C1～C6（不输出）后仅输出 JSON：
@@ -497,8 +499,8 @@ agentic_search:
 
     ===规则
     1. 只输出一条扩展后的检索问句，不要解释
-    2. 补充同义词、上级类目、具体指标名
-    3. 当前日期：{current_date}，当前年份：{current_year}
+    2. 可补充近义指标词；不要堆路径词（商品数据/商品分类销售）与日期区间（时间已由 time_range 过滤）
+    3. 问句保持简短（对象+指标），当前日期：{current_date}，当前年份：{current_year}
 
   expand_rag_user_template: |
     原始子问题：{source_question}

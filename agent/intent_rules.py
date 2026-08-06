@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import tomllib
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
@@ -995,7 +996,7 @@ def _get_embedding_model_path() -> str:
 
 
 def _get_bge_model() -> Any:
-    """本地 bge-m3 单例；重载模块时 NameError 安全。"""
+    """本地 bge-m3：复用 rag_qa 进程内单例。"""
     global _BGE_MODEL
     try:
         cached = _BGE_MODEL
@@ -1003,12 +1004,20 @@ def _get_bge_model() -> Any:
         cached = None
     if cached is not None:
         return cached
-    model_path = _get_embedding_model_path()
-    if not model_path:
-        raise ValueError("config.toml [rag_qa] embedding_model 未配置")
-    from sentence_transformers import SentenceTransformer
+    rag_path = PROJECT_ROOT / "data" / "rag" / "rag_qa.py"
+    # intent_rules 在 agent/ 下；与 tools 同名单例加载 rag_qa
+    import importlib.util
+    import sys
 
-    model = SentenceTransformer(model_path)
+    mod = sys.modules.get("rag_qa")
+    if mod is None:
+        spec = importlib.util.spec_from_file_location("rag_qa", rag_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"无法加载 rag_qa: {rag_path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["rag_qa"] = mod
+        spec.loader.exec_module(mod)
+    model = mod.get_embedding_model()
     _BGE_MODEL = model
     return model
 
@@ -1020,23 +1029,27 @@ def _prototype_similarity(question: str) -> tuple[float, str]:
         return 0.0, ""
     try:
         import numpy as np
+        import sys
 
         model = _get_bge_model()
-        q_vec = np.asarray(
-            model.encode(question, normalize_embeddings=True), dtype=np.float32
-        )
+        rag = sys.modules.get("rag_qa")
+        lock_cm = rag.local_model_lock() if rag is not None else nullcontext()
         best_score = 0.0
         best_intent = ""
-        for item in prototypes:
-            text = item["text"]
-            intent = item["intent"]
-            p_vec = np.asarray(
-                model.encode(text, normalize_embeddings=True), dtype=np.float32
+        with lock_cm:
+            q_vec = np.asarray(
+                model.encode(question, normalize_embeddings=True), dtype=np.float32
             )
-            sim = float(np.dot(q_vec, p_vec))
-            if sim > best_score:
-                best_score = sim
-                best_intent = intent
+            for item in prototypes:
+                text = item["text"]
+                intent = item["intent"]
+                p_vec = np.asarray(
+                    model.encode(text, normalize_embeddings=True), dtype=np.float32
+                )
+                sim = float(np.dot(q_vec, p_vec))
+                if sim > best_score:
+                    best_score = sim
+                    best_intent = intent
         return best_score, best_intent
     except Exception as exc:
         logger.warning("原型相似度计算失败: %s", exc)

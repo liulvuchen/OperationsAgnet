@@ -12,6 +12,7 @@ import os
 import pickle
 import re
 import sys
+import threading
 import time
 import tomllib
 from contextlib import contextmanager
@@ -64,8 +65,17 @@ _config_mtime: float = 0.0
 _prompts_cache: dict[str, Any] | None = None
 _prompts_mtime: float = 0.0
 _persistence_cache: dict[str, Any] | None = None
+# mixed 并行时串行化本地 ST/CE 推理，避免与 SQL Schema Linking 抢同一权重
+_LOCAL_MODEL_LOCK = threading.RLock()
 
 logger = logging.getLogger("rag_qa")
+
+
+@contextmanager
+def local_model_lock():
+    """本地 Embedding / Rerank 推理互斥锁（可重入）"""
+    with _LOCAL_MODEL_LOCK:
+        yield
 
 
 @dataclass
@@ -754,7 +764,8 @@ def generate_embedding(text: str) -> np.ndarray:
     cfg = get_rag_qa_config()
     normalize = _parse_bool(cfg.get("normalize_embeddings", True))
     model = get_embedding_model()
-    vec = model.encode(text, normalize_embeddings=normalize)
+    with local_model_lock():
+        vec = model.encode(text, normalize_embeddings=normalize)
     return np.asarray(vec, dtype=np.float32)
 
 
@@ -770,12 +781,13 @@ def generate_embeddings_batch(
     batch_size = batch_size or int(cfg.get("batch_size", 32))
     normalize = _parse_bool(cfg.get("normalize_embeddings", True))
     model = get_embedding_model()
-    vectors = model.encode(
-        texts,
-        batch_size=batch_size,
-        normalize_embeddings=normalize,
-        show_progress_bar=len(texts) > 100,
-    )
+    with local_model_lock():
+        vectors = model.encode(
+            texts,
+            batch_size=batch_size,
+            normalize_embeddings=normalize,
+            show_progress_bar=len(texts) > 100,
+        )
     return np.asarray(vectors, dtype=np.float32)
 
 
@@ -801,10 +813,11 @@ def rerank(
     model = get_rerank_model()
     pairs = [(query, meta["text"]) for _, meta in candidates]
     scores: list[float] = []
-    for i in range(0, len(pairs), batch_size):
-        batch = pairs[i : i + batch_size]
-        batch_scores = model.predict(batch)
-        scores.extend(float(s) for s in batch_scores)
+    with local_model_lock():
+        for i in range(0, len(pairs), batch_size):
+            batch = pairs[i : i + batch_size]
+            batch_scores = model.predict(batch)
+            scores.extend(float(s) for s in batch_scores)
     ranked = sorted(
         zip(candidates, scores),
         key=lambda x: x[1],
@@ -813,11 +826,26 @@ def rerank(
     return [(cid, score, meta) for (cid, meta), score in ranked[:top_k]]
 
 
-def warmup_models(include_rerank: bool = True) -> None:
-    """预加载 Embedding / Rerank 模型，避免首次检索冷启动"""
+def warmup_models(
+    include_rerank: bool = True,
+    include_index: bool = True,
+    run_dummy_infer: bool = True,
+) -> None:
+    """预加载 Embedding / Rerank / Faiss 索引，并可选跑一次空推理"""
     get_embedding_model()
     if include_rerank:
         get_rerank_model()
+    if include_index:
+        try:
+            load_persistence()
+            logger.info("RAG 索引已预热进内存")
+        except FileNotFoundError as exc:
+            logger.warning("跳过索引预热（索引不存在）: %s", exc)
+    if run_dummy_infer:
+        # 触发 CUDA/ORT 首次编译，避免首问再付冷启动
+        generate_embedding("预热")
+        if include_rerank:
+            rerank("预热", [("warmup", {"text": "预热文本"})], top_k=1)
 
 
 def _get_build_batch_size() -> int:

@@ -73,8 +73,8 @@ class TestNormalizeStructuredRewrite:
         assert isinstance(out, as_mod.FallbackRewrite)
         assert notes == []
 
-    def test_time_range_autofill_and_rag_query_augment(self):
-        # 仅月：需补年并注入 rag_query
+    def test_time_range_autofill_skips_rag_query_inject(self):
+        # 仅月：补全 time_range；时间不再注入 rag_query
         q = "5月流量数据中门店曝光量变化趋势？"
         rw = as_mod.StructuredRewrite(
             intent_hint="mixed",
@@ -86,8 +86,9 @@ class TestNormalizeStructuredRewrite:
         assert isinstance(out, as_mod.StructuredRewrite)
         assert out.time_range is not None
         assert out.time_range.start.endswith("-05-01")
-        assert "202605" in (out.rag_query or "")
-        assert any("rag_query_augment:time_range" in n for n in notes)
+        # 时间进 time_range 元数据，不再注入 rag_query
+        assert "202605" not in (out.rag_query or "")
+        assert any("rag_query_skip_time_inject" in n for n in notes)
 
     def test_full_ymd_skips_time_query_rewrite(self):
         # 已有具体年月日：只填 time_range，不做时间改写注入
@@ -105,3 +106,4 @@ class TestNormalizeStructuredRewrite:
         assert out.time_range.end == "2026-05-30"
         assert "20260501-20260530" not in (out.rag_query or "")
         assert "rag_query_augment:time_range" not in notes
+        assert any("rag_query_skip_time_inject" in n for n in notes)

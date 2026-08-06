@@ -345,3 +345,33 @@ class TestProgrammaticEvidenceTable:
     def test_no_inject_without_fragments(self):
         raw = "未检索到有效证据。"
         assert as_mod.inject_programmatic_evidence_table(raw) == raw
+
+
+class TestCompactRagSearchQuery:
+    """方案4：元数据已过滤时压缩 RAG 检索问句"""
+
+    def test_strip_time_and_path_noise(self):
+        q = (
+            "胶带胶水类目 2026年4月 销售额 销量 订单量 日均数据 日数据 "
+            "商品数据 商品分类销售 202604 20260401-20260430"
+        )
+        out = as_mod.compact_rag_search_query(
+            q,
+            data_category="商品",
+            data_domain="商品分类销售",
+            time_start="2026-04-01",
+            time_end="2026-04-30",
+        )
+        assert "胶带胶水" in out
+        assert "销售额" in out
+        assert "商品分类销售" not in out
+        assert "20260401" not in out
+        assert "日数据" not in out
+        assert len(out) < len(q)
+
+    def test_keep_original_when_too_short(self):
+        q = "2026年4月"
+        out = as_mod.compact_rag_search_query(
+            q, time_start="2026-04-01", time_end="2026-04-30"
+        )
+        assert out == q

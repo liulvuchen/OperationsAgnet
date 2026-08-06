@@ -125,7 +125,7 @@
 **在线**（`generate_sql` → `get_sql_prompt`）：
 
 1. 问句 embedding → `schema_docs` TopK（`schema_retrieve_k`，默认 10）。
-2. bge-reranker 精排（`schema_rerank_model`）。
+2. bge-reranker 精排（`schema_rerank_model`；与 `[rag_qa].rerank_model` 路径相同时复用 `rag_qa.get_rerank_model()` 单例，并走 `local_model_lock`）。
 3. 按表聚合得分，取 `schema_rerank_top_tables`（默认 2）；**JOIN 补全**：售后/问题表出现或问句含退款/问题单时强制补 `order_product_item` 等；**无联表信号时剔除** `order_after_sales` / `order_problem`。
 4. 取精排 **Top-M 列卡**（`schema_prompt_top_columns`，默认 10）+ 同表关键列兜底；与 MySQL 列目录（或 docs 回退）合并为 **Allowlist**。
 5. Prompt 注入：`sql_schema_allowlist_constraint` + 每表「允许列」完整清单 + Top 列短业务义 +「其他列」仅名；**不**注入长示例/全列卡原文。列名必须 ∈ 清单，禁止编造（如不存在的 `product_category_level1`）。
@@ -165,7 +165,7 @@
 | 项目 | 值 |
 |------|-----|
 | 模型 | BAAI/bge-m3 |
-| 本地路径 | `config.toml → vanna_sql.embedding_model`（默认 `D:/dev/models/BAAI/bge-m3`） |
+| 本地路径 | `config.toml → vanna_sql.embedding_model`（默认与 `[rag_qa].embedding_model` 同路径；运行时复用 `rag_qa.get_embedding_model()` 单例） |
 | 加载方式 | `SentenceTransformer(model_path)` |
 | 向量维度 | 1024 |
 | 归一化 | `normalize_embeddings=True`（L2 归一化） |
@@ -790,6 +790,7 @@ Constrain Lint：禁止 LangChain SQL Agent 双路径（C4）；`run_sql` 执行
 | 2026-07-21 | **方案 B**：`sql_examples.yaml` ≥30 样例；问句嵌入；`n_results_sql`/`max_sql_few_shot` 配置化；约束扩展 C1～C9；TDD 红-绿-重构 |
 | 2026-07-27 | **方案 A Schema Linking**：表卡+列卡 → TopK → Rerank → Top2 表（JOIN 补全）拼进 Prompt；`train-schema` CLI |
 | 2026-07-28 | **A+B Prompt 压缩**：列级 Top-M + 真列 Allowlist 强约束；无联表信号剪枝售后/问题表；few-shot 默认 2 + 置顶/intent 去重；C9 下限 ≥2 |
+| 2026-08-06 | **共享本地模型**：LanceDB embedding / Schema Rerank 复用 `rag_qa` 单例与 `local_model_lock`；启动 `warmup_backends` 触发 schema reranker |
 
 ---
 
