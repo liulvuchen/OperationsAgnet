@@ -1323,8 +1323,13 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
         with gr.Row():
             submit = gr.Button("发送", variant="primary")
             clear = gr.Button("清空")
+        # 发送下方推荐问题：点击填入输入框，再点发送发起查询
         if suggestions:
-            gr.Examples(examples=[[s] for s in suggestions], inputs=msg, label="推荐对话")
+            gr.Markdown("**推荐问题**（点击填入输入框，再点发送）")
+            with gr.Column():
+                for q in suggestions:
+                    q_btn = gr.Button(q, variant="secondary", size="sm")
+                    q_btn.click(lambda _q=q: _q, outputs=msg)
 
         submit.click(respond, inputs=[msg, chatbot], outputs=[chatbot, trace_panel]).then(
             lambda: "", outputs=msg
