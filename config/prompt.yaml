@@ -315,6 +315,15 @@ operations_agent:
     - 需要更早对话细节且非本轮工具结果时，可调用 recall_unloaded_memory；勿卸完立刻全量召回。
     - 运营数字禁止用压缩摘要或召回顶替；须本轮 agentic_search。
 
+  chat_welcome: |
+    美团运营 AI 助手（Agentic Search）
+    可问报表数据（知识库）或订单库（SQL）。输入 exit 退出。
+
+  prompt_suggestions:
+    - "4月胶带胶水类目的销售额是多少？"
+    - "查询订单号 2002175450414964344 包含哪些商品？"
+    - "4月胶带胶水类目销售额以及4月份的订单数量，计算得到平均每天单价是多少？"
+
 context_compress:
   boundary_system: |
     你是会话安全断点判定器。判断当前是否适合压缩上下文（子任务已结束、话题可切换、无未完成推理链）。
@@ -334,16 +343,6 @@ context_compress:
     {facts_pin}
     待压缩文本：
     {cold_text}
-
-
-  chat_welcome: |
-    美团运营 AI 助手（Agentic Search）
-    可问报表数据（知识库）或订单库（SQL）。输入 exit 退出。
-
-  prompt_suggestions:
-    - "4月胶带胶水类目的销售额是多少？"
-    - "查询订单号 2002175450414964344 包含哪些商品？"
-    - "4月胶带胶水类目销售额以及4月份的订单数量，计算得到平均每天单价是多少？"
 
 agentic_search:
   classify_prompt: |

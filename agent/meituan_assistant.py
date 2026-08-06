@@ -1244,8 +1244,16 @@ def _load_prompt_suggestions() -> list[str]:
     prompts = agent_tools.load_operations_agent_prompts()
     suggestions = prompts.get("prompt_suggestions") or []
     if not isinstance(suggestions, list):
-        return []
-    return [str(s).strip() for s in suggestions if str(s).strip()]
+        suggestions = []
+    out = [str(s).strip() for s in suggestions if str(s).strip()]
+    if out:
+        return out
+    # 兜底：避免 prompt.yaml 键位错误时 Web 无推荐问题
+    return [
+        "4月胶带胶水类目的销售额是多少？",
+        "查询订单号 2002175450414964344 包含哪些商品？",
+        "4月胶带胶水类目销售额以及4月份的订单数量，计算得到平均每天单价是多少？",
+    ]
 
 
 def run_gradio(bot: Any, host: str, port: int) -> None:
@@ -1254,6 +1262,7 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
     import uuid
 
     suggestions = _load_prompt_suggestions()
+    print(f"Web 推荐问题数量: {len(suggestions)}", flush=True)
 
     def _web_session_key(request: Any = None) -> str:
         """按浏览器会话隔离，避免 web:default 串话。"""
