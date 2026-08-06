@@ -1255,7 +1255,7 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
 
     suggestions = _load_prompt_suggestions()
 
-    def _web_session_key(request: gr.Request | None = None) -> str:
+    def _web_session_key(request: Any = None) -> str:
         """按浏览器会话隔离，避免 web:default 串话。"""
         try:
             headers = getattr(request, "headers", None) or {}
@@ -1276,7 +1276,7 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
     async def respond(
         message: str,
         history: list[dict[str, str]] | None,
-        request: gr.Request | None = None,
+        request: Any = None,
     ):
         if not message.strip():
             yield history or [], _empty_trace_html()
