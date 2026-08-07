@@ -1256,8 +1256,247 @@ def _load_prompt_suggestions() -> list[str]:
     ]
 
 
+# Gradio Web 对话壳：参考「用户灰气泡 + 助手文档风 + 底部胶囊输入」
+_WEB_UI_CSS = """
+@import url('https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600;700&family=Outfit:wght@600;700&display=swap');
+
+:root {
+  --ops-bg: #f7f7f5;
+  --ops-surface: #ffffff;
+  --ops-ink: #1a1a1a;
+  --ops-muted: #6b7280;
+  --ops-line: #e8e8e4;
+  --ops-user-bubble: #efefec;
+  --ops-accent: #1f2937;
+  --ops-accent-soft: #fff3bf;
+  --ops-shadow: 0 8px 28px rgba(26, 26, 26, 0.08);
+  --ops-radius-pill: 28px;
+  --ops-font: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --ops-display: "Outfit", "Noto Sans SC", sans-serif;
+}
+
+.gradio-container {
+  max-width: 920px !important;
+  margin: 0 auto !important;
+  font-family: var(--ops-font) !important;
+  background: var(--ops-bg) !important;
+  min-height: 100vh;
+  padding-bottom: 28px !important;
+}
+footer { display: none !important; }
+.main { background: transparent !important; }
+
+#ops-app {
+  gap: 0 !important;
+  min-height: calc(100vh - 32px);
+}
+
+#ops-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 18px 8px 10px;
+  gap: 12px;
+}
+#ops-brand {
+  font-family: var(--ops-display);
+  font-size: 1.35rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ops-ink);
+  margin: 0;
+  line-height: 1.2;
+}
+#ops-brand-sub {
+  margin: 4px 0 0;
+  font-size: 0.82rem;
+  color: var(--ops-muted);
+  font-weight: 400;
+}
+#ops-new-chat {
+  border-radius: 999px !important;
+  border: 1px solid var(--ops-line) !important;
+  background: var(--ops-surface) !important;
+  color: var(--ops-ink) !important;
+  box-shadow: none !important;
+  min-width: 118px !important;
+  font-size: 0.9rem !important;
+}
+#ops-new-chat:hover {
+  background: #f3f3f0 !important;
+}
+
+#ops-chat {
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+#ops-chat .wrapper,
+#ops-chat .bubble-wrap,
+#ops-chat [class*="bubble-gap"] {
+  background: transparent !important;
+}
+#ops-chat .message-row {
+  padding: 6px 4px !important;
+}
+/* 用户：右侧浅灰圆角气泡 */
+#ops-chat .message-row.user-row .message,
+#ops-chat .user .message,
+#ops-chat [data-testid="user"] .message {
+  background: var(--ops-user-bubble) !important;
+  color: var(--ops-ink) !important;
+  border: none !important;
+  border-radius: 18px 18px 6px 18px !important;
+  box-shadow: none !important;
+  padding: 12px 16px !important;
+  max-width: min(78%, 640px) !important;
+  font-size: 0.95rem !important;
+  line-height: 1.55 !important;
+}
+/* 助手：无气泡，文档风正文 */
+#ops-chat .message-row.bot-row .message,
+#ops-chat .bot .message,
+#ops-chat [data-testid="bot"] .message {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  padding: 4px 6px !important;
+  max-width: 100% !important;
+  color: var(--ops-ink) !important;
+  font-size: 0.98rem !important;
+  line-height: 1.7 !important;
+}
+#ops-chat .bot .message h1,
+#ops-chat .bot .message h2,
+#ops-chat .bot .message h3,
+#ops-chat [data-testid="bot"] .message strong {
+  color: var(--ops-ink);
+}
+#ops-chat .avatar-container,
+#ops-chat .avatar {
+  display: none !important;
+}
+#ops-chat .placeholder,
+#ops-chat .empty {
+  color: var(--ops-muted) !important;
+}
+
+#ops-status {
+  color: var(--ops-muted);
+  font-size: 0.82rem;
+  padding: 0 8px 8px;
+  min-height: 1.2em;
+}
+
+#ops-trace-acc {
+  margin: 4px 4px 12px !important;
+  border: 1px solid var(--ops-line) !important;
+  border-radius: 14px !important;
+  background: var(--ops-surface) !important;
+  overflow: hidden;
+}
+#ops-trace-acc .label-wrap {
+  font-size: 0.88rem !important;
+  color: var(--ops-muted) !important;
+}
+#ops-trace-panel {
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 4px 2px 8px;
+}
+#ops-trace-panel .exec-trace {
+  max-height: none;
+}
+
+#ops-composer {
+  position: sticky;
+  bottom: 8px;
+  z-index: 20;
+  padding: 0 4px;
+  margin-top: auto;
+}
+#ops-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 10px;
+  padding: 0 2px;
+}
+#ops-chips button {
+  border-radius: 999px !important;
+  border: 1px solid var(--ops-line) !important;
+  background: var(--ops-surface) !important;
+  color: var(--ops-ink) !important;
+  font-size: 0.8rem !important;
+  padding: 6px 12px !important;
+  box-shadow: none !important;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#ops-chips button:hover {
+  background: var(--ops-accent-soft) !important;
+  border-color: #f0df7a !important;
+}
+
+#ops-input-pill {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  background: var(--ops-surface);
+  border: 1px solid var(--ops-line);
+  border-radius: var(--ops-radius-pill);
+  box-shadow: var(--ops-shadow);
+  padding: 10px 12px 10px 18px;
+}
+#ops-input-pill .wrap,
+#ops-input-pill textarea,
+#ops-msg textarea {
+  border: none !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  font-size: 0.98rem !important;
+  line-height: 1.5 !important;
+  color: var(--ops-ink) !important;
+  resize: none !important;
+}
+#ops-msg {
+  flex: 1;
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+#ops-msg label { display: none !important; }
+#ops-msg textarea::placeholder {
+  color: #9ca3af !important;
+}
+#ops-send {
+  border-radius: 999px !important;
+  min-width: 72px !important;
+  height: 42px !important;
+  background: var(--ops-accent) !important;
+  color: #fff !important;
+  border: none !important;
+  font-weight: 600 !important;
+}
+#ops-send:hover {
+  background: #111827 !important;
+}
+
+@media (max-width: 720px) {
+  .gradio-container { max-width: 100% !important; padding: 0 8px 20px !important; }
+  #ops-chat .message-row.user-row .message,
+  #ops-chat .user .message {
+    max-width: 92% !important;
+  }
+  #ops-brand { font-size: 1.15rem; }
+}
+"""
+
+
 def run_gradio(bot: Any, host: str, port: int) -> None:
-    """Gradio Web 界面"""
+    """Gradio Web 界面（对话居中 + 底部胶囊输入 + 可折叠执行过程）"""
     import gradio as gr
     import uuid
 
@@ -1288,14 +1527,14 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
         request: Any = None,
     ):
         if not message.strip():
-            yield history or [], _empty_trace_html()
+            yield history or [], _empty_trace_html(), ""
             return
 
         session_key = _web_session_key(request)
         history = list(history or [])
         history.append({"role": "user", "content": message})
-        placeholder = {"role": "assistant", "content": "思考中..."}
-        yield history + [placeholder], ExecutionTraceBuilder(message).render_html()
+        placeholder = {"role": "assistant", "content": "正在思考…"}
+        yield history + [placeholder], ExecutionTraceBuilder(message).render_html(), "思考中…"
 
         builder = ExecutionTraceBuilder(message)
         final_content = ""
@@ -1305,48 +1544,100 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
             final_content = content or final_content
             streaming_history = list(history)
             streaming_history.append(
-                {"role": "assistant", "content": final_content or "思考中..."}
+                {"role": "assistant", "content": final_content or "正在思考…"}
             )
-            yield streaming_history, trace_html
+            yield streaming_history, trace_html, "思考中…"
 
         history.append(
             {"role": "assistant", "content": final_content or "（无文本回复）"}
         )
-        yield history, builder.render_html()
+        yield history, builder.render_html(), "思考已完成"
+
+    def _new_conversation():
+        return [], _empty_trace_html(), "", ""
+
+    theme = gr.themes.Soft(
+        primary_hue="stone",
+        secondary_hue="stone",
+        neutral_hue="stone",
+        font=[gr.themes.GoogleFont("Noto Sans SC"), "PingFang SC", "sans-serif"],
+    ).set(
+        body_background_fill="#f7f7f5",
+        block_background_fill="#ffffff",
+        border_color_primary="#e8e8e4",
+        button_primary_background_fill="#1f2937",
+        button_primary_text_color="#ffffff",
+    )
 
     with gr.Blocks(
         title="美团运营 AI 助手",
-        css=".exec-trace { max-height: 520px; overflow-y: auto; } .exec-trace p { margin: 0; }",
+        css=_WEB_UI_CSS,
+        theme=theme,
+        fill_height=True,
     ) as demo:
-        gr.Markdown("# 美团运营 AI 助手\n鲸条甄选超市（大居店）运营报表与订单库 Agentic Search 问答")
-        with gr.Row():
-            chatbot = gr.Chatbot(height=520, label="对话", type="messages")
-            with gr.Column():
-                gr.Markdown("### 执行过程")
-                trace_panel = gr.HTML(value=_empty_trace_html())
-        msg = gr.Textbox(
-            label="输入",
-            placeholder="输入运营或订单问题，或点击下方推荐问题…",
-            lines=2,
-        )
-        with gr.Row():
-            submit = gr.Button("发送", variant="primary")
-            clear = gr.Button("清空")
-        # 发送下方推荐问题：点击填入输入框，再点发送发起查询
-        if suggestions:
-            gr.Markdown("**推荐问题**（点击填入输入框，再点发送）")
-            with gr.Column():
-                for q in suggestions:
-                    q_btn = gr.Button(q, variant="secondary", size="sm")
-                    q_btn.click(lambda _q=q: _q, outputs=msg)
+        with gr.Column(elem_id="ops-app", elem_classes=["ops-app"]):
+            with gr.Row(elem_id="ops-topbar"):
+                gr.HTML(
+                    "<div>"
+                    '<p id="ops-brand">美团运营 AI 助手</p>'
+                    '<p id="ops-brand-sub">鲸条甄选超市（大居店）· 报表与订单问答</p>'
+                    "</div>"
+                )
+                new_chat = gr.Button("＋ 全新对话", elem_id="ops-new-chat", scale=0)
 
-        submit.click(respond, inputs=[msg, chatbot], outputs=[chatbot, trace_panel]).then(
+            chatbot = gr.Chatbot(
+                elem_id="ops-chat",
+                height=560,
+                type="messages",
+                show_label=False,
+                show_copy_button=True,
+                render_markdown=True,
+                placeholder="<p style='color:#9ca3af;text-align:center;padding:48px 16px'>"
+                "问类目销售额、订单退款或流量趋势<br/>"
+                "<span style='font-size:0.85em'>点击下方推荐问题，或直接输入</span></p>",
+            )
+            status = gr.Markdown("", elem_id="ops-status")
+
+            with gr.Accordion("执行过程", open=False, elem_id="ops-trace-acc"):
+                trace_panel = gr.HTML(
+                    value=_empty_trace_html(),
+                    elem_id="ops-trace-panel",
+                )
+
+            with gr.Column(elem_id="ops-composer"):
+                chip_buttons: list[Any] = []
+                if suggestions:
+                    with gr.Row(elem_id="ops-chips"):
+                        for q in suggestions[:5]:
+                            label = q if len(q) <= 28 else q[:27] + "…"
+                            chip_buttons.append(
+                                gr.Button(label, size="sm", elem_classes=["ops-chip"])
+                            )
+
+                with gr.Row(elem_id="ops-input-pill"):
+                    msg = gr.Textbox(
+                        elem_id="ops-msg",
+                        show_label=False,
+                        placeholder="提问题，找答案",
+                        lines=1,
+                        max_lines=6,
+                        scale=8,
+                        container=False,
+                    )
+                    submit = gr.Button("发送", elem_id="ops-send", variant="primary", scale=0)
+
+        outputs = [chatbot, trace_panel, status]
+        submit.click(respond, inputs=[msg, chatbot], outputs=outputs).then(
             lambda: "", outputs=msg
         )
-        msg.submit(respond, inputs=[msg, chatbot], outputs=[chatbot, trace_panel]).then(
+        msg.submit(respond, inputs=[msg, chatbot], outputs=outputs).then(
             lambda: "", outputs=msg
         )
-        clear.click(lambda: ([], _empty_trace_html()), outputs=[chatbot, trace_panel])
+        new_chat.click(_new_conversation, outputs=[chatbot, trace_panel, status, msg])
+
+        for idx, btn in enumerate(chip_buttons):
+            q = suggestions[idx]
+            btn.click(lambda _q=q: _q, outputs=msg)
 
     print(f"Gradio 启动: http://{host}:{port}", flush=True)
     demo.queue().launch(server_name=host, server_port=port, show_error=True)
