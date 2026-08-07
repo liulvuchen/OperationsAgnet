@@ -737,7 +737,7 @@ python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 | 2026-08-07 | Gradio Web：去掉执行过程栏/全新对话/运营问答标签；保留推荐问题回填与可编辑输入卡 |
 | 2026-08-07 | Gradio：用户气泡/推荐问题优先单行超宽再折行；发送按钮相对输入框垂直居中 |
 | 2026-08-07 | Gradio：用户气泡改 max-content 撑开，去掉 anywhere 导致短句提前折行 |
-| 2026-08-07 | Gradio：用户气泡去掉嵌套双 padding，收紧行高与内边距 |
+| 2026-08-07 | Gradio：用户气泡去掉嵌套双 padding，收紧行高与内边距；覆盖 message-content min-height，折叠尾随换行 |
 
 ---
 

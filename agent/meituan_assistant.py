@@ -1340,10 +1340,12 @@ footer { display: none !important; }
   width: max-content !important;
   max-width: 100% !important;
   min-width: 0 !important;
+  min-height: 0 !important;
   box-sizing: border-box !important;
   word-break: normal !important;
   overflow-wrap: break-word !important;
-  white-space: pre-wrap !important;
+  /* normal：折叠 Gradio markdown 尾随 \\n，避免多出一行虚高 */
+  white-space: normal !important;
 }
 #ops-chat .message-row.user-row > .flex-wrap > .user.message {
   background: var(--ops-user-bubble) !important;
@@ -1352,8 +1354,10 @@ footer { display: none !important; }
   border-radius: 16px 16px 4px 16px !important;
   box-shadow: none !important;
   padding: 8px 14px !important;
+  margin-top: 0 !important;
   font-size: 0.95rem !important;
   line-height: 1.45 !important;
+  height: auto !important;
 }
 /* 内层 panel 取消再套一层 padding/背景 */
 #ops-chat .message-row.user-row .user.message .message,
@@ -1364,8 +1368,17 @@ footer { display: none !important; }
   padding: 0 !important;
   margin: 0 !important;
   min-height: 0 !important;
+  width: max-content !important;
 }
-#ops-chat .message-row.user-row .message-content,
+/* 覆盖 Gradio .message-content 的 padding / min-height / flex */
+#ops-chat .message-row.user-row .message-content {
+  padding: 0 !important;
+  margin: 0 !important;
+  min-height: 0 !important;
+  display: block !important;
+  align-items: unset !important;
+  line-height: 1.45 !important;
+}
 #ops-chat .message-row.user-row .message-content .prose,
 #ops-chat .message-row.user-row .message-content p {
   margin: 0 !important;
