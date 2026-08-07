@@ -428,7 +428,7 @@ stateDiagram-v2
 | 区域 | 内容 |
 | --- | --- |
 | 顶栏 | 品牌标题「美团运营 AI 助手」+ 门店副标题 |
-| 主对话 Chatbot | 用户浅灰圆角气泡（右，`width:fit-content`，优先单行、超宽再换行）、助手无气泡文档风正文；流式更新；可复制 |
+| 主对话 Chatbot | 用户浅灰圆角气泡（右，`width:max-content` 按文案撑开，触及 max-width 再换行；禁 `overflow-wrap:anywhere`）、助手无气泡文档风正文；流式更新；可复制 |
 | 状态行 | `思考中…` / `思考已完成` |
 | 推荐问题 chips | `prompt_suggestions`（最多 3 条，完整文案；`flex-wrap` 一行放不下则换行；点击写入输入框） |
 | 输入卡 | 多行输入「提问题，找答案」+「发送」相对输入框垂直居中（`#ops-input-row`）；脚注「内容由 AI 生成」 |
@@ -736,6 +736,7 @@ python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 | 2026-08-06 | **首问加速**：`warmup_backends` 含索引与 SQL schema rerank；RAG/SQL/漏斗共享 bge 单例 + 本地模型锁 |
 | 2026-08-07 | Gradio Web：去掉执行过程栏/全新对话/运营问答标签；保留推荐问题回填与可编辑输入卡 |
 | 2026-08-07 | Gradio：用户气泡/推荐问题优先单行超宽再折行；发送按钮相对输入框垂直居中 |
+| 2026-08-07 | Gradio：用户气泡改 max-content 撑开，去掉 anywhere 导致短句提前折行 |
 
 ---
 

@@ -1324,7 +1324,27 @@ footer { display: none !important; }
 #ops-chat .message-row {
   padding: 6px 4px !important;
 }
-/* 用户：右侧浅灰圆角气泡；优先单行，放不下再自然换行 */
+/* 用户气泡：按文案撑开（优先单行）；仅触及 max-width 再换行，禁止 anywhere 提前折断 */
+#ops-chat .message-row.user-row {
+  max-width: min(88%, 720px) !important;
+  width: max-content !important;
+  margin-left: auto !important;
+}
+#ops-chat .message-row.user-row .flex-wrap,
+#ops-chat .message-row.user-row .user.message,
+#ops-chat .message-row.user-row .message.panel-full-width,
+#ops-chat .message-row.user-row [data-testid="user"],
+#ops-chat .message-row.user-row .message-content,
+#ops-chat .message-row.user-row .message-content p {
+  width: max-content !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+  word-break: normal !important;
+  overflow-wrap: break-word !important;
+  white-space: pre-wrap !important;
+}
+#ops-chat .message-row.user-row .user.message,
 #ops-chat .message-row.user-row .message,
 #ops-chat .user .message,
 #ops-chat [data-testid="user"] .message {
@@ -1334,13 +1354,8 @@ footer { display: none !important; }
   border-radius: 18px 18px 6px 18px !important;
   box-shadow: none !important;
   padding: 12px 16px !important;
-  max-width: min(78%, 640px) !important;
-  width: fit-content !important;
   font-size: 0.95rem !important;
   line-height: 1.55 !important;
-  white-space: pre-wrap !important;
-  word-break: break-word !important;
-  overflow-wrap: anywhere !important;
 }
 /* 助手：无气泡，文档风正文 */
 #ops-chat .message-row.bot-row .message,
