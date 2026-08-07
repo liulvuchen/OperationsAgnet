@@ -1324,7 +1324,7 @@ footer { display: none !important; }
 #ops-chat .message-row {
   padding: 6px 4px !important;
 }
-/* 用户：右侧浅灰圆角气泡 */
+/* 用户：右侧浅灰圆角气泡；优先单行，放不下再自然换行 */
 #ops-chat .message-row.user-row .message,
 #ops-chat .user .message,
 #ops-chat [data-testid="user"] .message {
@@ -1335,8 +1335,12 @@ footer { display: none !important; }
   box-shadow: none !important;
   padding: 12px 16px !important;
   max-width: min(78%, 640px) !important;
+  width: fit-content !important;
   font-size: 0.95rem !important;
   line-height: 1.55 !important;
+  white-space: pre-wrap !important;
+  word-break: break-word !important;
+  overflow-wrap: anywhere !important;
 }
 /* 助手：无气泡，文档风正文 */
 #ops-chat .message-row.bot-row .message,
@@ -1373,22 +1377,30 @@ footer { display: none !important; }
   min-height: 1.2em;
 }
 
-/* —— 底部：推荐问题 + 输入卡 —— */
+/* 输入区：不做内部 CSS，避免压扁 Gradio textarea */
 #ops-composer {
   position: relative;
   z-index: 50;
-  padding: 4px 6px 0;
-  margin-top: 4px;
-  pointer-events: auto !important;
+  padding: 8px 6px 0;
+  margin-top: 8px;
   max-width: 760px;
   margin-left: auto;
   margin-right: auto;
   width: 100%;
 }
+/* 推荐问题：优先单行；放不下则换行到下一行，文案完整不截断 */
 #ops-chips {
-  gap: 8px;
+  display: flex !important;
+  flex-wrap: wrap !important;
+  gap: 8px !important;
   margin: 0 0 12px !important;
   justify-content: flex-start !important;
+  align-items: flex-start !important;
+}
+#ops-chips > * {
+  flex: 0 1 auto !important;
+  width: auto !important;
+  max-width: 100% !important;
 }
 #ops-chips button {
   border-radius: 999px !important;
@@ -1398,62 +1410,38 @@ footer { display: none !important; }
   font-size: 0.78rem !important;
   padding: 7px 14px !important;
   box-shadow: none !important;
-  max-width: 240px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  pointer-events: auto !important;
+  max-width: 100% !important;
+  width: auto !important;
+  height: auto !important;
+  white-space: normal !important;
+  word-break: break-word !important;
+  overflow-wrap: anywhere !important;
+  line-height: 1.35 !important;
+  text-align: left !important;
+  overflow: visible !important;
+  text-overflow: unset !important;
   cursor: pointer !important;
-  font-weight: 400 !important;
 }
 #ops-chips button:hover {
   background: #f3f3f0 !important;
 }
-
-#ops-composer-card {
-  background: var(--ops-surface) !important;
-  border: 1px solid rgba(0,0,0,0.06) !important;
-  border-radius: 22px !important;
-  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.06) !important;
-  padding: 10px 12px !important;
-  gap: 0 !important;
-  pointer-events: auto !important;
+/* 输入行：发送相对输入框垂直居中 */
+#ops-input-row {
+  align-items: center !important;
 }
-/* 只轻改外框；勿动 Gradio 内部 wrap/min-height，否则 textarea 高度为 0 无法输入 */
-#ops-msg {
-  border: none !important;
-  background: transparent !important;
-  box-shadow: none !important;
-  pointer-events: auto !important;
+#ops-input-row > * {
+  align-self: center !important;
 }
-#ops-msg label {
-  display: none !important;
-}
-#ops-msg textarea {
-  font-size: 1rem !important;
-  line-height: 1.55 !important;
-  color: var(--ops-ink) !important;
-  background: transparent !important;
-  border: none !important;
-  box-shadow: none !important;
-  outline: none !important;
-  pointer-events: auto !important;
-  cursor: text !important;
-  opacity: 1 !important;
-  min-height: 64px !important;
-}
-#ops-msg textarea::placeholder {
-  color: #b0b0b0 !important;
-}
-#ops-msg button {
-  border-radius: 999px !important;
+#ops-send {
+  min-width: 88px !important;
+  height: auto !important;
+  min-height: 42px !important;
+  align-self: center !important;
+  border-radius: 12px !important;
   background: #1f2937 !important;
   color: #fff !important;
-  border: none !important;
-  min-width: 36px !important;
-  height: 36px !important;
+  font-weight: 600 !important;
 }
-
 #ops-ai-note {
   text-align: center;
   color: #c0c0c0;
@@ -1475,7 +1463,7 @@ footer { display: none !important; }
 
 
 def run_gradio(bot: Any, host: str, port: int) -> None:
-    """Gradio Web：品牌 + 对话 + 推荐问题 + 可编辑输入框"""
+    """Gradio Web：品牌 + 对话 + 推荐问题 + 标准可编辑输入/发送"""
     import gradio as gr
     import uuid
 
@@ -1530,10 +1518,6 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
         )
         yield history, "思考已完成"
 
-    def _fill_suggestion(q: str):
-        """推荐问题写入输入框（保证可编辑）"""
-        return gr.update(value=q, interactive=True)
-
     theme = gr.themes.Soft(
         primary_hue="stone",
         secondary_hue="stone",
@@ -1580,36 +1564,47 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
                 if suggestions:
                     with gr.Row(elem_id="ops-chips"):
                         for q in suggestions[:3]:
-                            label = q if len(q) <= 22 else q[:21] + "…"
+                            # 完整文案；CSS 负责一行优先、放不下再折行
                             chip_buttons.append(
-                                gr.Button(label, size="sm", elem_classes=["ops-chip"])
+                                gr.Button(q, size="sm", elem_classes=["ops-chip"])
                             )
                             chip_texts.append(q)
 
-                with gr.Column(elem_id="ops-composer-card"):
-                    # 使用 Gradio 原生 submit_btn，避免额外按钮/CSS 压扁 textarea
+                # 输入+发送：发送相对输入框垂直居中
+                with gr.Row(elem_id="ops-input-row", equal_height=False):
                     msg = gr.Textbox(
-                        elem_id="ops-msg",
-                        label="输入",
+                        label="输入问题",
                         show_label=False,
                         placeholder="提问题，找答案",
-                        lines=3,
-                        max_lines=8,
+                        lines=2,
+                        max_lines=6,
                         interactive=True,
                         autofocus=True,
-                        submit_btn="↑",
+                        scale=5,
+                    )
+                    submit = gr.Button(
+                        "发送",
+                        elem_id="ops-send",
+                        variant="primary",
+                        scale=1,
+                        interactive=True,
                     )
 
                 gr.Markdown("内容由 AI 生成", elem_id="ops-ai-note")
 
         outputs = [chatbot, status]
+        submit.click(respond, inputs=[msg, chatbot], outputs=outputs).then(
+            lambda: "",
+            outputs=msg,
+        )
         msg.submit(respond, inputs=[msg, chatbot], outputs=outputs).then(
-            lambda: gr.update(value=""), outputs=msg
+            lambda: "",
+            outputs=msg,
         )
 
         for btn, full_q in zip(chip_buttons, chip_texts):
             btn.click(
-                fn=lambda q=full_q: _fill_suggestion(q),
+                fn=lambda q=full_q: q,
                 outputs=msg,
                 show_progress="hidden",
             )
