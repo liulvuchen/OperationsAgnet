@@ -1288,7 +1288,6 @@ footer { display: none !important; }
 
 #ops-app {
   gap: 0 !important;
-  min-height: calc(100vh - 32px);
 }
 
 #ops-topbar {
@@ -1330,6 +1329,8 @@ footer { display: none !important; }
   border: none !important;
   background: transparent !important;
   box-shadow: none !important;
+  position: relative;
+  z-index: 1;
 }
 #ops-chat .wrapper,
 #ops-chat .bubble-wrap,
@@ -1409,18 +1410,15 @@ footer { display: none !important; }
 }
 
 #ops-composer {
-  position: sticky;
-  bottom: 8px;
-  z-index: 20;
-  padding: 0 4px;
-  margin-top: auto;
+  position: relative;
+  z-index: 50;
+  padding: 8px 4px 4px;
+  margin-top: 8px;
+  pointer-events: auto !important;
 }
 #ops-chips {
-  display: flex;
-  flex-wrap: wrap;
   gap: 8px;
-  margin: 0 0 10px;
-  padding: 0 2px;
+  margin: 0 0 10px !important;
 }
 #ops-chips button {
   border-radius: 999px !important;
@@ -1434,25 +1432,45 @@ footer { display: none !important; }
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  pointer-events: auto !important;
+  cursor: pointer !important;
 }
 #ops-chips button:hover {
   background: var(--ops-accent-soft) !important;
   border-color: #f0df7a !important;
 }
 
+/* 胶囊外观：只装饰外框，不改 Gradio 内部 flex，避免 textarea 点不到 */
 #ops-input-pill {
-  display: flex;
-  align-items: flex-end;
-  gap: 10px;
-  background: var(--ops-surface);
-  border: 1px solid var(--ops-line);
-  border-radius: var(--ops-radius-pill);
-  box-shadow: var(--ops-shadow);
-  padding: 10px 12px 10px 18px;
+  background: var(--ops-surface) !important;
+  border: 1px solid var(--ops-line) !important;
+  border-radius: var(--ops-radius-pill) !important;
+  box-shadow: var(--ops-shadow) !important;
+  padding: 6px 8px 6px 14px !important;
+  align-items: center !important;
+  pointer-events: auto !important;
+  position: relative;
+  z-index: 51;
 }
-#ops-input-pill .wrap,
-#ops-input-pill textarea,
-#ops-msg textarea {
+#ops-msg {
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  pointer-events: auto !important;
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+}
+#ops-msg .block,
+#ops-msg .wrap,
+#ops-msg label {
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  pointer-events: auto !important;
+}
+#ops-msg label { display: none !important; }
+#ops-msg textarea,
+#ops-msg input {
   border: none !important;
   box-shadow: none !important;
   background: transparent !important;
@@ -1460,14 +1478,11 @@ footer { display: none !important; }
   line-height: 1.5 !important;
   color: var(--ops-ink) !important;
   resize: none !important;
+  pointer-events: auto !important;
+  cursor: text !important;
+  opacity: 1 !important;
+  min-height: 42px !important;
 }
-#ops-msg {
-  flex: 1;
-  border: none !important;
-  background: transparent !important;
-  box-shadow: none !important;
-}
-#ops-msg label { display: none !important; }
 #ops-msg textarea::placeholder {
   color: #9ca3af !important;
 }
@@ -1479,6 +1494,9 @@ footer { display: none !important; }
   color: #fff !important;
   border: none !important;
   font-weight: 600 !important;
+  pointer-events: auto !important;
+  cursor: pointer !important;
+  flex: 0 0 auto !important;
 }
 #ops-send:hover {
   background: #111827 !important;
@@ -1573,7 +1591,6 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
         title="美团运营 AI 助手",
         css=_WEB_UI_CSS,
         theme=theme,
-        fill_height=True,
     ) as demo:
         with gr.Column(elem_id="ops-app", elem_classes=["ops-app"]):
             with gr.Row(elem_id="ops-topbar"):
@@ -1587,7 +1604,7 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
 
             chatbot = gr.Chatbot(
                 elem_id="ops-chat",
-                height=560,
+                height=480,
                 type="messages",
                 show_label=False,
                 show_copy_button=True,
@@ -1606,6 +1623,7 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
 
             with gr.Column(elem_id="ops-composer"):
                 chip_buttons: list[Any] = []
+                chip_texts: list[str] = []
                 if suggestions:
                     with gr.Row(elem_id="ops-chips"):
                         for q in suggestions[:5]:
@@ -1613,18 +1631,27 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
                             chip_buttons.append(
                                 gr.Button(label, size="sm", elem_classes=["ops-chip"])
                             )
+                            chip_texts.append(q)
 
                 with gr.Row(elem_id="ops-input-pill"):
                     msg = gr.Textbox(
                         elem_id="ops-msg",
+                        label="输入",
                         show_label=False,
                         placeholder="提问题，找答案",
-                        lines=1,
+                        lines=2,
                         max_lines=6,
                         scale=8,
-                        container=False,
+                        interactive=True,
+                        autofocus=True,
                     )
-                    submit = gr.Button("发送", elem_id="ops-send", variant="primary", scale=0)
+                    submit = gr.Button(
+                        "发送",
+                        elem_id="ops-send",
+                        variant="primary",
+                        scale=0,
+                        interactive=True,
+                    )
 
         outputs = [chatbot, trace_panel, status]
         submit.click(respond, inputs=[msg, chatbot], outputs=outputs).then(
@@ -1635,9 +1662,13 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
         )
         new_chat.click(_new_conversation, outputs=[chatbot, trace_panel, status, msg])
 
-        for idx, btn in enumerate(chip_buttons):
-            q = suggestions[idx]
-            btn.click(lambda _q=q: _q, outputs=msg)
+        for btn, full_q in zip(chip_buttons, chip_texts):
+            # 闭包绑定完整问句，点击写入输入框
+            btn.click(
+                fn=lambda q=full_q: gr.update(value=q),
+                outputs=msg,
+                show_progress="hidden",
+            )
 
     print(f"Gradio 启动: http://{host}:{port}", flush=True)
     demo.queue().launch(server_name=host, server_port=port, show_error=True)
