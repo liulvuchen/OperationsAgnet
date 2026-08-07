@@ -1324,11 +1324,12 @@ footer { display: none !important; }
 #ops-chat .message-row {
   padding: 6px 4px !important;
 }
-/* 用户气泡：按文案撑开（优先单行）；仅触及 max-width 再换行，禁止 anywhere 提前折断 */
+/* 用户气泡：按文案撑开；仅外层上色/内边距，避免嵌套 .message 双倍增高 */
 #ops-chat .message-row.user-row {
   max-width: min(88%, 720px) !important;
   width: max-content !important;
   margin-left: auto !important;
+  padding: 2px 4px !important;
 }
 #ops-chat .message-row.user-row .flex-wrap,
 #ops-chat .message-row.user-row .user.message,
@@ -1344,18 +1345,32 @@ footer { display: none !important; }
   overflow-wrap: break-word !important;
   white-space: pre-wrap !important;
 }
-#ops-chat .message-row.user-row .user.message,
-#ops-chat .message-row.user-row .message,
-#ops-chat .user .message,
-#ops-chat [data-testid="user"] .message {
+#ops-chat .message-row.user-row > .flex-wrap > .user.message {
   background: var(--ops-user-bubble) !important;
   color: var(--ops-ink) !important;
   border: none !important;
-  border-radius: 18px 18px 6px 18px !important;
+  border-radius: 16px 16px 4px 16px !important;
   box-shadow: none !important;
-  padding: 12px 16px !important;
+  padding: 8px 14px !important;
   font-size: 0.95rem !important;
-  line-height: 1.55 !important;
+  line-height: 1.45 !important;
+}
+/* 内层 panel 取消再套一层 padding/背景 */
+#ops-chat .message-row.user-row .user.message .message,
+#ops-chat .message-row.user-row .message.panel-full-width {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  min-height: 0 !important;
+}
+#ops-chat .message-row.user-row .message-content,
+#ops-chat .message-row.user-row .message-content .prose,
+#ops-chat .message-row.user-row .message-content p {
+  margin: 0 !important;
+  padding: 0 !important;
+  line-height: 1.45 !important;
 }
 /* 助手：无气泡，文档风正文 */
 #ops-chat .message-row.bot-row .message,
