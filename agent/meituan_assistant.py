@@ -1415,87 +1415,43 @@ footer { display: none !important; }
   border: 1px solid rgba(0,0,0,0.06) !important;
   border-radius: 22px !important;
   box-shadow: 0 4px 24px rgba(0, 0, 0, 0.06) !important;
-  padding: 14px 16px 10px !important;
-  gap: 4px !important;
+  padding: 10px 12px !important;
+  gap: 0 !important;
   pointer-events: auto !important;
 }
+/* 只轻改外框；勿动 Gradio 内部 wrap/min-height，否则 textarea 高度为 0 无法输入 */
 #ops-msg {
   border: none !important;
   background: transparent !important;
   box-shadow: none !important;
   pointer-events: auto !important;
-  padding: 0 !important;
 }
-#ops-msg .block,
-#ops-msg .wrap,
-#ops-msg .scroll-hide,
 #ops-msg label {
-  border: none !important;
-  background: transparent !important;
-  box-shadow: none !important;
-  padding: 0 !important;
-  margin: 0 !important;
-  min-height: 0 !important;
-  pointer-events: auto !important;
+  display: none !important;
 }
-#ops-msg label { display: none !important; }
 #ops-msg textarea {
-  border: none !important;
-  outline: none !important;
-  box-shadow: none !important;
-  background: transparent !important;
   font-size: 1rem !important;
   line-height: 1.55 !important;
   color: var(--ops-ink) !important;
-  resize: none !important;
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  outline: none !important;
   pointer-events: auto !important;
   cursor: text !important;
   opacity: 1 !important;
-  min-height: 72px !important;
-  max-height: 160px !important;
-  padding: 2px 2px 8px !important;
-  overflow-y: auto !important;
+  min-height: 64px !important;
 }
 #ops-msg textarea::placeholder {
   color: #b0b0b0 !important;
-  font-weight: 400 !important;
 }
-#ops-msg textarea::-webkit-scrollbar {
-  width: 4px;
-}
-#ops-msg textarea::-webkit-scrollbar-thumb {
-  background: #e5e5e5;
-  border-radius: 4px;
-}
-#ops-msg textarea::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-#ops-composer-toolbar {
-  align-items: center !important;
-  justify-content: flex-end !important;
-  margin-top: 2px !important;
-  min-height: 36px;
-}
-#ops-send {
+#ops-msg button {
   border-radius: 999px !important;
-  width: 36px !important;
-  min-width: 36px !important;
-  max-width: 36px !important;
-  height: 36px !important;
-  padding: 0 !important;
   background: #1f2937 !important;
   color: #fff !important;
   border: none !important;
-  font-size: 1.05rem !important;
-  font-weight: 600 !important;
-  line-height: 1 !important;
-  pointer-events: auto !important;
-  cursor: pointer !important;
-  box-shadow: none !important;
-}
-#ops-send:hover {
-  background: #111827 !important;
+  min-width: 36px !important;
+  height: 36px !important;
 }
 
 #ops-ai-note {
@@ -1519,7 +1475,7 @@ footer { display: none !important; }
 
 
 def run_gradio(bot: Any, host: str, port: int) -> None:
-    """Gradio Web：品牌 + 对话 + 推荐问题 + 输入卡（无执行过程栏）"""
+    """Gradio Web：品牌 + 对话 + 推荐问题 + 可编辑输入框"""
     import gradio as gr
     import uuid
 
@@ -1548,7 +1504,7 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
         history: list[dict[str, str]] | None,
         request: Any = None,
     ):
-        if not message.strip():
+        if not message or not str(message).strip():
             yield history or [], ""
             return
 
@@ -1573,6 +1529,10 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
             {"role": "assistant", "content": final_content or "（无文本回复）"}
         )
         yield history, "思考已完成"
+
+    def _fill_suggestion(q: str):
+        """推荐问题写入输入框（保证可编辑）"""
+        return gr.update(value=q, interactive=True)
 
     theme = gr.themes.Soft(
         primary_hue="stone",
@@ -1627,6 +1587,7 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
                             chip_texts.append(q)
 
                 with gr.Column(elem_id="ops-composer-card"):
+                    # 使用 Gradio 原生 submit_btn，避免额外按钮/CSS 压扁 textarea
                     msg = gr.Textbox(
                         elem_id="ops-msg",
                         label="输入",
@@ -1636,29 +1597,19 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
                         max_lines=8,
                         interactive=True,
                         autofocus=True,
+                        submit_btn="↑",
                     )
-                    with gr.Row(elem_id="ops-composer-toolbar"):
-                        submit = gr.Button(
-                            "↑",
-                            elem_id="ops-send",
-                            variant="primary",
-                            scale=0,
-                            interactive=True,
-                        )
 
                 gr.Markdown("内容由 AI 生成", elem_id="ops-ai-note")
 
         outputs = [chatbot, status]
-        submit.click(respond, inputs=[msg, chatbot], outputs=outputs).then(
-            lambda: "", outputs=msg
-        )
         msg.submit(respond, inputs=[msg, chatbot], outputs=outputs).then(
-            lambda: "", outputs=msg
+            lambda: gr.update(value=""), outputs=msg
         )
 
         for btn, full_q in zip(chip_buttons, chip_texts):
             btn.click(
-                fn=lambda q=full_q: gr.update(value=q),
+                fn=lambda q=full_q: _fill_suggestion(q),
                 outputs=msg,
                 show_progress="hidden",
             )
