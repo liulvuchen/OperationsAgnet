@@ -215,7 +215,7 @@ MCP 工具名前缀：`mcp_amap-maps_`。配置见 [`config.toml`](../config.tom
 | 模式 | 命令 | session_key | 输出 |
 | --- | --- | --- | --- |
 | CLI | `python agent/meituan_assistant.py --mode cli` | `cli:default` | 终端流式 + 工具日志 |
-| Web | `python agent/meituan_assistant.py --mode web` | `web:default` | Gradio 对话 + 右侧「执行过程」HTML |
+| Web | `python agent/meituan_assistant.py --mode web` | `web:default` | Gradio 对话 + 推荐问题 + 输入卡 |
 | Gateway | `python agent/meituan_assistant.py --mode gateway` | 钉钉 `effective_session_key` | 钉钉消息；健康检查 `http://127.0.0.1:18790/health` |
 
 **启动参数**（常用）：
@@ -423,19 +423,17 @@ stateDiagram-v2
 
 ### 6.2 Gradio 布局
 
-对话居中的单栏壳（参考现代问答页），品牌顶栏 + 主对话 + 可折叠执行过程 + 底部胶囊输入。
+对话居中的单栏壳：品牌顶栏 + 主对话 + 推荐问题 + 输入卡（无执行过程栏、无全新对话按钮）。
 
 | 区域 | 内容 |
 | --- | --- |
 | 顶栏 | 品牌标题「美团运营 AI 助手」+ 门店副标题 |
 | 主对话 Chatbot | 用户浅灰圆角气泡（右）、助手无气泡文档风正文；流式更新；可复制 |
 | 状态行 | `思考中…` / `思考已完成` |
-| 执行过程 Accordion | 默认折叠；`ExecutionTraceBuilder.render_html()` |
-| 推荐问题 chips | `prompt_suggestions`（最多 3 条，点击填入输入框） |
-| 全新对话 | 输入卡上方独立胶囊按钮 |
-| 输入卡 | 大圆角白底：多行「提问题，找答案」+ 底栏「运营问答」与圆形发送；脚注「内容由 AI 生成」 |
+| 推荐问题 chips | `prompt_suggestions`（最多 3 条，点击写入输入框） |
+| 输入卡 | 大圆角白底多行输入「提问题，找答案」+ 圆形发送；脚注「内容由 AI 生成」 |
 
-样式：`meituan_assistant._WEB_UI_CSS`（Noto Sans SC / Outfit，浅灰底 `#f7f7f5`，石色主题，避免左右分栏）。
+样式：`meituan_assistant._WEB_UI_CSS`（Noto Sans SC / Outfit，浅灰底 `#f7f7f5`）。
 
 ### 6.3 工具展示名映射
 
@@ -736,7 +734,7 @@ python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 | 2026-08-05 | **启用 memory/MEMORY.md**：`ensure_workspace_memory_files` 种子化长期记忆；配合 Dream 注入 system prompt |
 | 2026-08-05 | 会话上下文压缩 C0–C3：`compress_context` / `recall_unloaded_memory`；见 [`spec/context_compress.md`](context_compress.md) |
 | 2026-08-06 | **首问加速**：`warmup_backends` 含索引与 SQL schema rerank；RAG/SQL/漏斗共享 bge 单例 + 本地模型锁 |
-| 2026-08-07 | Gradio Web 改版：单栏对话壳、大圆角输入卡（全新对话在上、底栏运营问答+圆形发送）、执行过程折叠 |
+| 2026-08-07 | Gradio Web：去掉执行过程栏/全新对话/运营问答标签；保留推荐问题回填与可编辑输入卡 |
 
 ---
 

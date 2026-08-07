@@ -1373,27 +1373,7 @@ footer { display: none !important; }
   min-height: 1.2em;
 }
 
-#ops-trace-acc {
-  margin: 4px 4px 10px !important;
-  border: 1px solid var(--ops-line) !important;
-  border-radius: 14px !important;
-  background: var(--ops-surface) !important;
-  overflow: hidden;
-}
-#ops-trace-acc .label-wrap {
-  font-size: 0.88rem !important;
-  color: var(--ops-muted) !important;
-}
-#ops-trace-panel {
-  max-height: 280px;
-  overflow-y: auto;
-  padding: 4px 2px 8px;
-}
-#ops-trace-panel .exec-trace {
-  max-height: none;
-}
-
-/* —— 底部作曲区：对齐参考「大圆角输入卡 + 全新对话」 —— */
+/* —— 底部：推荐问题 + 输入卡 —— */
 #ops-composer {
   position: relative;
   z-index: 50;
@@ -1418,7 +1398,7 @@ footer { display: none !important; }
   font-size: 0.78rem !important;
   padding: 7px 14px !important;
   box-shadow: none !important;
-  max-width: 220px;
+  max-width: 240px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1430,33 +1410,13 @@ footer { display: none !important; }
   background: #f3f3f0 !important;
 }
 
-#ops-new-chat-wrap {
-  margin: 0 0 10px !important;
-}
-#ops-new-chat {
-  border-radius: 999px !important;
-  border: 1px solid var(--ops-line) !important;
-  background: var(--ops-surface) !important;
-  color: #374151 !important;
-  box-shadow: none !important;
-  min-width: auto !important;
-  width: auto !important;
-  font-size: 0.86rem !important;
-  padding: 6px 14px !important;
-  font-weight: 400 !important;
-}
-#ops-new-chat:hover {
-  background: #f3f3f0 !important;
-}
-
-/* 单块大圆角输入卡（参考图） */
 #ops-composer-card {
   background: var(--ops-surface) !important;
   border: 1px solid rgba(0,0,0,0.06) !important;
   border-radius: 22px !important;
   box-shadow: 0 4px 24px rgba(0, 0, 0, 0.06) !important;
   padding: 14px 16px 10px !important;
-  gap: 6px !important;
+  gap: 4px !important;
   pointer-events: auto !important;
 }
 #ops-msg {
@@ -1500,7 +1460,6 @@ footer { display: none !important; }
   color: #b0b0b0 !important;
   font-weight: 400 !important;
 }
-/* 藏掉 Gradio 自带滚动条轨道造成的「灰粗条」观感 */
 #ops-msg textarea::-webkit-scrollbar {
   width: 4px;
 }
@@ -1514,24 +1473,9 @@ footer { display: none !important; }
 
 #ops-composer-toolbar {
   align-items: center !important;
+  justify-content: flex-end !important;
   margin-top: 2px !important;
   min-height: 36px;
-}
-#ops-mode-label {
-  color: #6b7280;
-  font-size: 0.82rem;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  user-select: none;
-  padding-left: 2px;
-}
-#ops-mode-label .dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: #9ca3af;
-  display: inline-block;
 }
 #ops-send {
   border-radius: 999px !important;
@@ -1575,7 +1519,7 @@ footer { display: none !important; }
 
 
 def run_gradio(bot: Any, host: str, port: int) -> None:
-    """Gradio Web 界面（对话居中 + 参考图大圆角输入卡）"""
+    """Gradio Web：品牌 + 对话 + 推荐问题 + 输入卡（无执行过程栏）"""
     import gradio as gr
     import uuid
 
@@ -1587,7 +1531,6 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
         try:
             headers = getattr(request, "headers", None) or {}
             cookie = str(headers.get("cookie") or headers.get("Cookie") or "")
-            # 优先 Gradio session hash
             session_hash = str(getattr(request, "session_hash", "") or "").strip()
             if session_hash:
                 return f"web:{session_hash}"
@@ -1606,18 +1549,17 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
         request: Any = None,
     ):
         if not message.strip():
-            yield history or [], _empty_trace_html(), ""
+            yield history or [], ""
             return
 
         session_key = _web_session_key(request)
         history = list(history or [])
         history.append({"role": "user", "content": message})
-        placeholder = {"role": "assistant", "content": "正在思考…"}
-        yield history + [placeholder], ExecutionTraceBuilder(message).render_html(), "思考中…"
+        yield history + [{"role": "assistant", "content": "正在思考…"}], "思考中…"
 
         builder = ExecutionTraceBuilder(message)
         final_content = ""
-        async for content, trace_html in stream_agent_turn(
+        async for content, _trace_html in stream_agent_turn(
             bot, message, session_key, builder=builder
         ):
             final_content = content or final_content
@@ -1625,15 +1567,12 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
             streaming_history.append(
                 {"role": "assistant", "content": final_content or "正在思考…"}
             )
-            yield streaming_history, trace_html, "思考中…"
+            yield streaming_history, "思考中…"
 
         history.append(
             {"role": "assistant", "content": final_content or "（无文本回复）"}
         )
-        yield history, builder.render_html(), "思考已完成"
-
-    def _new_conversation():
-        return [], _empty_trace_html(), "", ""
+        yield history, "思考已完成"
 
     theme = gr.themes.Soft(
         primary_hue="stone",
@@ -1664,7 +1603,7 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
 
             chatbot = gr.Chatbot(
                 elem_id="ops-chat",
-                height=480,
+                height=520,
                 type="messages",
                 show_label=False,
                 show_copy_button=True,
@@ -1674,12 +1613,6 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
                 "<span style='font-size:0.85em'>点击下方推荐问题，或直接输入</span></p>",
             )
             status = gr.Markdown("", elem_id="ops-status")
-
-            with gr.Accordion("执行过程", open=False, elem_id="ops-trace-acc"):
-                trace_panel = gr.HTML(
-                    value=_empty_trace_html(),
-                    elem_id="ops-trace-panel",
-                )
 
             with gr.Column(elem_id="ops-composer"):
                 chip_buttons: list[Any] = []
@@ -1693,14 +1626,6 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
                             )
                             chip_texts.append(q)
 
-                with gr.Row(elem_id="ops-new-chat-wrap"):
-                    new_chat = gr.Button(
-                        "＋ 全新对话",
-                        elem_id="ops-new-chat",
-                        size="sm",
-                        scale=0,
-                    )
-
                 with gr.Column(elem_id="ops-composer-card"):
                     msg = gr.Textbox(
                         elem_id="ops-msg",
@@ -1711,14 +1636,8 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
                         max_lines=8,
                         interactive=True,
                         autofocus=True,
-                        container=True,
                     )
                     with gr.Row(elem_id="ops-composer-toolbar"):
-                        gr.HTML(
-                            '<div id="ops-mode-label">'
-                            '<span class="dot"></span>运营问答'
-                            "</div>"
-                        )
                         submit = gr.Button(
                             "↑",
                             elem_id="ops-send",
@@ -1729,14 +1648,13 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
 
                 gr.Markdown("内容由 AI 生成", elem_id="ops-ai-note")
 
-        outputs = [chatbot, trace_panel, status]
+        outputs = [chatbot, status]
         submit.click(respond, inputs=[msg, chatbot], outputs=outputs).then(
             lambda: "", outputs=msg
         )
         msg.submit(respond, inputs=[msg, chatbot], outputs=outputs).then(
             lambda: "", outputs=msg
         )
-        new_chat.click(_new_conversation, outputs=[chatbot, trace_panel, status, msg])
 
         for btn, full_q in zip(chip_buttons, chip_texts):
             btn.click(
