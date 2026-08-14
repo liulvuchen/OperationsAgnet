@@ -1336,14 +1336,19 @@ _WEB_UI_CSS = """
   margin: 0 auto !important;
   font-family: var(--ops-font) !important;
   background: var(--ops-bg) !important;
-  min-height: 100vh;
-  padding-bottom: 28px !important;
+  min-height: 100vh !important;
+  padding-bottom: 0 !important;
+  display: flex !important;
+  flex-direction: column !important;
 }
 footer { display: none !important; }
-.main { background: transparent !important; }
+.main { background: transparent !important; flex: 1 1 auto !important; }
 
 #ops-app {
   gap: 0 !important;
+  min-height: calc(100vh - 8px) !important;
+  display: flex !important;
+  flex-direction: column !important;
 }
 
 #ops-topbar {
@@ -1371,6 +1376,12 @@ footer { display: none !important; }
   box-shadow: none !important;
   position: relative;
   z-index: 1;
+  flex: 1 1 auto !important;
+  min-height: 240px !important;
+}
+#ops-chat .wrapper {
+  height: 100% !important;
+  min-height: 240px !important;
 }
 #ops-chat .wrapper,
 #ops-chat .bubble-wrap,
@@ -1564,16 +1575,20 @@ footer { display: none !important; }
   background: #fff;
 }
 
-/* 输入区：不做内部 CSS，避免压扁 Gradio textarea */
+/* 输入区：贴页面最底部（推荐问题 + 输入框） */
 #ops-composer {
-  position: relative;
+  flex: 0 0 auto !important;
+  margin-top: auto !important;
+  position: sticky;
+  bottom: 0;
   z-index: 50;
-  padding: 8px 6px 0;
-  margin-top: 8px;
+  padding: 10px 6px 20px !important;
   max-width: 760px;
   margin-left: auto;
   margin-right: auto;
   width: 100%;
+  background: var(--ops-bg);
+  box-shadow: 0 -10px 28px rgba(247, 247, 245, 0.95);
 }
 /* 推荐问题：优先单行；放不下则换行到下一行，文案完整不截断 */
 #ops-chips {
@@ -1629,22 +1644,15 @@ footer { display: none !important; }
   color: #fff !important;
   font-weight: 600 !important;
 }
-#ops-ai-note {
-  text-align: center;
-  color: #c0c0c0;
-  font-size: 0.75rem;
-  margin: 10px 0 4px !important;
-  padding: 0 !important;
-}
 
 @media (max-width: 720px) {
-  .gradio-container { max-width: 100% !important; padding: 0 8px 20px !important; }
+  .gradio-container { max-width: 100% !important; padding: 0 8px 0 !important; }
   #ops-chat .message-row.user-row .message,
   #ops-chat .user .message {
     max-width: 92% !important;
   }
   #ops-brand { font-size: 1.15rem; }
-  #ops-composer { max-width: 100%; }
+  #ops-composer { max-width: 100%; padding-bottom: 14px !important; }
 }
 """
 
@@ -1818,8 +1826,6 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
                         scale=1,
                         interactive=True,
                     )
-
-                gr.Markdown("内容由 AI 生成", elem_id="ops-ai-note")
 
         # 先 queue=False 立刻上屏用户消息，再进队列流式回答（避免排队 2～3s 空白）
         submit.click(

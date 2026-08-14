@@ -434,8 +434,8 @@ Action 签名对 `agentic_search` / `search_native_rag` / `query_operations_db` 
 | --- | --- |
 | 顶栏 | 品牌标题「美团运营 AI 助手」+ 门店副标题 |
 | 主对话 Chatbot | 用户浅灰圆角气泡（右）；发送后经 `append_user_message(queue=False)` **立刻上屏**并清空输入，再 `stream_assistant` 排队流式回复；助手文首可折叠「思考中… / 思考已完成」；`sanitize_html=False` |
-| 推荐问题 chips | `prompt_suggestions`（最多 3 条，完整文案；`flex-wrap` 一行放不下则换行；点击写入输入框） |
-| 输入卡 | 多行输入「提问题，找答案」+「发送」相对输入框垂直居中（`#ops-input-row`）；脚注「内容由 AI 生成」 |
+| 推荐问题 chips | `prompt_suggestions`（最多 3 条；与输入卡一并贴页面底部） |
+| 输入卡 | 多行输入「提问题，找答案」+「发送」相对输入框垂直居中（`#ops-composer` sticky 底部）；无「内容由 AI 生成」脚注 |
 
 样式：`meituan_assistant._WEB_UI_CSS`（Noto Sans SC / Outfit，浅灰底 `#f7f7f5`）。
 
@@ -746,6 +746,7 @@ python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 | 2026-08-14 | Gradio：答案上方可折叠「思考已完成」栏（默认收起，展开灰字步骤）；去掉独立状态行 |
 | 2026-08-14 | Gradio：思考箭头改为矢量旋转；发送后立刻上屏用户消息并清空输入框 |
 | 2026-08-14 | Gradio：用户上屏与助手推理拆成两步（queue=False → then），消除排队导致的 2～3s 延迟 |
+| 2026-08-14 | Gradio：去掉「内容由 AI 生成」；推荐问题与输入区固定页面底部 |
 
 ---
 
