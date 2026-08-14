@@ -1377,16 +1377,25 @@ footer { display: none !important; }
   position: relative;
   z-index: 1;
   flex: 1 1 auto !important;
-  min-height: 240px !important;
+  min-height: 180px !important;
+  height: auto !important;
+  max-height: none !important;
+  overflow: visible !important;
 }
-#ops-chat .wrapper {
-  height: 100% !important;
-  min-height: 240px !important;
-}
+/* 取消对话区内嵌滚动，改用浏览器页面滚动 */
 #ops-chat .wrapper,
 #ops-chat .bubble-wrap,
+#ops-chat .message-wrap,
 #ops-chat [class*="bubble-gap"] {
   background: transparent !important;
+  height: auto !important;
+  max-height: none !important;
+  min-height: 0 !important;
+  overflow: visible !important;
+  overflow-y: visible !important;
+}
+#ops-chat .wrapper {
+  min-height: 180px !important;
 }
 #ops-chat .message-row {
   padding: 6px 4px !important;
@@ -1784,7 +1793,7 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
 
             chatbot = gr.Chatbot(
                 elem_id="ops-chat",
-                height=520,
+                height=None,
                 type="messages",
                 show_label=False,
                 show_copy_button=True,
