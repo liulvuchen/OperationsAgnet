@@ -699,6 +699,7 @@ def _build_dead_loop_hook() -> Any:
         enabled=bool(nb_cfg.get("dead_loop_enabled", True)),
         similarity_threshold=float(nb_cfg.get("dead_loop_similarity_threshold", 0.85)),
         window=int(nb_cfg.get("dead_loop_window", 3)),
+        max_iterations=int(nb_cfg.get("max_agent_iterations", 8)),
         stuck_hint=str(dl_prompts.get("stuck_hint", "")),
         user_abort_message=str(dl_prompts.get("user_abort_message", "")),
     )

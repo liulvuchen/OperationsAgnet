@@ -169,7 +169,9 @@ max_concurrent_requests = 5
 dead_loop_enabled = true
 dead_loop_similarity_threshold = 0.85
 dead_loop_window = 3
-# B2：同一 agent_turn 内相似 agentic_search 只允许一次
+# 主 Agent 单轮最大迭代（0-based，达到即 DeadLoopAbort；防 160+ 空转）
+max_agent_iterations = 8
+# B2：同一 agent_turn 内相似 agentic_search 只允许一次（第二次直接 Abort）
 agentic_search_once_per_turn = true
 agentic_search_once_similarity = 0.85
 # W2：同一 agent_turn 内相同 web_fetch/exec 目标只允许一次

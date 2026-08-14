@@ -36,6 +36,16 @@ _URL_IN_CMD_RE = re.compile(
 )
 
 
+def _pipeline_trace(event: str, **kwargs: Any) -> None:
+    """写流水线日志；单测无 nanobot_config 时静默跳过"""
+    try:
+        from nanobot_config import pipeline_trace
+
+        pipeline_trace(event, **kwargs)
+    except Exception:
+        return
+
+
 class DeadLoopAbort(Exception):
     """二次死循环：终止本轮并向用户返回简短提示"""
 
@@ -57,17 +67,55 @@ def _normalize_text(text: str) -> str:
     return t
 
 
+def _coerce_args_dict(args: Any) -> dict[str, Any]:
+    """将 tool arguments 尽量解析为 dict"""
+    if isinstance(args, dict):
+        return args
+    if isinstance(args, str):
+        try:
+            parsed = json.loads(args)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            return {"_raw": args}
+    return {"_raw": args}
+
+
+def normalize_tool_arguments_for_signature(name: str, arguments: Any) -> str:
+    """
+    工具参数归一化后再签名。
+    agentic_search / search_native_rag / query_operations_db：统一 question/query 键与空白。
+    """
+    args = _coerce_args_dict(arguments)
+    tool = str(name or "").strip()
+    if tool in {"agentic_search", "search_native_rag", "query_operations_db"}:
+        q = str(args.get("question") or args.get("query") or "").strip()
+        payload = {"question": _normalize_text(q)}
+        return json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return json.dumps(args, sort_keys=True, ensure_ascii=False)
+
+
 def action_signature(tool_calls: list[ToolCallRequest]) -> str:
-    """将本轮 tool_calls 归一化为可比较字符串"""
+    """将本轮 tool_calls 归一化为可比较字符串（含 question/query 对齐）"""
     parts: list[str] = []
     for call in tool_calls:
-        args = call.arguments
-        if isinstance(args, str):
-            arg_text = args
-        else:
-            arg_text = json.dumps(args, sort_keys=True, ensure_ascii=False)
+        arg_text = normalize_tool_arguments_for_signature(call.name, call.arguments)
         parts.append(f"{call.name}|{_normalize_text(arg_text)}")
     return "||".join(sorted(parts))
+
+
+def _collapse_result_for_signature(text: str) -> str:
+    """护栏/错误类结果归一，避免微差文案打断死循环判定"""
+    t = _normalize_text(text)
+    if not t:
+        return ""
+    if "【系统护栏】" in t or "系统提示已执行过相似" in t:
+        return "__fence_or_guard__"
+    if t.startswith("错误") or "traceback" in t or "exception" in t:
+        return "__tool_error__"
+    if "未检索到有效证据" in t or "请联系系统管理员" in t:
+        return "__empty_or_unavailable__"
+    return t
 
 
 def result_signature(tool_results: list[Any]) -> str:
@@ -77,9 +125,13 @@ def result_signature(tool_results: list[Any]) -> str:
         if item is None:
             parts.append("")
         elif isinstance(item, str):
-            parts.append(_normalize_text(item))
+            parts.append(_collapse_result_for_signature(item))
         else:
-            parts.append(_normalize_text(json.dumps(item, sort_keys=True, ensure_ascii=False)))
+            parts.append(
+                _collapse_result_for_signature(
+                    json.dumps(item, sort_keys=True, ensure_ascii=False)
+                )
+            )
     combined = "\n---\n".join(parts)
     if len(combined) > 4000:
         combined = combined[:4000]
@@ -261,9 +313,25 @@ def check_ops_evidence_bypass_tool(
 
 
 def agentic_search_question_signature(question: str) -> str:
-    """与 action_signature 对齐的单问题签名"""
-    arg_text = json.dumps({"question": question}, sort_keys=True, ensure_ascii=False)
+    """与 action_signature 对齐的单问题签名（已归一化 question）"""
+    arg_text = normalize_tool_arguments_for_signature(
+        "agentic_search", {"question": question}
+    )
     return f"agentic_search|{_normalize_text(arg_text)}"
+
+
+def get_dead_loop_user_abort_message() -> str:
+    """读取死循环终止时对用户的提示"""
+    try:
+        from tools import load_operations_agent_prompts
+
+        dl = load_operations_agent_prompts().get("dead_loop") or {}
+        text = str(dl.get("user_abort_message", "")).strip()
+        if text:
+            return text
+    except Exception:
+        pass
+    return "请用更简短明了的语言描述您的问题。"
 
 
 def get_agentic_search_fence_blocked_message() -> str:
@@ -509,9 +577,7 @@ class ExternalFetchTurnFenceHook(AgentHook):
                 break
         if not pending_fetch or not self.evidence_stop_hint:
             return
-        from nanobot_config import pipeline_trace
-
-        pipeline_trace(
+        _pipeline_trace(
             "agent.weather.evidence_stop_hint",
             iteration=context.iteration,
             session_key=context.session_key,
@@ -578,7 +644,7 @@ class DeadLoopDetector:
 
 
 class DeadLoopDetectorHook(AgentHook):
-    """nanobot 生命周期 Hook：行动前检测死循环"""
+    """nanobot 生命周期 Hook：行动前检测死循环；超 max_iterations 硬顶终止"""
 
     def __init__(
         self,
@@ -586,32 +652,48 @@ class DeadLoopDetectorHook(AgentHook):
         enabled: bool = True,
         similarity_threshold: float = 0.85,
         window: int = 3,
+        max_iterations: int = 8,
         stuck_hint: str = "",
         user_abort_message: str = "",
     ) -> None:
         super().__init__(reraise=True)
         self.enabled = enabled
         self.stuck_hint = stuck_hint.strip()
-        self.user_abort_message = user_abort_message.strip()
+        self.user_abort_message = (
+            user_abort_message.strip() or get_dead_loop_user_abort_message()
+        )
+        self.max_iterations = max(0, int(max_iterations))
         self.detector = DeadLoopDetector(
             similarity_threshold=similarity_threshold,
             window=window,
         )
+
+    def _abort_message(self) -> str:
+        return self.user_abort_message or get_dead_loop_user_abort_message()
 
     async def before_run(self, context: AgentRunHookContext) -> None:
         if self.enabled:
             self.detector.reset()
 
     async def before_iteration(self, context: AgentHookContext) -> None:
-        if not self.enabled or context.iteration == 0:
+        if not self.enabled:
+            return
+        # 硬顶：iteration 从 0 计，达到 max_iterations 即终止（含首轮后的工具空转）
+        if self.max_iterations > 0 and context.iteration >= self.max_iterations:
+            _pipeline_trace(
+                "agent.dead_loop.max_iterations",
+                iteration=context.iteration,
+                max_iterations=self.max_iterations,
+                session_key=context.session_key,
+            )
+            raise DeadLoopAbort(self._abort_message())
+        if context.iteration == 0:
             return
         if not self.detector.is_stuck():
             return
         if not self.detector.warned:
             self.detector.warned = True
-            from nanobot_config import pipeline_trace
-
-            pipeline_trace(
+            _pipeline_trace(
                 "agent.dead_loop.hint",
                 iteration=context.iteration,
                 session_key=context.session_key,
@@ -619,14 +701,12 @@ class DeadLoopDetectorHook(AgentHook):
             if self.stuck_hint:
                 context.messages.append({"role": "system", "content": self.stuck_hint})
             return
-        from nanobot_config import pipeline_trace
-
-        pipeline_trace(
+        _pipeline_trace(
             "agent.dead_loop.abort",
             iteration=context.iteration,
             session_key=context.session_key,
         )
-        raise DeadLoopAbort(self.user_abort_message or "请用更简短明了的语言描述您的问题。")
+        raise DeadLoopAbort(self._abort_message())
 
     async def before_execute_tools(self, context: AgentHookContext) -> None:
         if not self.enabled or not context.tool_calls:
@@ -636,9 +716,7 @@ class DeadLoopDetectorHook(AgentHook):
             return
         if not self.detector.warned:
             self.detector.warned = True
-            from nanobot_config import pipeline_trace
-
-            pipeline_trace(
+            _pipeline_trace(
                 "agent.dead_loop.hint",
                 iteration=context.iteration,
                 session_key=context.session_key,
@@ -647,15 +725,13 @@ class DeadLoopDetectorHook(AgentHook):
             if self.stuck_hint and not self._hint_already_in_messages(context.messages):
                 context.messages.append({"role": "system", "content": self.stuck_hint})
             return
-        from nanobot_config import pipeline_trace
-
-        pipeline_trace(
+        _pipeline_trace(
             "agent.dead_loop.abort",
             iteration=context.iteration,
             session_key=context.session_key,
             phase="before_tools",
         )
-        raise DeadLoopAbort(self.user_abort_message or "请用更简短明了的语言描述您的问题。")
+        raise DeadLoopAbort(self._abort_message())
 
     async def after_iteration(self, context: AgentHookContext) -> None:
         if not self.enabled or not context.tool_calls:

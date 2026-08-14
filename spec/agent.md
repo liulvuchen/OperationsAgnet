@@ -412,12 +412,17 @@ stateDiagram-v2
 
 ### 6.1.1 死循环检测（`dead_loop_detector.py`）
 
-每次工具执行前，将当前 Action 与最近 3 次 Action 做语义相似度比较（归一化字符串序列比）；若连续相似且工具返回无新变化：
+三层防护（可叠加）：
 
-1. **首次**：向会话注入系统提示（`prompt.yaml` → `operations_agent.dead_loop.stuck_hint`），要求 Agent 换策略
-2. **再次**：抛出 `DeadLoopAbort`，终止本轮并向用户返回 `user_abort_message`（请用更简短明了的语言描述）
+| 层 | 触发条件 | 行为 |
+| --- | --- | --- |
+| A. Action 相似死循环 | 最近 `dead_loop_window`（默认 3）次 Action 相似度 ≥ `dead_loop_similarity_threshold`，且结果签名相同（护栏/错误类结果会归一） | 首次注入 `stuck_hint`；再次抛 `DeadLoopAbort` → 用户见 `user_abort_message` |
+| B. 同轮 `agentic_search` 围栏 | `agentic_search_once_per_turn=true`：本轮已登记过相似问题（`question`/`query` 归一后比）再调 | **直接 `DeadLoopAbort`**（不再把护栏文案当工具结果塞回，避免模型继续空转） |
+| C. 最大迭代硬顶 | `iteration >= max_agent_iterations`（默认 8，0-based） | 立即 `DeadLoopAbort` |
 
-配置：`config.toml` → `[nanobot_agent]` 的 `dead_loop_enabled` / `dead_loop_similarity_threshold` / `dead_loop_window`。Hook 经 `CompositeHook` 与 Trace Hook 一并挂载。
+Action 签名对 `agentic_search` / `search_native_rag` / `query_operations_db` 统一把 `question`/`query` 归一为 `{"question": ...}`，避免换参名或微调措辞绕开相似度。
+
+配置：`config.toml` → `[nanobot_agent]` 的 `dead_loop_enabled` / `dead_loop_similarity_threshold` / `dead_loop_window` / `max_agent_iterations` / `agentic_search_once_per_turn` / `agentic_search_once_similarity`。Hook 经 `CompositeHook` 挂载；`DeadLoopAbort` 在 Web/Gateway 转为正常回复。
 
 **同轮运营证据护栏（方案二）**：`agentic_search` 返回有效证据后打标 `ops_evidence_ready`，并在结果文首注入 `【检索充分】`。同轮再调 `find_files`、读 `美团/**` 的 `read_file`、针对报表目录的 `list_dir`/`grep`/`exec` 时，由 `prepare_call` 拦截并返回 `agentic_search_fence.ops_bypass_blocked_message`（`skills/weather` 的 `read_file` 放行）。提示词路由表与 COT Step 3/4 同步要求「有证据须直接成文」。
 
@@ -738,6 +743,7 @@ python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 | 2026-08-07 | Gradio：用户气泡/推荐问题优先单行超宽再折行；发送按钮相对输入框垂直居中 |
 | 2026-08-07 | Gradio：用户气泡改 max-content 撑开，去掉 anywhere 导致短句提前折行 |
 | 2026-08-07 | Gradio：用户气泡去掉嵌套双 padding，收紧行高与内边距；覆盖 message-content min-height，折叠尾随换行 |
+| 2026-08-14 | 死循环加固：question/query 归一、同轮重复 agentic_search 直接 Abort、`max_agent_iterations` 硬顶 |
 
 ---
 

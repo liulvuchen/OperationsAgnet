@@ -1372,7 +1372,10 @@ class AgenticSearchTool(Tool):
                 question=question,
                 elapsed_ms=int((time.monotonic() - started) * 1000),
             )
-            return blocked
+            # 同轮重复相似检索：直接 Abort，避免模型吞护栏文案后继续空转
+            from dead_loop_detector import DeadLoopAbort, get_dead_loop_user_abort_message
+
+            raise DeadLoopAbort(get_dead_loop_user_abort_message())
 
         pipeline_trace("tool.agentic_search.start", question=question)
 

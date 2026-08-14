@@ -34,10 +34,37 @@ class TestActionSimilarity:
         b = action_signature([_FakeCall("agentic_search", {"question": "4月销售额"})])
         assert action_similarity(a, b) == 1.0
 
+    def test_question_and_query_keys_normalize_equal(self):
+        a = action_signature(
+            [_FakeCall("agentic_search", {"question": "4月胶带胶水类目的销售额是多少？"})]
+        )
+        b = action_signature(
+            [_FakeCall("agentic_search", {"query": "4月胶带胶水类目的销售额是多少？"})]
+        )
+        assert a == b
+        assert action_similarity(a, b) == 1.0
+
+    def test_whitespace_normalized_for_agentic_search(self):
+        a = action_signature([_FakeCall("agentic_search", {"question": "4月  销售额"})])
+        b = action_signature([_FakeCall("agentic_search", {"query": "4月 销售额"})])
+        assert a == b
+
     def test_different_actions_low_similarity(self):
         a = action_signature([_FakeCall("agentic_search", {"question": "4月销售额"})])
         b = action_signature([_FakeCall("read_file", {"path": "/tmp/x"})])
         assert action_similarity(a, b) < 0.5
+
+
+class TestResultSignatureCollapse:
+    def test_fence_messages_collapse_equal(self):
+        a = result_signature(["【系统护栏】本轮已执行过相似 agentic_search，请基于已有结果作答"])
+        b = result_signature(["【系统护栏】禁止再次调用 agentic_search"])
+        assert a == b
+
+    def test_error_messages_collapse_equal(self):
+        a = result_signature(["错误：连接超时"])
+        b = result_signature(["错误：后端不可用"])
+        assert a == b
 
 
 class TestDeadLoopDetector:
@@ -96,6 +123,23 @@ class TestDeadLoopDetectorHook:
 
         asyncio.run(hook.before_run(AgentRunHookContext(messages=[])))
         assert hook.detector.is_stuck() is False
+
+    def test_max_iterations_raises_abort(self):
+        import asyncio
+
+        from agent.dead_loop_detector import DeadLoopAbort
+
+        hook = DeadLoopDetectorHook(enabled=True, max_iterations=3, window=3)
+
+        class _Ctx:
+            iteration = 3
+            session_key = "test"
+            messages = []
+            tool_calls = []
+            tool_results = []
+
+        with pytest.raises(DeadLoopAbort):
+            asyncio.run(hook.before_iteration(_Ctx()))  # type: ignore[arg-type]
 
 
 class TestAgenticSearchTurnFence:
