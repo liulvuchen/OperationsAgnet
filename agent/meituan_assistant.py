@@ -1329,8 +1329,10 @@ _WEB_UI_CSS = """
   --ops-radius-pill: 28px;
   --ops-font: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
   --ops-display: "Outfit", "Noto Sans SC", sans-serif;
+  /* 主内容与悬浮栏统一宽度 */
+  --ops-content-w: 760px;
   /* 底部悬浮输入区预留高度，避免对话被挡住 */
-  --ops-composer-h: 200px;
+  --ops-composer-h: 240px;
 }
 
 html, body {
@@ -1376,6 +1378,11 @@ footer { display: none !important; }
 
 #ops-topbar {
   padding: 18px 8px 6px;
+  width: min(var(--ops-content-w), calc(100vw - 24px)) !important;
+  max-width: var(--ops-content-w) !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+  box-sizing: border-box;
 }
 #ops-brand {
   font-family: var(--ops-display);
@@ -1404,6 +1411,24 @@ footer { display: none !important; }
   height: auto !important;
   max-height: none !important;
   overflow: visible !important;
+  width: min(var(--ops-content-w), calc(100vw - 24px)) !important;
+  max-width: var(--ops-content-w) !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+  box-sizing: border-box !important;
+}
+/* 空态占位与悬浮栏同宽，避免初始界面过窄 */
+#ops-chat .placeholder-content,
+#ops-chat .placeholder,
+#ops-chat .empty {
+  width: 100% !important;
+  max-width: 100% !important;
+  display: block !important;
+  box-sizing: border-box !important;
+}
+#ops-chat .placeholder p,
+#ops-chat .empty p {
+  max-width: 100% !important;
 }
 /* 取消对话区内嵌滚动，改用浏览器页面滚动 */
 #ops-chat .wrapper,
@@ -1607,32 +1632,45 @@ footer { display: none !important; }
   background: #fff;
 }
 
-/* 输入区：视口底部固定悬浮（不随页面滚动消失） */
+/* 输入区：视口底部固定；内层卡片包裹推荐问题 + 输入栏 */
 #ops-composer {
   position: fixed !important;
   left: 50% !important;
   bottom: 0 !important;
   transform: translateX(-50%) !important;
   z-index: 1000 !important;
-  width: min(760px, calc(100vw - 24px)) !important;
-  max-width: 760px !important;
+  width: min(var(--ops-content-w), calc(100vw - 24px)) !important;
+  max-width: var(--ops-content-w) !important;
   margin: 0 !important;
-  padding: 12px 8px 18px !important;
+  padding: 12px 0 16px !important;
   background: linear-gradient(
     to top,
-    var(--ops-bg) 72%,
-    rgba(247, 247, 245, 0.92) 88%,
+    var(--ops-bg) 65%,
+    rgba(247, 247, 245, 0.88) 85%,
     rgba(247, 247, 245, 0)
   ) !important;
   box-shadow: none !important;
   flex: none !important;
+  box-sizing: border-box !important;
+}
+#ops-composer-card {
+  padding: 20px !important;
+  gap: 12px !important;
+  background: var(--ops-surface) !important;
+  border: 1px solid var(--ops-line) !important;
+  border-radius: 20px !important;
+  box-shadow: var(--ops-shadow) !important;
+  box-sizing: border-box !important;
+}
+#ops-composer-card > .gap {
+  gap: 12px !important;
 }
 /* 推荐问题：优先单行；放不下则换行到下一行，文案完整不截断 */
 #ops-chips {
   display: flex !important;
   flex-wrap: wrap !important;
   gap: 8px !important;
-  margin: 0 0 12px !important;
+  margin: 0 !important;
   justify-content: flex-start !important;
   align-items: flex-start !important;
 }
@@ -1644,7 +1682,7 @@ footer { display: none !important; }
 #ops-chips button {
   border-radius: 999px !important;
   border: 1px solid var(--ops-line) !important;
-  background: var(--ops-surface) !important;
+  background: #fafaf8 !important;
   color: #374151 !important;
   font-size: 0.78rem !important;
   padding: 7px 14px !important;
@@ -1667,9 +1705,18 @@ footer { display: none !important; }
 /* 输入行：发送相对输入框垂直居中 */
 #ops-input-row {
   align-items: center !important;
+  gap: 10px !important;
+  margin: 0 !important;
 }
 #ops-input-row > * {
   align-self: center !important;
+}
+#ops-input-row textarea,
+#ops-input-row .scroll-hide textarea {
+  background: #f7f7f5 !important;
+  border: 1px solid var(--ops-line) !important;
+  border-radius: 12px !important;
+  box-shadow: none !important;
 }
 #ops-send {
   min-width: 88px !important;
@@ -1689,12 +1736,20 @@ footer { display: none !important; }
     max-width: 92% !important;
   }
   #ops-brand { font-size: 1.15rem; }
+  #ops-topbar,
+  #ops-chat,
   #ops-composer {
     width: calc(100vw - 16px) !important;
     max-width: none !important;
-    padding-bottom: 14px !important;
   }
-  :root { --ops-composer-h: 220px; }
+  #ops-composer {
+    padding-bottom: 12px !important;
+  }
+  #ops-composer-card {
+    padding: 20px !important;
+    border-radius: 16px !important;
+  }
+  :root { --ops-composer-h: 260px; }
 }
 """
 
@@ -1838,36 +1893,37 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
             )
 
             with gr.Column(elem_id="ops-composer"):
-                chip_buttons: list[Any] = []
-                chip_texts: list[str] = []
-                if suggestions:
-                    with gr.Row(elem_id="ops-chips"):
-                        for q in suggestions[:3]:
-                            # 完整文案；CSS 负责一行优先、放不下再折行
-                            chip_buttons.append(
-                                gr.Button(q, size="sm", elem_classes=["ops-chip"])
-                            )
-                            chip_texts.append(q)
+                with gr.Column(elem_id="ops-composer-card"):
+                    chip_buttons: list[Any] = []
+                    chip_texts: list[str] = []
+                    if suggestions:
+                        with gr.Row(elem_id="ops-chips"):
+                            for q in suggestions[:3]:
+                                # 完整文案；CSS 负责一行优先、放不下再折行
+                                chip_buttons.append(
+                                    gr.Button(q, size="sm", elem_classes=["ops-chip"])
+                                )
+                                chip_texts.append(q)
 
-                # 输入+发送：发送相对输入框垂直居中
-                with gr.Row(elem_id="ops-input-row", equal_height=False):
-                    msg = gr.Textbox(
-                        label="输入问题",
-                        show_label=False,
-                        placeholder="提问题，找答案",
-                        lines=2,
-                        max_lines=6,
-                        interactive=True,
-                        autofocus=True,
-                        scale=5,
-                    )
-                    submit = gr.Button(
-                        "发送",
-                        elem_id="ops-send",
-                        variant="primary",
-                        scale=1,
-                        interactive=True,
-                    )
+                    # 输入+发送：发送相对输入框垂直居中
+                    with gr.Row(elem_id="ops-input-row", equal_height=False):
+                        msg = gr.Textbox(
+                            label="输入问题",
+                            show_label=False,
+                            placeholder="提问题，找答案",
+                            lines=2,
+                            max_lines=6,
+                            interactive=True,
+                            autofocus=True,
+                            scale=5,
+                        )
+                        submit = gr.Button(
+                            "发送",
+                            elem_id="ops-send",
+                            variant="primary",
+                            scale=1,
+                            interactive=True,
+                        )
 
         # 先 queue=False 立刻上屏用户消息，再进队列流式回答（避免排队 2～3s 空白）
         submit.click(
