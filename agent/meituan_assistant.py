@@ -1329,6 +1329,15 @@ _WEB_UI_CSS = """
   --ops-radius-pill: 28px;
   --ops-font: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
   --ops-display: "Outfit", "Noto Sans SC", sans-serif;
+  /* 底部悬浮输入区预留高度，避免对话被挡住 */
+  --ops-composer-h: 200px;
+}
+
+html, body {
+  overflow-x: hidden;
+  overflow-y: auto !important;
+  height: auto !important;
+  min-height: 100%;
 }
 
 .gradio-container {
@@ -1337,18 +1346,32 @@ _WEB_UI_CSS = """
   font-family: var(--ops-font) !important;
   background: var(--ops-bg) !important;
   min-height: 100vh !important;
-  padding-bottom: 0 !important;
-  display: flex !important;
-  flex-direction: column !important;
+  padding-bottom: var(--ops-composer-h) !important;
+  display: block !important;
+  /* 避免 transform 破坏 position:fixed */
+  transform: none !important;
+  overflow: visible !important;
 }
 footer { display: none !important; }
-.main { background: transparent !important; flex: 1 1 auto !important; }
+.main,
+.main > .wrap,
+.fillable,
+.contain {
+  background: transparent !important;
+  overflow: visible !important;
+  transform: none !important;
+  height: auto !important;
+  min-height: 0 !important;
+}
 
 #ops-app {
   gap: 0 !important;
-  min-height: calc(100vh - 8px) !important;
+  min-height: 0 !important;
   display: flex !important;
   flex-direction: column !important;
+  overflow: visible !important;
+  transform: none !important;
+  padding-bottom: 12px !important;
 }
 
 #ops-topbar {
@@ -1584,20 +1607,25 @@ footer { display: none !important; }
   background: #fff;
 }
 
-/* 输入区：贴页面最底部（推荐问题 + 输入框） */
+/* 输入区：视口底部固定悬浮（不随页面滚动消失） */
 #ops-composer {
-  flex: 0 0 auto !important;
-  margin-top: auto !important;
-  position: sticky;
-  bottom: 0;
-  z-index: 50;
-  padding: 10px 6px 20px !important;
-  max-width: 760px;
-  margin-left: auto;
-  margin-right: auto;
-  width: 100%;
-  background: var(--ops-bg);
-  box-shadow: 0 -10px 28px rgba(247, 247, 245, 0.95);
+  position: fixed !important;
+  left: 50% !important;
+  bottom: 0 !important;
+  transform: translateX(-50%) !important;
+  z-index: 1000 !important;
+  width: min(760px, calc(100vw - 24px)) !important;
+  max-width: 760px !important;
+  margin: 0 !important;
+  padding: 12px 8px 18px !important;
+  background: linear-gradient(
+    to top,
+    var(--ops-bg) 72%,
+    rgba(247, 247, 245, 0.92) 88%,
+    rgba(247, 247, 245, 0)
+  ) !important;
+  box-shadow: none !important;
+  flex: none !important;
 }
 /* 推荐问题：优先单行；放不下则换行到下一行，文案完整不截断 */
 #ops-chips {
@@ -1655,13 +1683,18 @@ footer { display: none !important; }
 }
 
 @media (max-width: 720px) {
-  .gradio-container { max-width: 100% !important; padding: 0 8px 0 !important; }
+  .gradio-container { max-width: 100% !important; padding: 0 8px var(--ops-composer-h) !important; }
   #ops-chat .message-row.user-row .message,
   #ops-chat .user .message {
     max-width: 92% !important;
   }
   #ops-brand { font-size: 1.15rem; }
-  #ops-composer { max-width: 100%; padding-bottom: 14px !important; }
+  #ops-composer {
+    width: calc(100vw - 16px) !important;
+    max-width: none !important;
+    padding-bottom: 14px !important;
+  }
+  :root { --ops-composer-h: 220px; }
 }
 """
 
