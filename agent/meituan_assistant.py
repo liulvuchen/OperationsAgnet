@@ -1497,14 +1497,29 @@ footer { display: none !important; }
 #ops-chat .ops-think > summary::-webkit-details-marker {
   display: none !important;
 }
+/* 收起向右、展开向下：矢量箭头，避免字符错位 */
 #ops-chat .ops-think > summary::after {
-  content: "›";
-  font-size: 0.95em;
-  color: #9ca3af;
-  transform: translateY(-0.5px);
+  content: "" !important;
+  display: inline-block !important;
+  width: 10px !important;
+  height: 10px !important;
+  flex: 0 0 10px !important;
+  margin-left: 2px;
+  background-color: #9ca3af !important;
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23000' d='M3.47 5.97a.75.75 0 0 1 1.06 0L8 9.44l3.47-3.47a.75.75 0 1 1 1.06 1.06l-4 4a.75.75 0 0 1-1.06 0l-4-4a.75.75 0 0 1 0-1.06z'/%3E%3C/svg%3E") !important;
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23000' d='M3.47 5.97a.75.75 0 0 1 1.06 0L8 9.44l3.47-3.47a.75.75 0 1 1 1.06 1.06l-4 4a.75.75 0 0 1-1.06 0l-4-4a.75.75 0 0 1 0-1.06z'/%3E%3C/svg%3E") !important;
+  -webkit-mask-size: contain !important;
+  mask-size: contain !important;
+  -webkit-mask-repeat: no-repeat !important;
+  mask-repeat: no-repeat !important;
+  -webkit-mask-position: center !important;
+  mask-position: center !important;
+  transform: rotate(-90deg);
+  transform-origin: 50% 50%;
+  transition: transform 0.15s ease;
 }
 #ops-chat .ops-think[open] > summary::after {
-  content: "⌄";
+  transform: rotate(0deg);
 }
 #ops-chat .ops-think-body {
   margin: 8px 0 2px !important;
@@ -1665,12 +1680,15 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
         request: Any = None,
     ):
         if not message or not str(message).strip():
-            yield history or []
+            yield history or [], message or ""
             return
 
         session_key = _web_session_key(request)
         history = list(history or [])
         history.append({"role": "user", "content": message})
+        # 先上屏用户消息并清空输入框，再进入思考
+        yield history, ""
+
         builder = ExecutionTraceBuilder(message)
         thinking_msg = _compose_web_assistant_message(
             think_title="思考中…",
@@ -1678,7 +1696,7 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
             answer="",
             thinking_open=True,
         )
-        yield history + [{"role": "assistant", "content": thinking_msg}]
+        yield history + [{"role": "assistant", "content": thinking_msg}], ""
 
         final_content = ""
         async for content, _trace_html in stream_agent_turn(
@@ -1697,7 +1715,7 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
                     ),
                 }
             )
-            yield streaming_history
+            yield streaming_history, ""
 
         history.append(
             {
@@ -1710,7 +1728,7 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
                 ),
             }
         )
-        yield history
+        yield history, ""
 
     theme = gr.themes.Soft(
         primary_hue="stone",
@@ -1786,14 +1804,8 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
 
                 gr.Markdown("内容由 AI 生成", elem_id="ops-ai-note")
 
-        submit.click(respond, inputs=[msg, chatbot], outputs=[chatbot]).then(
-            lambda: "",
-            outputs=msg,
-        )
-        msg.submit(respond, inputs=[msg, chatbot], outputs=[chatbot]).then(
-            lambda: "",
-            outputs=msg,
-        )
+        submit.click(respond, inputs=[msg, chatbot], outputs=[chatbot, msg])
+        msg.submit(respond, inputs=[msg, chatbot], outputs=[chatbot, msg])
 
         for btn, full_q in zip(chip_buttons, chip_texts):
             btn.click(

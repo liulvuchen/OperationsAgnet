@@ -744,6 +744,7 @@ python -m pytest tests/test_meituan_assistant_tools.py -m "not integration" -q
 | 2026-08-07 | Gradio：用户气泡去掉嵌套双 padding，收紧行高与内边距；覆盖 message-content min-height，折叠尾随换行 |
 | 2026-08-14 | 死循环加固：question/query 归一、同轮重复 agentic_search 直接 Abort、`max_agent_iterations` 硬顶 |
 | 2026-08-14 | Gradio：答案上方可折叠「思考已完成」栏（默认收起，展开灰字步骤）；去掉独立状态行 |
+| 2026-08-14 | Gradio：思考箭头改为矢量旋转；发送后立刻上屏用户消息并清空输入框 |
 
 ---
 
