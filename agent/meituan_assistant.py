@@ -571,6 +571,40 @@ class ExecutionTraceBuilder:
         self.status = "failed"
         self.current_step = f"运行失败：{error}"
 
+    def render_think_body_html(self) -> str:
+        """对话内「思考」折叠区正文：灰字 + 条目，对齐参考图"""
+        bullets: list[str] = []
+        if self.status == "running":
+            step = self.render_progress_text().strip()
+            if step:
+                bullets.append(step)
+            for tool in self.tools:
+                label = _tool_label(tool.name)
+                if tool.error:
+                    bullets.append(f"调用失败：{label}")
+                elif tool.status == "running":
+                    bullets.append(f"正在调用：{label}…")
+                else:
+                    ms = f"（{tool.elapsed_ms:.0f} ms）" if tool.elapsed_ms is not None else ""
+                    bullets.append(f"已调用：{label}{ms}")
+                    if tool.name == "agentic_search":
+                        bullets.extend(
+                            _format_agentic_subtool_summary(
+                                _agentic_search_display_text(tool)
+                            )
+                        )
+        else:
+            for line in self.render_progress_text().splitlines():
+                text = line.strip()
+                if text:
+                    bullets.append(text)
+            if not bullets:
+                bullets.append("已完成本轮检索与作答准备。")
+        if not bullets:
+            bullets.append("正在分析问题…")
+        items = "".join(f"<li>{_escape(b)}</li>" for b in bullets[:16])
+        return f"<ul class='ops-think-list'>{items}</ul>"
+
     def render_html(self) -> str:
         parts: list[str] = [_TRACE_CSS, '<div class="exec-trace"><div class="exec-timeline">']
 
@@ -984,6 +1018,27 @@ def _empty_trace_html() -> str:
         + '<div class="exec-trace"><div class="exec-timeline">'
         + '<div class="exec-item"><div class="exec-status">等待提问...</div></div>'
         + "</div></div>"
+    )
+
+
+def _compose_web_assistant_message(
+    *,
+    think_title: str,
+    think_body_html: str,
+    answer: str,
+    thinking_open: bool,
+) -> str:
+    """助手气泡：答案上方可折叠「思考」栏（默认完成后收起）"""
+    open_attr = " open" if thinking_open else ""
+    answer_text = (answer or "").strip()
+    if not answer_text:
+        answer_text = "正在整理回答…" if thinking_open else "（无文本回复）"
+    return (
+        f'<details class="ops-think"{open_attr}>'
+        f"<summary>{_escape(think_title)}</summary>"
+        f'<div class="ops-think-body">{think_body_html}</div>'
+        f"</details>\n\n"
+        f'<div class="ops-answer">\n\n{answer_text}\n\n</div>'
     )
 
 
@@ -1415,10 +1470,83 @@ footer { display: none !important; }
 }
 
 #ops-status {
-  color: var(--ops-muted);
-  font-size: 0.82rem;
-  padding: 0 8px 8px;
-  min-height: 1.2em;
+  display: none !important;
+}
+
+/* 对话内可折叠「思考」栏（对齐参考：灰字 + 左侧竖线） */
+#ops-chat .ops-think {
+  margin: 0 0 14px !important;
+  padding: 0 !important;
+  border: none !important;
+  background: transparent !important;
+  max-width: 100% !important;
+}
+#ops-chat .ops-think > summary {
+  list-style: none !important;
+  cursor: pointer !important;
+  color: #9ca3af !important;
+  font-size: 0.88rem !important;
+  font-weight: 400 !important;
+  line-height: 1.4 !important;
+  user-select: none;
+  display: inline-flex !important;
+  align-items: center;
+  gap: 6px;
+  padding: 0 !important;
+}
+#ops-chat .ops-think > summary::-webkit-details-marker {
+  display: none !important;
+}
+#ops-chat .ops-think > summary::after {
+  content: "›";
+  font-size: 0.95em;
+  color: #9ca3af;
+  transform: translateY(-0.5px);
+}
+#ops-chat .ops-think[open] > summary::after {
+  content: "⌄";
+}
+#ops-chat .ops-think-body {
+  margin: 8px 0 2px !important;
+  padding: 2px 0 6px 14px !important;
+  border-left: 2px solid #e5e7eb !important;
+  color: #9ca3af !important;
+  font-size: 0.86rem !important;
+  line-height: 1.7 !important;
+}
+#ops-chat .ops-think-body .ops-think-list {
+  margin: 0 !important;
+  padding-left: 1.05em !important;
+}
+#ops-chat .ops-think-body .ops-think-list li {
+  margin: 0 0 6px !important;
+}
+#ops-chat .ops-think-body .ops-think-list li:last-child {
+  margin-bottom: 0 !important;
+}
+#ops-chat .ops-answer {
+  color: var(--ops-ink) !important;
+  font-size: 0.98rem !important;
+  line-height: 1.7 !important;
+}
+#ops-chat .ops-answer table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 10px 0 6px;
+  font-size: 0.92rem;
+}
+#ops-chat .ops-answer th {
+  background: #e8f0fa !important;
+  color: var(--ops-ink);
+  font-weight: 600;
+  padding: 8px 10px;
+  border: 1px solid #d7e3f2;
+  text-align: left;
+}
+#ops-chat .ops-answer td {
+  padding: 8px 10px;
+  border: 1px solid #e5e7eb;
+  background: #fff;
 }
 
 /* 输入区：不做内部 CSS，避免压扁 Gradio textarea */
@@ -1537,15 +1665,21 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
         request: Any = None,
     ):
         if not message or not str(message).strip():
-            yield history or [], ""
+            yield history or []
             return
 
         session_key = _web_session_key(request)
         history = list(history or [])
         history.append({"role": "user", "content": message})
-        yield history + [{"role": "assistant", "content": "正在思考…"}], "思考中…"
-
         builder = ExecutionTraceBuilder(message)
+        thinking_msg = _compose_web_assistant_message(
+            think_title="思考中…",
+            think_body_html=builder.render_think_body_html(),
+            answer="",
+            thinking_open=True,
+        )
+        yield history + [{"role": "assistant", "content": thinking_msg}]
+
         final_content = ""
         async for content, _trace_html in stream_agent_turn(
             bot, message, session_key, builder=builder
@@ -1553,14 +1687,30 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
             final_content = content or final_content
             streaming_history = list(history)
             streaming_history.append(
-                {"role": "assistant", "content": final_content or "正在思考…"}
+                {
+                    "role": "assistant",
+                    "content": _compose_web_assistant_message(
+                        think_title="思考中…",
+                        think_body_html=builder.render_think_body_html(),
+                        answer=final_content or "",
+                        thinking_open=True,
+                    ),
+                }
             )
-            yield streaming_history, "思考中…"
+            yield streaming_history
 
         history.append(
-            {"role": "assistant", "content": final_content or "（无文本回复）"}
+            {
+                "role": "assistant",
+                "content": _compose_web_assistant_message(
+                    think_title="思考已完成",
+                    think_body_html=builder.render_think_body_html(),
+                    answer=final_content or "（无文本回复）",
+                    thinking_open=False,
+                ),
+            }
         )
-        yield history, "思考已完成"
+        yield history
 
     theme = gr.themes.Soft(
         primary_hue="stone",
@@ -1596,11 +1746,11 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
                 show_label=False,
                 show_copy_button=True,
                 render_markdown=True,
+                sanitize_html=False,
                 placeholder="<p style='color:#9ca3af;text-align:center;padding:48px 16px'>"
                 "问类目销售额、订单退款或流量趋势<br/>"
                 "<span style='font-size:0.85em'>点击下方推荐问题，或直接输入</span></p>",
             )
-            status = gr.Markdown("", elem_id="ops-status")
 
             with gr.Column(elem_id="ops-composer"):
                 chip_buttons: list[Any] = []
@@ -1636,12 +1786,11 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
 
                 gr.Markdown("内容由 AI 生成", elem_id="ops-ai-note")
 
-        outputs = [chatbot, status]
-        submit.click(respond, inputs=[msg, chatbot], outputs=outputs).then(
+        submit.click(respond, inputs=[msg, chatbot], outputs=[chatbot]).then(
             lambda: "",
             outputs=msg,
         )
-        msg.submit(respond, inputs=[msg, chatbot], outputs=outputs).then(
+        msg.submit(respond, inputs=[msg, chatbot], outputs=[chatbot]).then(
             lambda: "",
             outputs=msg,
         )
