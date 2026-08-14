@@ -1674,33 +1674,50 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
             pass
         return f"web:{uuid.uuid4().hex[:16]}"
 
-    async def respond(
+    def append_user_message(
         message: str,
+        history: list[dict[str, str]] | None,
+    ):
+        """同步上屏用户消息并清空输入（queue=False，不进推理队列）"""
+        history = list(history or [])
+        text = str(message or "").strip()
+        if not text:
+            return history, message or ""
+        history.append({"role": "user", "content": text})
+        return history, ""
+
+    async def stream_assistant(
         history: list[dict[str, str]] | None,
         request: Any = None,
     ):
-        if not message or not str(message).strip():
-            yield history or [], message or ""
+        """异步流式生成助手回复（含可折叠思考栏）"""
+        history = list(history or [])
+        user_message = ""
+        for item in reversed(history):
+            if isinstance(item, dict) and item.get("role") == "user":
+                user_message = str(item.get("content") or "").strip()
+                break
+        if not user_message:
+            yield history
             return
 
         session_key = _web_session_key(request)
-        history = list(history or [])
-        history.append({"role": "user", "content": message})
-        # 先上屏用户消息并清空输入框，再进入思考
-        yield history, ""
-
-        builder = ExecutionTraceBuilder(message)
-        thinking_msg = _compose_web_assistant_message(
-            think_title="思考中…",
-            think_body_html=builder.render_think_body_html(),
-            answer="",
-            thinking_open=True,
-        )
-        yield history + [{"role": "assistant", "content": thinking_msg}], ""
+        builder = ExecutionTraceBuilder(user_message)
+        yield history + [
+            {
+                "role": "assistant",
+                "content": _compose_web_assistant_message(
+                    think_title="思考中…",
+                    think_body_html=builder.render_think_body_html(),
+                    answer="",
+                    thinking_open=True,
+                ),
+            }
+        ]
 
         final_content = ""
         async for content, _trace_html in stream_agent_turn(
-            bot, message, session_key, builder=builder
+            bot, user_message, session_key, builder=builder
         ):
             final_content = content or final_content
             streaming_history = list(history)
@@ -1715,7 +1732,7 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
                     ),
                 }
             )
-            yield streaming_history, ""
+            yield streaming_history
 
         history.append(
             {
@@ -1728,7 +1745,7 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
                 ),
             }
         )
-        yield history, ""
+        yield history
 
     theme = gr.themes.Soft(
         primary_hue="stone",
@@ -1804,8 +1821,27 @@ def run_gradio(bot: Any, host: str, port: int) -> None:
 
                 gr.Markdown("内容由 AI 生成", elem_id="ops-ai-note")
 
-        submit.click(respond, inputs=[msg, chatbot], outputs=[chatbot, msg])
-        msg.submit(respond, inputs=[msg, chatbot], outputs=[chatbot, msg])
+        # 先 queue=False 立刻上屏用户消息，再进队列流式回答（避免排队 2～3s 空白）
+        submit.click(
+            append_user_message,
+            inputs=[msg, chatbot],
+            outputs=[chatbot, msg],
+            queue=False,
+        ).then(
+            stream_assistant,
+            inputs=[chatbot],
+            outputs=[chatbot],
+        )
+        msg.submit(
+            append_user_message,
+            inputs=[msg, chatbot],
+            outputs=[chatbot, msg],
+            queue=False,
+        ).then(
+            stream_assistant,
+            inputs=[chatbot],
+            outputs=[chatbot],
+        )
 
         for btn, full_q in zip(chip_buttons, chip_texts):
             btn.click(
